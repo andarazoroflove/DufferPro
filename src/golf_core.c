@@ -711,13 +711,13 @@ void golf_remove_clubhouse(GolfState *gs) {
 }
 
 void golf_randomize_hole(GolfState *gs, uint32_t seed) {
-    if (gs->is_sneak_on) {
-        gs->tree_scale = 1 + (core_rand() % 5);
-        gs->bush_scale = 1 + (core_rand() % 5);
-        gs->rock_scale = 1 + (core_rand() % 5);
-        gs->water_scale = 1 + (core_rand() % 5);
-        gs->theme = (CourseTheme)(core_rand() % THEME_COUNT);
-    }
+    core_srand(seed);
+    /* Work in all color schemes: Bushwood (Classic), La Playa (Desert), Nocturnal Green (Spooky/Scary)! */
+    gs->theme = (CourseTheme)(core_rand() % THEME_COUNT);
+    gs->tree_scale = 1 + (core_rand() % 5);
+    gs->bush_scale = 1 + (core_rand() % 5);
+    gs->rock_scale = 1 + (core_rand() % 5);
+    gs->water_scale = 1 + (core_rand() % 5);
     
     golf_generate_terrain_scaled(gs, seed, gs->tree_scale ? gs->tree_scale : 3,
                                            gs->bush_scale ? gs->bush_scale : 3,
@@ -896,7 +896,13 @@ void golf_randomize_hole(GolfState *gs, uint32_t seed) {
     golf_update_autotile_masks(gs);
     golf_recalc_hole_stats(gs);
     golf_reset_ball_to_tee(gs);
-    set_banner(gs, "NEW HOLE GENERATED!", 120);
+    
+    const char *tname = "BUSHWOOD CC";
+    if (gs->theme == THEME_LA_PLAYA) tname = "LA PLAYA (DESERT)";
+    else if (gs->theme == THEME_NOCTURNAL_GREEN) tname = "NOCTURNAL GREEN (SPOOKY)";
+    char hban[96];
+    snprintf(hban, sizeof(hban), "HOLE GENERATED: %s", tname);
+    set_banner(gs, hban, 120);
 }
 
 void golf_replay_hole(GolfState *gs) {
@@ -1061,23 +1067,64 @@ void golf_reset_ball_to_tee(GolfState *gs) {
     gs->caddy.current_z = gs->golfer.current_z;
     gs->caddy.state = CADDY_STATE_READY;
     
-    /* Aim toward cup */
+    /* Aim toward fairway / pin landing zone */
     if (gs->has_pin) {
-        gs->aim_target_x = TO_FIXED(gs->pin_gx) + FIXED_HALF;
-        gs->aim_target_y = TO_FIXED(gs->pin_gy) + FIXED_HALF;
-        fixed dx = gs->aim_target_x - gs->ball.x;
-        fixed dy = gs->aim_target_y - gs->ball.y;
-        gs->aim_angle = fixed_atan2(dy, dx);
-        fixed dist_tiles = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+        fixed full_dx = (TO_FIXED(gs->pin_gx) + FIXED_HALF) - gs->ball.x;
+        fixed full_dy = (TO_FIXED(gs->pin_gy) + FIXED_HALF) - gs->ball.y;
+        fixed full_dist_tiles = fixed_sqrt(FMUL(full_dx, full_dx) + FMUL(full_dy, full_dy));
+        int32_t pin_yds = FROM_FIXED(FMUL(full_dist_tiles, TO_FIXED(YARDS_PER_TILE)));
+
+        fixed target_x = TO_FIXED(gs->pin_gx) + FIXED_HALF;
+        fixed target_y = TO_FIXED(gs->pin_gy) + FIXED_HALF;
+
+        if (pin_yds > 120) {
+            /* Start flag placement on fairway, randomly between 60% and 80% to green */
+            int pct = 60 + (int)(core_rand() % 21); /* 60..80 */
+            fixed ratio = (pct * FIXED_ONE) / 100;
+            fixed raw_tx = gs->ball.x + FMUL(full_dx, ratio);
+            fixed raw_ty = gs->ball.y + FMUL(full_dy, ratio);
+            int base_gx = FROM_FIXED(raw_tx);
+            int base_gy = FROM_FIXED(raw_ty);
+
+            int best_gx = base_gx;
+            int best_gy = base_gy;
+            bool found_fairway = false;
+            for (int r = 0; r <= 5 && !found_fairway; ++r) {
+                for (int dy = -r; dy <= r && !found_fairway; ++dy) {
+                    for (int dx = -r; dx <= r && !found_fairway; ++dx) {
+                        int test_x = base_gx + dx;
+                        int test_y = base_gy + dy;
+                        if (test_x >= 1 && test_x < GRID_W - 1 && test_y >= 1 && test_y < GRID_H - 1) {
+                            if (gs->grid[test_x][test_y].surface == SURF_FAIRWAY) {
+                                best_gx = test_x;
+                                best_gy = test_y;
+                                found_fairway = true;
+                            }
+                        }
+                    }
+                }
+            }
+            target_x = TO_FIXED(best_gx) + FIXED_HALF;
+            target_y = TO_FIXED(best_gy) + FIXED_HALF;
+        }
+
+        gs->aim_target_x = target_x;
+        gs->aim_target_y = target_y;
+        fixed adx = target_x - gs->ball.x;
+        fixed ady = target_y - gs->ball.y;
+        gs->aim_angle = fixed_atan2(ady, adx);
+        fixed dist_tiles = fixed_sqrt(FMUL(adx, adx) + FMUL(ady, ady));
         gs->aim_distance_yds = FROM_FIXED(FMUL(dist_tiles, TO_FIXED(YARDS_PER_TILE)));
-        gs->has_custom_aim = false;
+        if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
+
+        gs->has_custom_aim = true;
         gs->golfer.facing_angle = gs->aim_angle;
         gs->caddy.facing_angle = gs->aim_angle;
+
+        /* Club recommendation for this distance */
+        gs->current_club = recommend_club_for_distance(gs->aim_distance_yds, SURF_TEE);
+        gs->has_custom_club = false;
     }
-    
-    /* Club recommendation */
-    int32_t yds = golf_distance_to_pin_yards(gs);
-    gs->current_club = recommend_club_for_distance(yds, SURF_TEE);
     
     gs->swing.state = SWING_STATE_READY;
     gs->swing.cursor_pos = gs->swing.sweetspot_center;
@@ -1387,6 +1434,7 @@ void golf_select_club(GolfState *gs, ClubType club) {
             }
         }
         gs->current_club = club;
+        gs->has_custom_club = true;
         if (!gs->has_custom_aim) {
             const ClubData *cd = golf_get_club_data(gs->current_club);
             gs->aim_distance_yds = cd->nominal_yards;
@@ -1435,8 +1483,8 @@ void golf_set_aim_target(GolfState *gs, fixed target_fx, fixed target_fy) {
     if (golf_is_high_column(gs, tgx, tgy)) {
         gs->current_club = CLUB_LW;
         set_banner(gs, "LOB WEDGE SELECTED - HIGH COLUMN TARGET!", 90);
-    } else {
-        /* Auto-select optimal club */
+    } else if (!gs->has_custom_club) {
+        /* Auto-select optimal club unless player manually picked one */
         gs->current_club = recommend_club_for_distance(gs->aim_distance_yds, gs->ball.current_surf);
     }
 }
@@ -2090,23 +2138,64 @@ void golf_tick(GolfState *gs) {
                 golf_golfer_arrive_at_ball(gs);
             }
             
-            /* Aim toward pin */
+            /* Aim toward pin / fairway */
             if (gs->has_pin) {
-                gs->aim_target_x = TO_FIXED(gs->pin_gx) + FIXED_HALF;
-                gs->aim_target_y = TO_FIXED(gs->pin_gy) + FIXED_HALF;
-                fixed dx = gs->aim_target_x - gs->ball.x;
-                fixed dy = gs->aim_target_y - gs->ball.y;
-                gs->aim_angle = fixed_atan2(dy, dx);
-                fixed dist_tiles = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+                fixed full_dx = (TO_FIXED(gs->pin_gx) + FIXED_HALF) - gs->ball.x;
+                fixed full_dy = (TO_FIXED(gs->pin_gy) + FIXED_HALF) - gs->ball.y;
+                fixed full_dist_tiles = fixed_sqrt(FMUL(full_dx, full_dx) + FMUL(full_dy, full_dy));
+                int32_t pin_yds = FROM_FIXED(FMUL(full_dist_tiles, TO_FIXED(YARDS_PER_TILE)));
+
+                fixed target_x = TO_FIXED(gs->pin_gx) + FIXED_HALF;
+                fixed target_y = TO_FIXED(gs->pin_gy) + FIXED_HALF;
+
+                if (pin_yds > 210) {
+                    /* If still far out (par 5 second shot), start flag on fairway between 60% and 80% to green */
+                    int pct = 60 + (int)(core_rand() % 21);
+                    fixed ratio = (pct * FIXED_ONE) / 100;
+                    fixed raw_tx = gs->ball.x + FMUL(full_dx, ratio);
+                    fixed raw_ty = gs->ball.y + FMUL(full_dy, ratio);
+                    int base_gx = FROM_FIXED(raw_tx);
+                    int base_gy = FROM_FIXED(raw_ty);
+                    int best_gx = base_gx;
+                    int best_gy = base_gy;
+                    bool found_fairway = false;
+                    for (int r = 0; r <= 5 && !found_fairway; ++r) {
+                        for (int dy = -r; dy <= r && !found_fairway; ++dy) {
+                            for (int dx = -r; dx <= r && !found_fairway; ++dx) {
+                                int test_x = base_gx + dx;
+                                int test_y = base_gy + dy;
+                                if (test_x >= 1 && test_x < GRID_W - 1 && test_y >= 1 && test_y < GRID_H - 1) {
+                                    if (gs->grid[test_x][test_y].surface == SURF_FAIRWAY) {
+                                        best_gx = test_x;
+                                        best_gy = test_y;
+                                        found_fairway = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    target_x = TO_FIXED(best_gx) + FIXED_HALF;
+                    target_y = TO_FIXED(best_gy) + FIXED_HALF;
+                }
+
+                gs->aim_target_x = target_x;
+                gs->aim_target_y = target_y;
+                fixed adx = target_x - gs->ball.x;
+                fixed ady = target_y - gs->ball.y;
+                gs->aim_angle = fixed_atan2(ady, adx);
+                fixed dist_tiles = fixed_sqrt(FMUL(adx, adx) + FMUL(ady, ady));
                 gs->aim_distance_yds = FROM_FIXED(FMUL(dist_tiles, TO_FIXED(YARDS_PER_TILE)));
-                gs->has_custom_aim = false;
+                if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
+                gs->has_custom_aim = true;
+                gs->golfer.facing_angle = gs->aim_angle;
+                gs->caddy.facing_angle = gs->aim_angle;
+
+                gs->current_club = recommend_club_for_distance(gs->aim_distance_yds, gs->ball.current_surf);
+                gs->has_custom_club = false;
             }
             
             gs->swing.state = SWING_STATE_READY;
             gs->swing.cursor_pos = gs->swing.sweetspot_center;
-            
-            int32_t yds = golf_distance_to_pin_yards(gs);
-            gs->current_club = recommend_club_for_distance(yds, gs->ball.current_surf);
         }
     } else if (gs->ball.state == BALL_WATER) {
         if (gs->prev_ball_gx < 0) gs->prev_ball_gx = 0;

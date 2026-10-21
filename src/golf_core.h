@@ -504,6 +504,7 @@ typedef struct {
     fixed aim_target_y;
     int32_t aim_distance_yds; /* Distance in yards to aim target */
     bool has_custom_aim;    /* True if player explicitly placed aim spot */
+    bool has_custom_club;   /* True if player explicitly cycled/selected club */
     bool aim_planted;       /* True if player locked aim flag and camera returned to golfer */
     int32_t shot_origin_gx; /* Launch tile coordinates to allow hitting out of obstacles */
     int32_t shot_origin_gy;

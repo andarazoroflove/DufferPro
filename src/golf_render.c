@@ -3506,8 +3506,9 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
         draw_rect_alpha(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(20, 28, 40), 235);
         draw_rect_border(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(80, 120, 160));
         
-        /* 752px wide Power Meter Track */
-        int trk_x = sg_x + 14, trk_y = sg_y + 10, trk_w = 752, trk_h = 24;
+        /* 752px wide Power Meter Track (Centered cleanly in bottom panel) */
+        int trk_x = sg_x + 14, trk_w = 752, trk_h = 30;
+        int trk_y = sg_y + (sg_h - trk_h) / 2;
         draw_rect(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(28, 38, 50));
         draw_rect_border(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(70, 85, 105));
         
@@ -3528,23 +3529,6 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
         int needle_x = trk_x + (trk_w * gs->swing.cursor_pos) / FIXED_ONE;
         draw_rect(rc, needle_x - 2, trk_y - 3, 5, trk_h + 6, COLOR_RGB(255, 255, 255));
         draw_rect_border(rc, needle_x - 3, trk_y - 4, 7, trk_h + 8, COLOR_RGB(20, 20, 20));
-        
-        /* Status prompt below track */
-        if (!gs->aim_planted) {
-            draw_text(rc, sg_x + 65, sg_y + 44, "[A] PLACE AIM FLAG  |  D-PAD / STICK: AIM  |  [L1]/[R1]: CLUB", COLOR_RGB(255, 235, 90), true);
-        } else if (gs->swing.state == SWING_STATE_READY) {
-            if (gs->golfer.state == GOLFER_STATE_WALKING) {
-                draw_text(rc, sg_x + 150, sg_y + 44, "WALKING TO BALL... (SPACE TO SKIP)", COLOR_RGB(175, 215, 255), true);
-            } else {
-                draw_text(rc, sg_x + 75, sg_y + 44, "[A] START SWING GAUGE  |  [B] RE-AIM  |  [L1]/[R1]: CLUB", COLOR_RGB(255, 255, 255), true);
-            }
-        } else if (gs->swing.state == SWING_STATE_POWER) {
-            draw_text(rc, sg_x + 110, sg_y + 44, "[A] LOCK POWER (OR AUTO-BOUNCE AT 100%)", COLOR_RGB(255, 245, 120), true);
-        } else if (gs->swing.state == SWING_STATE_ACCURACY) {
-            draw_text(rc, sg_x + 140, sg_y + 44, "[A] STRIKE IN GOLDEN SWEETSPOT!", COLOR_RGB(255, 210, 45), true);
-        } else {
-            draw_text(rc, sg_x + 200, sg_y + 44, "BALL IN FLIGHT...", COLOR_RGB(165, 215, 255), true);
-        }
     }
     
     /* 4. Floating Notification Banner */

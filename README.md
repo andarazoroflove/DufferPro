@@ -95,16 +95,17 @@
 - **`Start`:** Randomize course hole layout and cycle theme (Bushwood $\leftrightarrow$ La Playa $\leftrightarrow$ Nocturnal Green)
 
 ### Anbernic RG-353V (Native PortMaster / EmulationStation Ports)
-- **`D-Pad` / `Left Stick`:** Adjust aim angle (Left/Right) / Cycle clubs (Up/Down)
-- **`L1` / `R1` Shoulders:** Previous / Next club
-- **`L2` / `R2` Triggers:** Fine 1-degree precision aim
-- **`A` Button:** Action (Start swing / Lock power / Lock sweetspot accuracy / Arrive at ball)
-- **`B` Button:** Cancel swing / Re-center camera on ball
-- **`X` Button:** Toggle Sneak On mode (Ranger pursuit!)
-- **`Y` Button:** Instant random course hole generator
-- **`Right Stick`:** Free camera pan across course
-- **`Start`:** Replay current hole from tee
-- **`Select`:** Switch between Play Mode and Course Architect (Build Mode)
+- **D-Pad:** Jumps one square at a time on the map (rapid tile construction in Build Mode / discrete square aim step in Play Mode)
+- **Left Stick:** Smooth sub-pixel cursor movement in Build Mode / micro-precision 1-degree aiming & yardage tuning in Play Mode
+- **L1 / R1 Shoulders:** Previous / Next club (Driver $\leftrightarrow$ Putter)
+- **L2 / R2 Triggers:** Fine 1-degree precision aim
+- **A Button:** Action (Start swing / Lock power / Lock sweetspot accuracy / Arrive at ball)
+- **B Button:** Cancel swing / Re-center camera on ball
+- **X Button:** Toggle Sneak On mode (Ranger pursuit!) / Brush size
+- **Y Button:** Instant random course hole generator
+- **Right Stick:** Free camera pan across course (Zero drift, deadzone 14,000)
+- **Start:** Replay current hole from tee
+- **Select:** Switch between Play Mode and Course Architect (Build Mode)
 
 ---
 

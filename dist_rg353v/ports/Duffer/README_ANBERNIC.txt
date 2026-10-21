@@ -23,7 +23,10 @@ INSTALLATION (SD CARD COPY):
      /roms/ports/Duffer/Duffer.gptk
      /roms/ports/Duffer/gamecontrollerdb.txt
      /roms/ports/Duffer/cover.png
+     /roms/ports/Duffer/title.png
+     /roms/ports/Duffer/README_ANBERNIC.txt
      /roms/ports/Duffer/libs/libSDL2-2.0.so.0
+     /roms/ports/Duffer/libs/libSDL2.so
 
    If using Two SD Cards (TF2 - Game Card):
      Copy Duffer.sh and the Duffer/ directory directly into the "ports" folder
@@ -42,11 +45,12 @@ HANDHELD CONTROLS (NATIVE PORT):
     [B] Button / SELECT     : Exit to EmulationStation
 
   IN-GAME (PLAY MODE):
-    D-Pad Left / Right      : Aim Angle (Fine adjustment)
-    Left Analog Stick       : Aim Angle (Smooth rotation)
-    D-Pad Up / Down         : Cycle Club (Wood / Iron / Wedge / Putter)
-    L1 / R1 Shoulder Buttons: Previous / Next Club
-    L2 / R2 Triggers        : Precision 1-Degree Aim Adjust
+    D-Pad Up/Down/Left/Right: Jump Aim Reticle ONE SQUARE AT A TIME on map!
+    Left Analog Stick       : Micro-Precision Aiming:
+                              - Tilt Left / Right: Ultra-precise 1-degree rotation
+                              - Tilt Up / Down: 1-yard distance fine-tuning
+    L1 / R1 Shoulder Buttons: Previous / Next Club (Driver <-> Putter)
+    L2 / R2 Triggers        : Fine 1-Degree Aim Adjust
     [A] Button              : Action Key:
                               - Click 1: Start 3-Click Swing
                               - Click 2: Lock Power
@@ -55,16 +59,18 @@ HANDHELD CONTROLS (NATIVE PORT):
     [B] Button              : Cancel Swing / Center Camera on Ball
     [X] Button              : Toggle SNEAK ON Mode / Avoid Marshall Ranger
     [Y] Button              : Generate Random Hole (Instant New Course!)
-    Right Analog Stick      : Pan Camera freely across course
+    Right Analog Stick      : Pan Camera freely across course (Zero drift, deadzone 14000)
     START Button            : Replay Current Hole from Tee
     SELECT Button           : Switch to COURSE BUILDER MODE
 
   COURSE BUILDER MODE:
-    Left Stick / D-Pad      : Move Construction Cursor
-    [A] Button              : Paint / Apply Selected Tool (Green, Sand, Water, etc.)
+    D-Pad Up/Down/Left/Right: JUMP ONE SQUARE AT A TIME on the map for rapid construction!
+    Left Analog Stick       : Glide Cursor SMOOTHLY across the map
+    [A] Button              : Paint / Apply Selected Tool (Green, Sand, Water, Trees, etc.)
     [B] Button              : Bulldoze / Clear
     [X] Button              : Toggle Brush Size (1x1 <-> 2x2)
     L1 / R1 Shoulder Buttons: Cycle Construction Tools
+    L2 / R2 Triggers        : Cycle Category (Terrain -> Course -> Scenery)
     SELECT Button           : Return to Play Mode
 
 ================================================================================
@@ -75,10 +81,11 @@ Also included is the authentic bare-metal GBA cartridge ROM (duffer_pro.gba).
 INSTALLATION:
 1. Copy "duffer_pro.gba" into your SD card's "gba" folder:
    /roms/gba/duffer_pro.gba  (or /roms2/gba/duffer_pro.gba)
-2. In EmulationStation, go to Game Boy Advance, select "DUFFER PRO", and play!
+2. (Optional) Copy "duffer_pro.sav" alongside the ROM for pre-configured 64KB save data.
+3. Open Game Boy Advance in EmulationStation, select "DUFFER PRO", and play!
 
 CONTROLS (GBA):
-  D-Pad Left / Right : Aim Stick & Flag
+  D-Pad Left / Right : Aim Stick & Flag (magnetic pin snap)
   D-Pad Up / Down    : Change Club
   [A] Button         : Drop Aim Flag (Sound Chimes + Camera Pops to Golfer) ->
                        Press [A] again to Take Shot!

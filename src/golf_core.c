@@ -912,6 +912,7 @@ void golf_replay_hole(GolfState *gs) {
     gs->strokes = 0;
     gs->score_rel_par = 0;
     gs->hole_completed = false;
+    gs->aim_planted = false;
     gs->caddy_eaten = false;
     gs->caddy_eaten_timer = 0;
     gs->raver_passed_out_timer = 0;
@@ -977,6 +978,8 @@ void golf_init(GolfState *gs) {
     gs->raver_passed_out_timer = 0;
     gs->build_category = BUILD_CAT_TERRAIN;
     gs->current_tool = TOOL_FAIRWAY;
+    gs->edit_phase = EDIT_PHASE_CHOOSING;
+    gs->aim_planted = false;
     gs->brush_size = 1;
     gs->club_funds = 150000; /* $150,000 SimGolf initial budget */
     
@@ -1078,6 +1081,7 @@ void golf_reset_ball_to_tee(GolfState *gs) {
     
     gs->swing.state = SWING_STATE_READY;
     gs->swing.cursor_pos = gs->swing.sweetspot_center;
+    gs->aim_planted = false;
     gs->strokes = 0;
     gs->score_rel_par = 0;
     gs->hole_completed = false;
@@ -1101,15 +1105,20 @@ void golf_reset_ball_to_tee(GolfState *gs) {
 void golf_set_mode(GolfState *gs, GameMode mode) {
     gs->mode = mode;
     if (mode == MODE_PLAY) {
-        set_banner(gs, "PLAY MODE - CLICK BALL TO SWING", 120);
+        gs->aim_planted = false;
+        set_banner(gs, "PLAY MODE - AIM RETICLE & PRESS [A] TO LOCK", 120);
     } else if (mode == MODE_BUILD) {
-        set_banner(gs, "DESIGN MODE - SCULPT & BEAUTIFY COURSE", 120);
+        gs->edit_phase = EDIT_PHASE_CHOOSING;
+        set_banner(gs, "COURSE ARCHITECT - [L1]/[R1] SELECT ITEM, [A] CONFIRM", 120);
     }
 }
 
 void golf_set_tool(GolfState *gs, BuildTool tool) {
     if (tool < TOOL_COUNT) {
         gs->current_tool = tool;
+        if (tool <= TOOL_BULLDOZE) gs->build_category = BUILD_CAT_TERRAIN;
+        else if (tool <= TOOL_CART) gs->build_category = BUILD_CAT_COURSE;
+        else gs->build_category = BUILD_CAT_SCENERY;
     }
 }
 
@@ -1544,6 +1553,7 @@ void golf_swing_click(GolfState *gs) {
             gs->swing.locked_accuracy = gs->swing.cursor_pos - gs->swing.sweetspot_center;
             gs->swing.state = SWING_STATE_RESOLVED;
             gs->golfer.state = GOLFER_STATE_WATCHING;
+            gs->aim_planted = false;
             
             {
                 const ClubData *club = golf_get_club_data(gs->current_club);
@@ -2051,6 +2061,7 @@ void golf_tick(GolfState *gs) {
             gs->ball.vx = 0;
             gs->ball.vy = 0;
             gs->ball.state = BALL_IDLE;
+            gs->aim_planted = false;
             gs->ball.current_surf = golf_get_surface_at(gs, gs->ball.x, gs->ball.y);
             
             /* Check gallery applause if ball settled close to the cup */
@@ -2111,6 +2122,7 @@ void golf_tick(GolfState *gs) {
         gs->ball.vy = 0;
         gs->ball.vz = 0;
         gs->ball.state = BALL_IDLE;
+        gs->aim_planted = false;
         gs->ball.current_surf = golf_get_surface_at(gs, gs->ball.x, gs->ball.y);
         gs->swing.state = SWING_STATE_READY;
         gs->swing.cursor_pos = gs->swing.sweetspot_center;
@@ -3014,4 +3026,36 @@ int golf_get_clubhouse_proximity(const GolfState *gs, fixed view_x, fixed view_y
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     return pct;
+}
+
+const char *golf_get_tool_name(BuildTool tool) {
+    static const char *names[TOOL_COUNT] = {
+        "FAIRWAY", "GREEN", "SAND TRAP", "ROUGH", "WATER HAZARD",
+        "CART PATH", "RAISE TILE (+)", "LOWER TILE (-)", "BULLDOZE",
+        "TEE BOX", "PIN & CUP", "WOOD BRIDGE", "BENCH", "GOLF CART",
+        "PINE TREE", "OAK TREE", "PALM TREE", "CHERRY BLOSSOM",
+        "FLOWERING BUSH", "WILDFLOWERS", "BOULDER ROCK", "CLUBHOUSE"
+    };
+    if (tool >= 0 && tool < TOOL_COUNT) return names[tool];
+    return "UNKNOWN";
+}
+
+const char *golf_get_tool_category_name(BuildTool tool) {
+    if (tool <= TOOL_BULLDOZE) return "TERRAIN";
+    if (tool <= TOOL_CART) return "COURSE";
+    return "SCENERY";
+}
+
+const char *golf_get_surface_name(SurfaceType surf) {
+    switch (surf) {
+        case SURF_FAIRWAY: return "FAIRWAY";
+        case SURF_GREEN: return "GREEN";
+        case SURF_TEE: return "TEE";
+        case SURF_SAND: return "SAND";
+        case SURF_ROUGH: return "ROUGH";
+        case SURF_WATER: return "WATER";
+        case SURF_CARTPATH: return "PATH";
+        case SURF_BRIDGE: return "BRIDGE";
+        default: return "ROUGH";
+    }
 }

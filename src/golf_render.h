@@ -17,7 +17,8 @@
 
 /* Render Context */
 typedef struct {
-    uint32_t *framebuffer;  /* 1024x768 32-bit ARGB (0xAARRGGBB) */
+    uint32_t *framebuffer;      /* 1024x768 32-bit ARGB (0xAARRGGBB) */
+    uint32_t *hud_framebuffer;  /* Optional 1024x768 HUD overlay buffer */
     int32_t camera_x;
     int32_t camera_y;
     int32_t mouse_gx;       /* Hovered grid tile */
@@ -40,6 +41,8 @@ bool screen_to_world_fixed(const GolfState *gs, int32_t sx, int32_t sy, int32_t 
 
 /* Main Draw Entrypoint */
 void render_frame(RenderContext *rc, const GolfState *gs);
+void render_world(RenderContext *rc, const GolfState *gs);
+void render_hud(RenderContext *rc, const GolfState *gs);
 
 /* Camera helpers */
 void render_center_camera_on(RenderContext *rc, int32_t gx, int32_t gy, int32_t elevation);
@@ -47,6 +50,7 @@ void render_pan_camera(RenderContext *rc, int32_t dx, int32_t dy);
 
 /* UI Text & Shape Blitters */
 void draw_text(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_t color, bool shadow);
+void draw_text_2x(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_t color, bool shadow);
 void draw_rect(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color);
 void draw_rect_alpha(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color, uint8_t alpha);
 void draw_rect_border(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color);

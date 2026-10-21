@@ -136,6 +136,12 @@ typedef enum {
     TOOL_COUNT
 } BuildTool;
 
+/* Build Mode Sub-Phases */
+typedef enum {
+    EDIT_PHASE_CHOOSING = 0,
+    EDIT_PHASE_PLACING
+} EditPhase;
+
 /* Golf Clubs (Descending order of power/distance) */
 typedef enum {
     CLUB_DRV = 0,   /* Driver */
@@ -488,6 +494,7 @@ typedef struct {
     GameMode mode;
     BuildCategory build_category;
     BuildTool current_tool;
+    EditPhase edit_phase;   /* Choosing item vs Placing on map */
     int32_t brush_size;     /* 1 or 2 */
     
     /* Player in Play Mode */
@@ -497,6 +504,7 @@ typedef struct {
     fixed aim_target_y;
     int32_t aim_distance_yds; /* Distance in yards to aim target */
     bool has_custom_aim;    /* True if player explicitly placed aim spot */
+    bool aim_planted;       /* True if player locked aim flag and camera returned to golfer */
     int32_t shot_origin_gx; /* Launch tile coordinates to allow hitting out of obstacles */
     int32_t shot_origin_gy;
     SwingGauge swing;
@@ -575,5 +583,8 @@ int golf_get_water_proximity(const GolfState *gs, fixed view_x, fixed view_y);
 int golf_get_clubhouse_proximity(const GolfState *gs, fixed view_x, fixed view_y);
 void golf_golfer_arrive_at_ball(GolfState *gs);
 bool golf_is_high_column(const GolfState *gs, int32_t gx, int32_t gy);
+const char *golf_get_tool_name(BuildTool tool);
+const char *golf_get_tool_category_name(BuildTool tool);
+const char *golf_get_surface_name(SurfaceType surf);
 
 #endif /* GOLF_CORE_H */

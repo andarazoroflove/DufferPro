@@ -1474,6 +1474,7 @@ static void generate_procedural_graphics(void) {
 /* Initialization */
 void render_init(RenderContext *rc, uint32_t *buffer) {
     rc->framebuffer = buffer;
+    rc->hud_framebuffer = NULL;
     rc->camera_x = 0;
     rc->camera_y = 0;
     rc->mouse_gx = 0;
@@ -1579,7 +1580,11 @@ void draw_rect_alpha(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t
             int px = x + dx;
             if (px < 0 || px >= SCREEN_W) continue;
             int idx = py * SCREEN_W + px;
-            rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], color, alpha);
+            if (rc->hud_framebuffer != NULL && rc->framebuffer == rc->hud_framebuffer) {
+                rc->framebuffer[idx] = COLOR_ARGB(alpha, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+            } else {
+                rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], color, alpha);
+            }
         }
     }
 }
@@ -1622,7 +1627,7 @@ void draw_text(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_
     }
 }
 
-static void draw_text_2x(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_t color, bool shadow) {
+void draw_text_2x(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_t color, bool shadow) {
     if (!str) return;
     int cur_x = x;
     while (*str) {
@@ -2501,21 +2506,10 @@ static void render_ranger(RenderContext *rc, const GolfState *gs, int32_t sx, in
 }
 
 /* ========================================================================= */
-/* MAIN RENDER FRAME                                                         */
+/* WORLD RENDER PASS                                                         */
 /* ========================================================================= */
 
-void render_frame(RenderContext *rc, const GolfState *gs) {
-    rc->tick_count++;
-    
-    if (gs->mode == MODE_SPLASH) {
-        render_splash_screen(rc, rc->tick_count);
-        return;
-    }
-    if (gs->mode == MODE_SETUP) {
-        render_setup_screen(rc, gs, rc->tick_count);
-        return;
-    }
-    
+void render_world(RenderContext *rc, const GolfState *gs) {
     static CourseTheme s_last_rendered_theme = (CourseTheme)-1;
     if (gs->theme != s_last_rendered_theme) {
         generate_procedural_graphics_themed(gs->theme);
@@ -3278,8 +3272,8 @@ void render_frame(RenderContext *rc, const GolfState *gs) {
         }
     }
     
-    /* 3. Aim Line & Reticle in Play Mode */
-    if (gs->mode == MODE_PLAY && gs->ball.state == BALL_IDLE) {
+    /* 3. High-Visibility Game Boy Aim Line, Reticle & Planted Flag in Play Mode */
+    if (gs->mode == MODE_PLAY && (gs->ball.state == BALL_IDLE || !gs->aim_planted)) {
         int bsx, bsy;
         world_to_screen_fixed(gs->ball.x, gs->ball.y, gs->ball.ground_z, rc->camera_x, rc->camera_y, &bsx, &bsy);
         
@@ -3287,71 +3281,147 @@ void render_frame(RenderContext *rc, const GolfState *gs) {
         int asx, asy;
         world_to_screen_fixed(gs->aim_target_x, gs->aim_target_y, gz_aim, rc->camera_x, rc->camera_y, &asx, &asy);
         
-        /* Dashed Line */
-        int steps = 24;
+        /* 1. Trajectory Flight Arc (Dashed Line with High-Contrast Golden / White Pips) */
+        int steps = 30;
         for (int i = 0; i <= steps; ++i) {
-            if ((i % 2) == 0) continue;
+            if ((i % 3) == 0) continue;
             int px = bsx + ((asx - bsx) * i) / steps;
             int py = bsy + ((asy - bsy) * i) / steps;
-            if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(255, 235, 90);
+            uint32_t dot_col = (i % 2 == 0) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 225, 60);
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    int dpx = px + ox, dpy = py + oy;
+                    if (dpx >= 0 && dpx < SCREEN_W && dpy >= 0 && dpy < SCREEN_H) {
+                        if (ox == 0 && oy == 0) rc->framebuffer[dpy * SCREEN_W + dpx] = dot_col;
+                        else rc->framebuffer[dpy * SCREEN_W + dpx] = COLOR_RGB(15, 20, 25);
+                    }
+                }
             }
         }
         
-        /* Landing Reticle Ring */
-        for (int a = 0; a < 256; a += 16) {
-            int rx = asx + FROM_FIXED(FMUL(TO_FIXED(8), fixed_cos((uint8_t)a)));
-            int ry = asy + FROM_FIXED(FMUL(TO_FIXED(4), fixed_sin((uint8_t)a)));
+        /* 2. Soft Ground Shadow at landing point */
+        draw_drop_shadow(rc, asx, asy, 22, 10, 140);
+        
+        /* 3. Concentric Isometric Reticle Rings (2:1 aspect ratio) */
+        int rad_out_x = 24, rad_out_y = 12;
+        int rad_in_x = 12, rad_in_y = 6;
+        
+        /* Outer ring */
+        for (int a = 0; a < 256; a += 8) {
+            int rx = asx + FROM_FIXED(FMUL(TO_FIXED(rad_out_x), fixed_cos((uint8_t)a)));
+            int ry = asy + FROM_FIXED(FMUL(TO_FIXED(rad_out_y), fixed_sin((uint8_t)a)));
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int px = rx + dx, py = ry + dy;
+                    if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
+                        rc->framebuffer[py * SCREEN_W + px] = (dx == 0 && dy == 0) ? COLOR_RGB(255, 235, 60) : COLOR_RGB(20, 20, 20);
+                    }
+                }
+            }
+        }
+        
+        /* Inner ring */
+        for (int a = 0; a < 256; a += 12) {
+            int rx = asx + FROM_FIXED(FMUL(TO_FIXED(rad_in_x), fixed_cos((uint8_t)a)));
+            int ry = asy + FROM_FIXED(FMUL(TO_FIXED(rad_in_y), fixed_sin((uint8_t)a)));
             if (rx >= 0 && rx < SCREEN_W && ry >= 0 && ry < SCREEN_H) {
-                rc->framebuffer[ry * SCREEN_W + rx] = COLOR_RGB(255, 235, 90);
+                rc->framebuffer[ry * SCREEN_W + rx] = COLOR_RGB(255, 255, 255);
             }
         }
         
-        char aim_buf[32];
-        snprintf(aim_buf, sizeof(aim_buf), "%d YDS", gs->aim_distance_yds);
-        draw_text(rc, asx - 18, asy - 14, aim_buf, COLOR_RGB(255, 245, 120), true);
+        /* 4 Cardinal Crosshair Ticks */
+        draw_rect(rc, asx - 32, asy - 1, 8, 2, COLOR_RGB(255, 235, 60));
+        draw_rect(rc, asx + 24, asy - 1, 8, 2, COLOR_RGB(255, 235, 60));
+        draw_rect(rc, asx - 1, asy - 18, 2, 6, COLOR_RGB(255, 235, 60));
+        draw_rect(rc, asx - 1, asy + 12, 2, 6, COLOR_RGB(255, 235, 60));
+        
+        /* 4. Large Flagstick & Animated Waving Pennant */
+        int pole_h = 36;
+        int pole_top_y = asy - pole_h;
+        for (int y = pole_top_y; y <= asy; ++y) {
+            uint32_t stripe = ((asy - y) / 5 % 2 == 0) ? COLOR_RGB(245, 245, 250) : COLOR_RGB(225, 45, 45);
+            draw_rect(rc, asx - 1, y, 2, 1, stripe);
+            draw_rect(rc, asx + 1, y, 1, 1, COLOR_RGB(30, 30, 30));
+        }
+        /* Golden Finial Ball at top */
+        draw_rect(rc, asx - 2, pole_top_y - 3, 4, 4, COLOR_RGB(255, 220, 50));
+        draw_rect_border(rc, asx - 2, pole_top_y - 3, 4, 4, COLOR_RGB(130, 90, 20));
+        
+        /* Waving Pennant Triangular Flag */
+        int wave_shift = ((rc->tick_count / 8) % 4);
+        for (int dy = 0; dy < 14; ++dy) {
+            int flag_w = 22 - (dy * 20) / 14 + (dy < 6 ? wave_shift : 0);
+            int fy = pole_top_y + 2 + dy;
+            draw_rect(rc, asx + 2, fy, flag_w, 1, (dy % 4 < 2) ? COLOR_RGB(235, 40, 40) : COLOR_RGB(255, 65, 65));
+            draw_rect(rc, asx + 2 + flag_w, fy, 1, 1, COLOR_RGB(120, 20, 20));
+        }
+        
+        /* 5. Yardage & Surface Badge (Large high-contrast pill box) */
+        SurfaceType surf = golf_get_surface_at(gs, gs->aim_target_x, gs->aim_target_y);
+        const char *surf_name = golf_get_surface_name(surf);
+        char badge_text[64];
+        snprintf(badge_text, sizeof(badge_text), "%d YDS  %s", gs->aim_distance_yds, surf_name);
+        int badge_tw = (int)strlen(badge_text) * 8;
+        int badge_w = badge_tw + 20;
+        int badge_h = 24;
+        int badge_x = asx - badge_w / 2;
+        int badge_y = pole_top_y - 28;
+        draw_rect_alpha(rc, badge_x, badge_y, badge_w, badge_h, COLOR_RGB(16, 24, 32), 225);
+        draw_rect_border(rc, badge_x, badge_y, badge_w, badge_h, gs->aim_planted ? COLOR_RGB(95, 225, 125) : COLOR_RGB(255, 215, 65));
+        draw_text(rc, badge_x + 10, badge_y + 8, badge_text, COLOR_RGB(255, 255, 255), true);
+        
+        /* Aim Status Tag */
+        if (gs->aim_planted) {
+            draw_rect_alpha(rc, asx - 44, asy + 14, 88, 18, COLOR_RGB(20, 55, 30), 225);
+            draw_rect_border(rc, asx - 44, asy + 14, 88, 18, COLOR_RGB(80, 235, 120));
+            draw_text(rc, asx - 36, asy + 19, "AIM LOCKED", COLOR_RGB(140, 255, 160), true);
+        } else {
+            /* Bouncing prompt arrow */
+            int bounce_y = ((rc->tick_count / 6) % 6);
+            draw_text(rc, asx - 22, badge_y - 12 - bounce_y, "[A] LOCK", COLOR_RGB(255, 235, 90), true);
+        }
     }
-    
-    /* 4. Minimap Radar */
+}
+
+/* ========================================================================= */
+/* HUD & UI RENDER PASS                                                      */
+/* ========================================================================= */
+
+void render_hud(RenderContext *rc, const GolfState *gs) {
+    /* 1. Minimap Radar */
     render_minimap(rc, gs);
     
-    /* 5. Modern Glassmorphism HUD Overlay */
-    /* Top Status Bar (0..46 px) */
-    draw_rect_alpha(rc, 0, 0, SCREEN_W, 46, COLOR_RGB(16, 24, 32), 225);
+    /* 2. Top Status Bar (0..46 px) - High Contrast, Big & Readable, NO BRANDING */
+    draw_rect_alpha(rc, 0, 0, SCREEN_W, 46, COLOR_RGB(16, 24, 32), 235);
     draw_rect(rc, 0, 46, SCREEN_W, 1, COLOR_RGB(65, 85, 110));
     
-    /* Title Badge */
-    draw_text_2x(rc, 14, 8, "DUFFER PRO", COLOR_RGB(235, 195, 65), true);
-    draw_text(rc, 14, 30, "CHAMPIONSHIP GOLF CLUB", COLOR_RGB(155, 185, 215), false);
+    /* Section 1: Hole, Par, Yards, Stroke, Pin distance */
+    char hole_buf[64];
+    snprintf(hole_buf, sizeof(hole_buf), "HOLE 1  PAR %d  %d YDS", gs->par, gs->hole_yards);
+    draw_text_2x(rc, 16, 7, hole_buf, COLOR_RGB(255, 235, 90), true);
     
-    /* Hole & Score Panel */
-    char stat_buf[128];
-    snprintf(stat_buf, sizeof(stat_buf), "HOLE 1  PAR %d  %d YDS", gs->par, gs->hole_yards);
-    draw_text(rc, 220, 10, stat_buf, COLOR_RGB(240, 245, 250), true);
-    char stroke_buf[64];
-    snprintf(stroke_buf, sizeof(stroke_buf), "STROKE %d", gs->strokes);
-    draw_text(rc, 220, 26, stroke_buf, COLOR_RGB(200, 220, 240), true);
+    char stroke_buf[128];
+    snprintf(stroke_buf, sizeof(stroke_buf), "STROKE %d   PIN: %d YDS", gs->strokes, golf_distance_to_pin_yards(gs));
+    draw_text(rc, 16, 28, stroke_buf, COLOR_RGB(230, 240, 255), true);
     
-    /* SimGolf Fun Rating Stars */
-    int stars = (gs->fun_rating * 5) / 100;
-    char star_buf[64];
-    snprintf(star_buf, sizeof(star_buf), "FUN: %d/5 STARS (%d%%)", stars, gs->fun_rating);
-    draw_text(rc, 425, 10, star_buf, COLOR_RGB(255, 215, 65), true);
+    /* Section 2: Wind and Economy */
+    char wind_buf[64];
+    snprintf(wind_buf, sizeof(wind_buf), "WIND: %d MPH", gs->wind.speed);
+    draw_text_2x(rc, 380, 7, wind_buf, COLOR_RGB(135, 215, 255), true);
     
-    /* Economy Funds */
-    char fund_buf[64];
-    snprintf(fund_buf, sizeof(fund_buf), "FUNDS: $%d", gs->club_funds);
-    draw_text(rc, 425, 26, fund_buf, COLOR_RGB(115, 225, 115), true);
+    char eco_buf[128];
+    snprintf(eco_buf, sizeof(eco_buf), "FUNDS: $%d   FUN: %d%%", gs->club_funds, gs->fun_rating);
+    draw_text(rc, 380, 28, eco_buf, COLOR_RGB(120, 235, 120), true);
     
-    /* Top Bar Buttons: Replay Hole, Randomize Hole and Mode Selector */
-    int btn_replay_x = SCREEN_W - 410;
-    draw_rect_alpha(rc, btn_replay_x, 8, 125, 30, COLOR_RGB(35, 65, 55), 210);
-    draw_rect_border(rc, btn_replay_x, 8, 125, 30, COLOR_RGB(95, 175, 135));
-    draw_text(rc, btn_replay_x + 18, 17, "REPLAY HOLE", COLOR_RGB(255, 255, 255), true);
+    /* Section 3: Action Buttons */
+    int btn_replay_x = SCREEN_W - 390;
+    draw_rect_alpha(rc, btn_replay_x, 8, 115, 30, COLOR_RGB(35, 65, 55), 210);
+    draw_rect_border(rc, btn_replay_x, 8, 115, 30, COLOR_RGB(95, 175, 135));
+    draw_text(rc, btn_replay_x + 14, 17, "REPLAY HOLE", COLOR_RGB(255, 255, 255), true);
     
-    int btn_rand_x = SCREEN_W - 275;
-    draw_rect_alpha(rc, btn_rand_x, 8, 125, 30, COLOR_RGB(35, 55, 75), 210);
-    draw_rect_border(rc, btn_rand_x, 8, 125, 30, COLOR_RGB(85, 125, 165));
+    int btn_rand_x = SCREEN_W - 265;
+    draw_rect_alpha(rc, btn_rand_x, 8, 115, 30, COLOR_RGB(35, 55, 75), 210);
+    draw_rect_border(rc, btn_rand_x, 8, 115, 30, COLOR_RGB(85, 125, 165));
     draw_text(rc, btn_rand_x + 10, 17, "RANDOM HOLE", COLOR_RGB(255, 255, 255), true);
     
     int btn_mode_x = SCREEN_W - 140;
@@ -3360,159 +3430,162 @@ void render_frame(RenderContext *rc, const GolfState *gs) {
     draw_rect_border(rc, btn_mode_x, 8, 125, 30, COLOR_RGB(255, 255, 255));
     draw_text(rc, btn_mode_x + 18, 17, (gs->mode == MODE_PLAY) ? "PLAY MODE" : "DESIGN MODE", COLOR_RGB(255, 255, 255), true);
     
-    /* 6. Bottom Control Deck (Height 70 px) */
-    int btm_y = SCREEN_H - 70;
-    draw_rect_alpha(rc, 0, btm_y, SCREEN_W, 70, COLOR_RGB(16, 24, 32), 235);
-    draw_rect(rc, 0, btm_y, SCREEN_W, 1, COLOR_RGB(65, 85, 110));
+    /* 3. Bottom Control Deck (Height 76 px, y = 692..768) */
+    int btm_y = SCREEN_H - 76;
+    draw_rect_alpha(rc, 0, btm_y, SCREEN_W, 76, COLOR_RGB(16, 24, 32), 240);
+    draw_rect(rc, 0, btm_y, SCREEN_W, 2, COLOR_RGB(55, 80, 110));
     
     if (gs->mode == MODE_BUILD) {
-        /* Design Mode: Category Tabs at Top of Deck */
-        int tab_w = 110;
-        for (int c = 0; c < BUILD_CAT_COUNT; ++c) {
-            int tx = 10 + c * (tab_w + 6);
-            int ty = btm_y - 24;
-            bool active = (gs->build_category == (BuildCategory)c);
-            draw_rect_alpha(rc, tx, ty, tab_w, 24, active ? COLOR_RGB(45, 75, 105) : COLOR_RGB(25, 35, 45), 220);
-            draw_rect_border(rc, tx, ty, tab_w, 24, active ? COLOR_RGB(235, 195, 65) : COLOR_RGB(60, 75, 90));
-            const char *cat_names[3] = { "1. TERRAIN", "2. COURSE", "3. SCENERY" };
-            draw_text(rc, tx + 12, ty + 7, cat_names[c], active ? COLOR_RGB(255, 255, 255) : COLOR_RGB(165, 175, 185), true);
+        /* COURSE ARCHITECT (Continuous 22-Tool Overhaul - NO TABS) */
+        /* Active Selected Item Card on left */
+        int card_x = 12, card_y = btm_y + 6, card_w = 240, card_h = 64;
+        draw_rect_alpha(rc, card_x, card_y, card_w, card_h, COLOR_RGB(24, 36, 50), 220);
+        draw_rect_border(rc, card_x, card_y, card_w, card_h, (gs->edit_phase == EDIT_PHASE_PLACING) ? COLOR_RGB(95, 225, 125) : COLOR_RGB(255, 215, 65));
+        
+        char cat_str[64];
+        snprintf(cat_str, sizeof(cat_str), "[%s  %d/%d]", golf_get_tool_category_name(gs->current_tool), gs->current_tool + 1, TOOL_COUNT);
+        draw_text(rc, card_x + 10, card_y + 6, cat_str, COLOR_RGB(160, 200, 235), true);
+        draw_text_2x(rc, card_x + 10, card_y + 20, golf_get_tool_name(gs->current_tool), COLOR_RGB(255, 235, 90), true);
+        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
+            draw_text(rc, card_x + 10, card_y + 45, "[A] CONFIRM CHOICE", COLOR_RGB(120, 240, 120), true);
+        } else {
+            draw_text(rc, card_x + 10, card_y + 45, "PLACING  |  [B] BACK", COLOR_RGB(255, 215, 65), true);
         }
         
-        /* Tool buttons based on active tab */
-        int btn_x = 10;
-        int btn_y = btm_y + 8;
-        int bw = 85;
-        int bh = 32;
-        
-        if (gs->build_category == BUILD_CAT_TERRAIN) {
-            BuildTool t_list[8] = { TOOL_FAIRWAY, TOOL_GREEN, TOOL_SAND, TOOL_ROUGH, TOOL_WATER, TOOL_CARTPATH, TOOL_RAISE, TOOL_LOWER };
-            const char *t_names[8] = { "FAIRWAY", "GREEN", "SAND", "ROUGH", "WATER", "PATH", "RAISE +", "LOWER -" };
-            for (int i = 0; i < 8; ++i) {
-                bool sel = (gs->current_tool == t_list[i]);
-                draw_rect_alpha(rc, btn_x, btn_y, bw, bh, sel ? COLOR_RGB(55, 105, 75) : COLOR_RGB(28, 42, 54), 210);
-                draw_rect_border(rc, btn_x, btn_y, bw, bh, sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(70, 90, 110));
-                draw_text(rc, btn_x + 12, btn_y + 11, t_names[i], COLOR_RGB(255, 255, 255), true);
-                btn_x += bw + 8;
+        /* Middle Control Area */
+        int mid_x = 260, mid_y = btm_y + 6, mid_w = 620, mid_h = 64;
+        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
+            /* 5-Item Continuous Carousel */
+            draw_rect_alpha(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(20, 28, 40), 235);
+            draw_rect_border(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(70, 100, 130));
+            
+            for (int off = -2; off <= 2; ++off) {
+                int t_idx = (gs->current_tool + off + TOOL_COUNT) % TOOL_COUNT;
+                int item_x = mid_x + 8 + (off + 2) * 120;
+                int item_y = mid_y + 6;
+                bool is_sel = (off == 0);
+                draw_rect_alpha(rc, item_x, item_y, 116, 34, is_sel ? COLOR_RGB(45, 115, 75) : COLOR_RGB(28, 40, 54), 220);
+                draw_rect_border(rc, item_x, item_y, 116, 34, is_sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(65, 85, 110));
+                draw_text(rc, item_x + 6, item_y + 4, golf_get_tool_category_name((BuildTool)t_idx), is_sel ? COLOR_RGB(255, 245, 150) : COLOR_RGB(140, 165, 190), false);
+                draw_text(rc, item_x + 6, item_y + 18, golf_get_tool_name((BuildTool)t_idx), is_sel ? COLOR_RGB(255, 255, 255) : COLOR_RGB(200, 215, 230), true);
             }
-            /* Bulldoze button */
-            bool sel_b = (gs->current_tool == TOOL_BULLDOZE);
-            draw_rect_alpha(rc, btn_x, btn_y, bw, bh, sel_b ? COLOR_RGB(165, 45, 45) : COLOR_RGB(45, 25, 25), 210);
-            draw_rect_border(rc, btn_x, btn_y, bw, bh, sel_b ? COLOR_RGB(255, 120, 120) : COLOR_RGB(95, 50, 50));
-            draw_text(rc, btn_x + 10, btn_y + 11, "BULLDOZE", COLOR_RGB(255, 255, 255), true);
-        } else if (gs->build_category == BUILD_CAT_COURSE) {
-            BuildTool t_list[5] = { TOOL_TEE, TOOL_PIN, TOOL_BRIDGE, TOOL_BENCH, TOOL_CART };
-            const char *t_names[5] = { "TEE BOX", "CUP / PIN", "BRIDGE", "BENCH", "GOLF CART" };
-            for (int i = 0; i < 5; ++i) {
-                bool sel = (gs->current_tool == t_list[i]);
-                draw_rect_alpha(rc, btn_x, btn_y, bw + 10, bh, sel ? COLOR_RGB(55, 105, 75) : COLOR_RGB(28, 42, 54), 210);
-                draw_rect_border(rc, btn_x, btn_y, bw + 10, bh, sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(70, 90, 110));
-                draw_text(rc, btn_x + 10, btn_y + 11, t_names[i], COLOR_RGB(255, 255, 255), true);
-                btn_x += bw + 18;
-            }
-        } else if (gs->build_category == BUILD_CAT_SCENERY) {
-            BuildTool t_list[8] = { TOOL_PINE, TOOL_OAK, TOOL_PALM, TOOL_FLOWERING, TOOL_BUSH, TOOL_FLOWERS, TOOL_ROCK, TOOL_CLUBHOUSE };
-            const char *t_names[8] = { "PINE", "OAK", "PALM", "CHERRY", "AZALEA", "FLOWERS", "ROCK", "CLUBHOUSE" };
-            for (int i = 0; i < 8; ++i) {
-                bool sel = (gs->current_tool == t_list[i]);
-                int w_btn = (i == 7) ? 95 : bw;
-                draw_rect_alpha(rc, btn_x, btn_y, w_btn, bh, sel ? COLOR_RGB(55, 105, 75) : COLOR_RGB(28, 42, 54), 210);
-                draw_rect_border(rc, btn_x, btn_y, w_btn, bh, sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(70, 90, 110));
-                draw_text(rc, btn_x + 8, btn_y + 11, t_names[i], COLOR_RGB(255, 255, 255), true);
-                btn_x += w_btn + 6;
-            }
+            draw_text(rc, mid_x + 18, mid_y + 46, "[L1] PREV  |  [R1] NEXT  |  [A] CONFIRM ITEM  |  [B] PLACING MODE", COLOR_RGB(200, 220, 240), true);
+        } else {
+            /* Placing HUD */
+            draw_rect_alpha(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(20, 38, 28), 235);
+            draw_rect_border(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(80, 180, 110));
+            draw_text_2x(rc, mid_x + 20, mid_y + 8, "[A] PLACE / PAINT TILE", COLOR_RGB(255, 255, 255), true);
+            draw_text(rc, mid_x + 20, mid_y + 30, "[B] FINISH & SELECT DIFFERENT ITEM", COLOR_RGB(255, 215, 65), true);
+            draw_text(rc, mid_x + 20, mid_y + 46, "D-PAD: STEP TILE  |  L-STICK: GLIDE  |  L1/R1: QUICK CYCLE", COLOR_RGB(180, 215, 240), false);
         }
         
         /* Brush Size toggle right */
         int brush_x = SCREEN_W - 130;
-        draw_rect_alpha(rc, brush_x, btn_y, 115, bh, COLOR_RGB(35, 55, 75), 210);
-        draw_rect_border(rc, brush_x, btn_y, 115, bh, COLOR_RGB(105, 145, 185));
-        char b_buf[32];
-        snprintf(b_buf, sizeof(b_buf), "BRUSH: %s", (gs->brush_size == 1) ? "1x1" : "3x3");
-        draw_text(rc, brush_x + 12, btn_y + 11, b_buf, COLOR_RGB(255, 255, 255), true);
-        
-        /* Tooltip Guidance */
-        draw_text(rc, 14, btm_y + 48, "LEFT CLICK to paint / sculpt / place  |  RIGHT DRAG to pan camera  |  TAB to switch modes", COLOR_RGB(145, 175, 195), false);
+        draw_rect_alpha(rc, brush_x, btm_y + 6, 118, 64, COLOR_RGB(35, 55, 75), 220);
+        draw_rect_border(rc, brush_x, btm_y + 6, 118, 64, COLOR_RGB(105, 145, 185));
+        draw_text(rc, brush_x + 14, btm_y + 12, "BRUSH SIZE", COLOR_RGB(180, 210, 240), true);
+        char bsz[16];
+        snprintf(bsz, sizeof(bsz), "%s", (gs->brush_size == 1) ? "1 x 1" : "3 x 3");
+        draw_text_2x(rc, brush_x + 24, btm_y + 26, bsz, COLOR_RGB(255, 235, 90), true);
+        draw_text(rc, brush_x + 20, btm_y + 48, "[X] TOGGLE", COLOR_RGB(120, 205, 255), false);
     } else {
-        /* Play Mode HUD: Club Card, Aim Info, and Modern Swing Gauge */
-        /* Club Card */
-        draw_rect_alpha(rc, 14, btm_y + 8, 160, 52, COLOR_RGB(25, 38, 52), 220);
-        draw_rect_border(rc, 14, btm_y + 8, 160, 52, COLOR_RGB(75, 115, 155));
+        /* PLAY MODE HUD: Giant Bottom Shot Bar & Club Card */
+        /* Selected Club Card on left */
+        int card_x = 12, card_y = btm_y + 6, card_w = 210, card_h = 64;
+        draw_rect_alpha(rc, card_x, card_y, card_w, card_h, COLOR_RGB(24, 36, 50), 220);
+        draw_rect_border(rc, card_x, card_y, card_w, card_h, COLOR_RGB(95, 145, 195));
         const ClubData *cdata = golf_get_club_data(gs->current_club);
-        draw_text(rc, 24, btm_y + 14, cdata->name, COLOR_RGB(255, 235, 90), true);
+        draw_text_2x(rc, card_x + 12, card_y + 6, cdata->name, COLOR_RGB(255, 235, 90), true);
         char c_yds[32];
-        snprintf(c_yds, sizeof(c_yds), "MAX: %d YARDS", cdata->nominal_yards);
-        draw_text(rc, 24, btm_y + 28, c_yds, COLOR_RGB(215, 225, 235), false);
-        draw_text(rc, 24, btm_y + 42, "[C] CHANGE CLUB", COLOR_RGB(135, 175, 205), false);
+        snprintf(c_yds, sizeof(c_yds), "MAX: %d YDS", cdata->nominal_yards);
+        draw_text(rc, card_x + 12, card_y + 28, c_yds, COLOR_RGB(230, 240, 250), true);
+        draw_text(rc, card_x + 12, card_y + 44, "[L1]  [R1] CLUB", COLOR_RGB(120, 205, 255), true);
         
-        /* Wind & Target Card */
-        draw_rect_alpha(rc, 184, btm_y + 8, 150, 52, COLOR_RGB(25, 38, 52), 220);
-        draw_rect_border(rc, 184, btm_y + 8, 150, 52, COLOR_RGB(75, 115, 155));
-        char w_buf[32];
-        snprintf(w_buf, sizeof(w_buf), "WIND: %d MPH", gs->wind.speed);
-        draw_text(rc, 194, btm_y + 14, w_buf, COLOR_RGB(135, 215, 255), true);
-        char pin_buf[32];
-        snprintf(pin_buf, sizeof(pin_buf), "TO PIN: %d YDS", golf_distance_to_pin_yards(gs));
-        draw_text(rc, 194, btm_y + 28, pin_buf, COLOR_RGB(240, 245, 250), false);
-        draw_text(rc, 194, btm_y + 42, "CLICK MAP TO AIM", COLOR_RGB(135, 175, 205), false);
+        /* Giant Precision Swing Gauge spanning the rest of bottom */
+        int sg_x = 232, sg_y = btm_y + 6, sg_w = 780, sg_h = 64;
+        draw_rect_alpha(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(20, 28, 40), 235);
+        draw_rect_border(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(80, 120, 160));
         
-        /* 3-Click Precision Swing Gauge */
-        int sg_x = 350;
-        int sg_y = btm_y + 10;
-        int sg_w = 340;
-        int sg_h = 48;
-        draw_rect_alpha(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(22, 32, 44), 235);
-        draw_rect_border(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(95, 135, 175));
-        
-        /* Power meter track */
-        int trk_x = sg_x + 15;
-        int trk_y = sg_y + 10;
-        int trk_w = 310;
-        int trk_h = 16;
-        draw_rect(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(35, 45, 55));
-        draw_rect_border(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(75, 90, 110));
+        /* 752px wide Power Meter Track */
+        int trk_x = sg_x + 14, trk_y = sg_y + 10, trk_w = 752, trk_h = 24;
+        draw_rect(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(28, 38, 50));
+        draw_rect_border(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(70, 85, 105));
         
         /* Golden Sweet Spot Zone */
         int sw_x = trk_x + (trk_w * gs->swing.sweetspot_center) / FIXED_ONE;
         int sw_w = (trk_w * gs->swing.sweetspot_width * 2) / FIXED_ONE;
-        draw_rect(rc, sw_x - sw_w / 2, trk_y + 1, sw_w, trk_h - 2, COLOR_RGB(235, 195, 45));
+        if (sw_w < 20) sw_w = 20;
+        draw_rect(rc, sw_x - sw_w / 2, trk_y + 2, sw_w, trk_h - 4, COLOR_RGB(245, 210, 45));
+        draw_rect_border(rc, sw_x - sw_w / 2, trk_y + 1, sw_w, trk_h - 2, COLOR_RGB(255, 245, 120));
         
-        /* Locked Power fill if locked */
+        /* Green Locked Power Fill */
         if (gs->swing.state >= SWING_STATE_ACCURACY) {
             int fill_w = (trk_w * gs->swing.locked_power) / FIXED_ONE;
-            draw_rect_alpha(rc, trk_x + 1, trk_y + 1, fill_w, trk_h - 2, COLOR_RGB(65, 185, 95), 180);
+            draw_rect_alpha(rc, trk_x + 1, trk_y + 2, fill_w, trk_h - 4, COLOR_RGB(60, 195, 90), 180);
         }
         
-        /* Moving Needle Cursor */
+        /* Needle Cursor (Bold 5px with shadow) */
         int needle_x = trk_x + (trk_w * gs->swing.cursor_pos) / FIXED_ONE;
-        draw_rect(rc, needle_x - 1, trk_y - 3, 3, trk_h + 6, COLOR_RGB(255, 255, 255));
+        draw_rect(rc, needle_x - 2, trk_y - 3, 5, trk_h + 6, COLOR_RGB(255, 255, 255));
+        draw_rect_border(rc, needle_x - 3, trk_y - 4, 7, trk_h + 8, COLOR_RGB(20, 20, 20));
         
-        /* Status prompt text */
-        if (gs->swing.state == SWING_STATE_READY) {
+        /* Status prompt below track */
+        if (!gs->aim_planted) {
+            draw_text(rc, sg_x + 65, sg_y + 44, "[A] PLACE AIM FLAG  |  D-PAD / STICK: AIM  |  [L1]/[R1]: CLUB", COLOR_RGB(255, 235, 90), true);
+        } else if (gs->swing.state == SWING_STATE_READY) {
             if (gs->golfer.state == GOLFER_STATE_WALKING) {
-                draw_text(rc, sg_x + 65, sg_y + 32, "WALKING TO BALL... (SPACE TO SKIP)", COLOR_RGB(175, 215, 255), true);
+                draw_text(rc, sg_x + 150, sg_y + 44, "WALKING TO BALL... (SPACE TO SKIP)", COLOR_RGB(175, 215, 255), true);
             } else {
-                draw_text(rc, sg_x + 40, sg_y + 32, "PRESS 1: SPACE OR CLICK TO START SWING", COLOR_RGB(255, 235, 90), true);
+                draw_text(rc, sg_x + 75, sg_y + 44, "[A] START SWING GAUGE  |  [B] RE-AIM  |  [L1]/[R1]: CLUB", COLOR_RGB(255, 255, 255), true);
             }
         } else if (gs->swing.state == SWING_STATE_POWER) {
-            draw_text(rc, sg_x + 35, sg_y + 32, "PRESS 2: LOCK POWER (OR AUTO-BOUNCE AT 100%)", COLOR_RGB(255, 245, 120), true);
+            draw_text(rc, sg_x + 110, sg_y + 44, "[A] LOCK POWER (OR AUTO-BOUNCE AT 100%)", COLOR_RGB(255, 245, 120), true);
         } else if (gs->swing.state == SWING_STATE_ACCURACY) {
-            draw_text(rc, sg_x + 55, sg_y + 32, "PRESS IN GOLD SWEETSPOT TO STRIKE!", COLOR_RGB(255, 205, 45), true);
+            draw_text(rc, sg_x + 140, sg_y + 44, "[A] STRIKE IN GOLDEN SWEETSPOT!", COLOR_RGB(255, 210, 45), true);
         } else {
-            draw_text(rc, sg_x + 115, sg_y + 32, "BALL IN FLIGHT...", COLOR_RGB(165, 215, 255), true);
+            draw_text(rc, sg_x + 200, sg_y + 44, "BALL IN FLIGHT...", COLOR_RGB(165, 215, 255), true);
         }
     }
     
-    /* 7. Floating Notification Banner */
+    /* 4. Floating Notification Banner */
     if (gs->banner_timer > 0) {
-        int ban_w = 480;
-        int ban_h = 36;
+        int ban_w = 520, ban_h = 36;
         int ban_x = SCREEN_W / 2 - ban_w / 2;
-        int ban_y = 65;
+        int ban_y = 55;
         draw_rect_alpha(rc, ban_x, ban_y, ban_w, ban_h, COLOR_RGB(15, 25, 35), 235);
         draw_rect_border(rc, ban_x, ban_y, ban_w, ban_h, COLOR_RGB(255, 215, 65));
         int text_len = (int)strlen(gs->banner_text);
         int tx = ban_x + (ban_w - text_len * 8) / 2;
         draw_text(rc, tx, ban_y + 13, gs->banner_text, COLOR_RGB(255, 245, 120), true);
+    }
+}
+
+/* ========================================================================= */
+/* MAIN RENDER ENTRYPOINT                                                    */
+/* ========================================================================= */
+
+void render_frame(RenderContext *rc, const GolfState *gs) {
+    rc->tick_count++;
+    
+    if (gs->mode == MODE_SPLASH) {
+        render_splash_screen(rc, rc->tick_count);
+        return;
+    }
+    if (gs->mode == MODE_SETUP) {
+        render_setup_screen(rc, gs, rc->tick_count);
+        return;
+    }
+    
+    render_world(rc, gs);
+    
+    if (rc->hud_framebuffer != NULL) {
+        memset(rc->hud_framebuffer, 0, SCREEN_W * SCREEN_H * sizeof(uint32_t));
+        uint32_t *orig_fb = rc->framebuffer;
+        rc->framebuffer = rc->hud_framebuffer;
+        render_hud(rc, gs);
+        rc->framebuffer = orig_fb;
+    } else {
+        render_hud(rc, gs);
     }
 }
 

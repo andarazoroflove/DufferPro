@@ -2,21 +2,21 @@
 # Handheld physical button mapping to Duffer Controls
 
 back = esc
-select = tab
+select = esc
 start = enter
 
 # Face Buttons (Anbernic layout: B = south, A = east, Y = west, X = north)
 a = space
-b = esc
-x = s
+b = b
+x = x
 y = g
 
 # Shoulders & Triggers
-# L1 = Previous Club (q), R1 = Next Club (e)
+# L1 = Previous Club / Build Item (q), R1 = Next Club / Build Item (e)
 l1 = q
 r1 = e
-l2 = left
-r2 = right
+l2 = -
+r2 = =
 
 # D-Pad: jumps one square at a time on the map
 up = up

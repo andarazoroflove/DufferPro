@@ -1,0 +1,14 @@
+# Preserve LF line endings for Linux and Anbernic shell scripts & configs
+*.sh text eol=lf
+*.gptk text eol=lf
+
+# Binary files
+*.aarch64 binary
+*.so binary
+*.so.* binary
+*.gba binary
+*.sav binary
+*.png binary
+*.bmp binary
+*.exe binary
+*.zip binary

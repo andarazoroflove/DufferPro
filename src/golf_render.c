@@ -3825,23 +3825,33 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     /* SNEAK ON Button */
     int btn_sneak_x = 240;
     int btn_sneak_y = 632;
-    draw_rect_alpha(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, COLOR_RGB(25, 60, 35), 235);
-    draw_rect_border(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, COLOR_RGB(255, 215, 65));
+    bool sneak_hover = (rc->mouse_sx >= btn_sneak_x && rc->mouse_sx <= btn_sneak_x + btn_w &&
+                        rc->mouse_sy >= btn_sneak_y && rc->mouse_sy <= btn_sneak_y + btn_h);
+    draw_rect_alpha(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(35, 90, 50) : COLOR_RGB(25, 60, 35), 235);
+    draw_rect_border(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
+    if (sneak_hover) {
+        draw_rect_border(rc, btn_sneak_x - 3, btn_sneak_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
+    }
     draw_text_2x(rc, btn_sneak_x + 51, btn_sneak_y + 15, "SNEAK ON", COLOR_RGB(255, 255, 255), true);
     
     /* PLAY A HOLE Button */
     int btn_play_x = 554;
     int btn_play_y = 632;
-    draw_rect_alpha(rc, btn_play_x, btn_play_y, btn_w, btn_h, COLOR_RGB(25, 45, 80), 235);
-    draw_rect_border(rc, btn_play_x, btn_play_y, btn_w, btn_h, COLOR_RGB(255, 215, 65));
+    bool play_hover = (rc->mouse_sx >= btn_play_x && rc->mouse_sx <= btn_play_x + btn_w &&
+                       rc->mouse_sy >= btn_play_y && rc->mouse_sy <= btn_play_y + btn_h);
+    draw_rect_alpha(rc, btn_play_x, btn_play_y, btn_w, btn_h, play_hover ? COLOR_RGB(35, 75, 120) : COLOR_RGB(25, 45, 80), 235);
+    draw_rect_border(rc, btn_play_x, btn_play_y, btn_w, btn_h, play_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
+    if (play_hover) {
+        draw_rect_border(rc, btn_play_x - 3, btn_play_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
+    }
     draw_text_2x(rc, btn_play_x + 27, btn_play_y + 15, "PLAY A HOLE", COLOR_RGB(255, 255, 255), true);
     
     /* Clear Instruction & Controls */
-    const char *note_text = "Click SNEAK ON for instant round  |  PLAY A HOLE (or ENTER) to customize obstacles";
+    const char *note_text = "Handheld: D-PAD Select | [A] / ENTER Confirm | [X] Sneak On | [Y] Random Hole";
     int ntx = SCREEN_W / 2 - (int)strlen(note_text) * 8 / 2;
     draw_text(rc, ntx, 694, note_text, COLOR_RGB(255, 225, 130), true);
     
-    const char *keys_hint = "Controls: TAB Switch Modes | Mouse Aim & Drag | Arrow Keys Pan Camera | R Replay Hole";
+    const char *keys_hint = "In Game: D-PAD / L-Stick Aim | L1/R1 Clubs | [A] Swing / Hit | [B] Center Camera | SELECT Build";
     int ktx = SCREEN_W / 2 - (int)strlen(keys_hint) * 8 / 2;
     draw_text(rc, ktx, 714, keys_hint, COLOR_RGB(165, 195, 215), false);
     draw_text(rc, SCREEN_W - 120, SCREEN_H - 18, "v" DUFFER_VERSION, COLOR_RGB(135, 165, 195), false);

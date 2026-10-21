@@ -94,15 +94,28 @@
 - **`R` / `L`:** Cycle forward / backward through all 14 clubs (DR $\leftrightarrow$ LW / PT)
 - **`Start`:** Randomize course hole layout and cycle theme (Bushwood $\leftrightarrow$ La Playa $\leftrightarrow$ Nocturnal Green)
 
+### Anbernic RG-353V (Native PortMaster / EmulationStation Ports)
+- **`D-Pad` / `Left Stick`:** Adjust aim angle (Left/Right) / Cycle clubs (Up/Down)
+- **`L1` / `R1` Shoulders:** Previous / Next club
+- **`L2` / `R2` Triggers:** Fine 1-degree precision aim
+- **`A` Button:** Action (Start swing / Lock power / Lock sweetspot accuracy / Arrive at ball)
+- **`B` Button:** Cancel swing / Re-center camera on ball
+- **`X` Button:** Toggle Sneak On mode (Ranger pursuit!)
+- **`Y` Button:** Instant random course hole generator
+- **`Right Stick`:** Free camera pan across course
+- **`Start`:** Replay current hole from tee
+- **`Select`:** Switch between Play Mode and Course Architect (Build Mode)
+
 ---
 
 ## 📦 Downloads & Releases (`v0.710-noonan` / `v0.7.10`)
 
 | Package | Format | Direct Download | Details |
 | :--- | :---: | :---: | :--- |
+| **Anbernic RG-353V Port** | `.zip` (1.5 MB) | [Download Port](Duffer-anbernic-rg353v.zip) | Native ARM64 PortMaster / ES port (`ports/` SD card ready) |
 | **All-in-One Release Bundle** | `.zip` (4.7 MB) | [Download ZIP](https://github.com/andarazoroflove/DufferPro/releases/download/v0.710-noonan/Duffer_Pro_v0.710-noonan.zip) | Windows, macOS Sonoma Universal 2, and GBA builds |
 | **macOS Sonoma App** | `.zip` (1.9 MB) | [Download App](https://github.com/andarazoroflove/DufferPro/releases/download/v0.710-noonan/Duffer_Pro_macOS_Sonoma.zip) | Universal 2 `Duffer Pro.app` (Apple Silicon & Intel) |
-| **Game Boy Advance ROM** | `.gba` (512 KB) | [Download ROM](https://github.com/andarazoroflove/DufferPro/releases/download/v0.710-noonan/duffer_pro.gba) | Real hardware & SuperCard / EverDrive ready |
+| **Game Boy Advance ROM** | `.gba` (512 KB) | [Download ROM](release/anbernic/gba/duffer_pro.gba) | Real hardware & SuperCard / EverDrive / RetroArch ready |
 | **Windows Standalone** | Executable | [View Folder](release/windows/) | `duffer_pro.exe` + `SDL2.dll` (no installer needed) |
 
 ---
@@ -112,6 +125,9 @@
 ```bash
 # Windows (MinGW)
 mingw32-make clean && mingw32-make
+
+# Anbernic RG-353V (ARM64 Ubuntu 20.04 / GLIBC 2.31 cross-compiler via Docker)
+mingw32-make rg353v
 
 # macOS Sonoma (Universal 2 via cross-toolchain or native clang)
 mingw32-make mac

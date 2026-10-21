@@ -1,0 +1,48 @@
+# Duffer Pro - gptokeyb Mapping for Anbernic RG-353V
+# Handheld physical button mapping to Duffer Controls
+
+back = esc
+select = tab
+start = enter
+
+# Face Buttons (Anbernic layout: B = south, A = east, Y = west, X = north)
+# A = Swing / Confirm / Hit / Arrive at ball
+# B = Cancel / Re-aim / Back
+# X = Sneak On mode toggle / Brush toggle
+# Y = Randomize Hole / Random Theme
+a = space
+b = esc
+x = s
+y = g
+
+# Shoulders & Triggers
+# L1 = Previous Club (Up), R1 = Next Club (Down)
+l1 = up
+r1 = down
+# L2 = Aim Left, R2 = Aim Right
+l2 = left
+r2 = right
+
+# D-Pad
+up = up
+down = down
+left = left
+right = right
+
+# Left Analog Stick
+left_analog_up = up
+left_analog_down = down
+left_analog_left = left
+left_analog_right = right
+
+# Right Analog Stick - Camera Panning
+right_analog_up = w
+right_analog_down = s
+right_analog_left = a
+right_analog_right = d
+
+# Deadzone
+deadzone_mode = axial
+deadzone = 4000
+deadzone_scale = 8
+deadzone_delay = 16

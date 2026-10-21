@@ -98,4 +98,12 @@ else
 	bash tools/build_macos.sh
 endif
 
-.PHONY: all clean gba mac macos
+anbernic: rg353v
+rg353v:
+ifeq ($(OS),Windows_NT)
+	wsl -u root -d Debian -- bash /mnt/c/Users/adam/code/Duffer/scripts/build_rg353v.sh
+else
+	bash scripts/build_rg353v.sh
+endif
+
+.PHONY: all clean gba mac macos anbernic rg353v

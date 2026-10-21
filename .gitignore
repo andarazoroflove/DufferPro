@@ -17,9 +17,12 @@ tools/SDL2.dll
 *.png
 !docs/screenshots/*.png
 
-# Allow all files in release bundle
+# Allow all files in release and dist_rg353v
 !release/
 !release/**
+!dist_rg353v/
+!dist_rg353v/**
+!Duffer-anbernic-rg353v.zip
 
 tools/capture_test.exe
 tools/gba_test.exe

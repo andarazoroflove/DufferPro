@@ -60,6 +60,10 @@ typedef enum {
     FEAT_BENCH = 8,
     FEAT_CART = 9,
     FEAT_CLUBHOUSE = 10,  /* Occupied by clubhouse */
+    FEAT_SNACK_SHACK = 11,/* Halfway House / Snack Shack */
+    FEAT_FOUNTAIN = 12,   /* Sparkling Water Fountain */
+    FEAT_LIGHTHOUSE = 13, /* Harbor Lighthouse & Boathouse */
+    FEAT_TV_TOWER = 14,   /* WCKS TV Broadcast Tower */
     FEAT_COUNT
 } FeatureType;
 
@@ -123,7 +127,7 @@ typedef enum {
     TOOL_BENCH,
     TOOL_CART,
     
-    /* Scenery Tab */
+    /* Scenery & Buildings */
     TOOL_PINE,
     TOOL_OAK,
     TOOL_PALM,
@@ -131,10 +135,33 @@ typedef enum {
     TOOL_BUSH,
     TOOL_FLOWERS,
     TOOL_ROCK,
+    TOOL_FOUNTAIN,
+    TOOL_SNACK_SHACK,
+    TOOL_LIGHTHOUSE,
+    TOOL_TV_TOWER,
     TOOL_CLUBHOUSE,
     
     TOOL_COUNT
 } BuildTool;
+
+/* Shot Shaping (SimGolf style) */
+typedef enum {
+    SHOT_NORMAL = 0,
+    SHOT_HIGH_LOB,
+    SHOT_LOW_PUNCH,
+    SHOT_DRAW,
+    SHOT_FADE,
+    SHOT_SHAPE_COUNT
+} ShotShape;
+
+/* Golfer Attitude / Mood */
+typedef enum {
+    ATTITUDE_IN_THE_ZONE = 0,
+    ATTITUDE_HAPPY,
+    ATTITUDE_CALM,
+    ATTITUDE_NERVOUS,
+    ATTITUDE_STEAMING
+} GolferAttitude;
 
 /* Build Mode Sub-Phases */
 typedef enum {
@@ -394,8 +421,55 @@ typedef enum {
     AUDIO_EVT_ZOMBIE = 28,
     AUDIO_EVT_SEAMONSTER = 29,
     AUDIO_EVT_BURP = 30,
-    AUDIO_EVT_GOLFER_JUMP = 31
+    AUDIO_EVT_GOLFER_JUMP = 31,
+    AUDIO_EVT_SAND_SPLASH = 32,
+    AUDIO_EVT_UI_CLICK = 33,
+    AUDIO_EVT_CASH_REGISTER = 34,
+    AUDIO_EVT_SAD_TROMBONE = 35,
+    AUDIO_EVT_BIRDIE_FANFARE = 36,
+    AUDIO_EVT_MOOD_HAPPY = 37,
+    AUDIO_EVT_MOOD_GRUMBLE = 38,
+    AUDIO_EVT_FIZZ_POUR = 39
 } GolfAudioEvent;
+
+/* Living AI Rival Golfer & Ball Flight Trails */
+#define MAX_RIVALS 5
+#define RIVAL_TRAIL_LEN 12
+#define PLAYER_TRAIL_LEN 16
+
+typedef enum {
+    RIVAL_STATE_WAITING = 0,
+    RIVAL_STATE_AIMING,
+    RIVAL_STATE_WATCHING,
+    RIVAL_STATE_WALKING,
+    RIVAL_STATE_FINISHED
+} RivalState;
+
+typedef struct {
+    char name[20];
+    uint32_t shirt_color;
+    uint32_t hat_color;
+    int32_t skill;          /* 1..10 */
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    fixed ball_x, ball_y, ball_z, ball_ground_z;
+    fixed ball_vx, ball_vy, ball_vz;
+    bool ball_in_flight;
+    int32_t strokes;
+    int32_t total_rel_par;
+    int32_t holes_finished;
+    RivalState state;
+    uint8_t facing_angle;
+    int32_t mood;           /* 0..100 */
+    int32_t walk_frame;
+    int32_t wait_timer;
+    char speech_text[44];
+    int32_t speech_timer;
+    fixed trail_x[RIVAL_TRAIL_LEN];
+    fixed trail_y[RIVAL_TRAIL_LEN];
+    fixed trail_z[RIVAL_TRAIL_LEN];
+    int32_t trail_len;
+} RivalGolfer;
 
 /* Tumbleweeds for La Playa Desert Theme */
 #define MAX_TUMBLEWEEDS 8
@@ -471,8 +545,12 @@ typedef struct {
     
     /* SimGolf Hole Rating & Economics */
     int32_t fun_rating;     /* 0..100 (maps to 0..5 stars) */
+    int32_t happiness_rating; /* 0..100 SimGolf Guest Happiness */
     int32_t difficulty_rating; /* 1..10 */
+    int32_t challenge_rating_x100; /* e.g. 174 = 1.74 */
     int32_t club_funds;     /* Dollars */
+    int32_t tournament_purse; /* Dollars */
+    int32_t sim_speed;      /* 0=Paused, 1=Normal, 2=Fast */
     
     /* Course Theme & Generation Scales (1..5) */
     CourseTheme theme;
@@ -499,6 +577,10 @@ typedef struct {
     
     /* Player in Play Mode */
     ClubType current_club;
+    ShotShape shot_shape;
+    int32_t golfer_mood;    /* 0..100 */
+    char golfer_speech[48];
+    int32_t golfer_speech_timer;
     uint8_t aim_angle;      /* 0..255 */
     fixed aim_target_x;     /* Aim landing spot in grid units (fixed 16.16) */
     fixed aim_target_y;
@@ -508,15 +590,22 @@ typedef struct {
     bool aim_planted;       /* True if player locked aim flag and camera returned to golfer */
     int32_t shot_origin_gx; /* Launch tile coordinates to allow hitting out of obstacles */
     int32_t shot_origin_gy;
+    fixed ball_trail_x[PLAYER_TRAIL_LEN];
+    fixed ball_trail_y[PLAYER_TRAIL_LEN];
+    fixed ball_trail_z[PLAYER_TRAIL_LEN];
+    int32_t ball_trail_len;
     SwingGauge swing;
     BallEntity ball;
     GolferEntity golfer;
     CaddyEntity caddy;
+    RivalGolfer rivals[MAX_RIVALS];
     SpectatorEntity spectators[MAX_SPECTATORS];
     int32_t spectator_count;
     BeverageCartEntity bev_cart;
     GopherEntity gopher;
     CarlEntity carl;
+    char carl_speech[48];
+    int32_t carl_speech_timer;
     int32_t gopher_encounter_count;
     int32_t carl_cooldown;
 
@@ -544,6 +633,7 @@ void golf_init(GolfState *gs);
 void golf_generate_terrain(GolfState *gs, uint32_t seed);
 void golf_generate_terrain_scaled(GolfState *gs, uint32_t seed, int trees, int bushes, int rocks, int water);
 void golf_place_default_routing(GolfState *gs);
+void golf_generate_hole_keep_theme(GolfState *gs, uint32_t seed);
 void golf_randomize_hole(GolfState *gs, uint32_t seed);
 void golf_replay_hole(GolfState *gs);
 void golf_start_sneak_on(GolfState *gs);
@@ -571,6 +661,12 @@ void golf_set_aim_target(GolfState *gs, fixed target_x, fixed target_y);
 void golf_swing_click(GolfState *gs);
 void golf_execute_shot(GolfState *gs);
 void golf_reset_ball_to_tee(GolfState *gs);
+void golf_set_shot_shape(GolfState *gs, ShotShape shape);
+const char *golf_get_shot_shape_name(ShotShape shape);
+GolferAttitude golf_get_attitude(const GolfState *gs);
+const char *golf_get_attitude_name(GolferAttitude att);
+int32_t golf_get_tool_cost(BuildTool tool);
+const char *golf_get_tournament_name(CourseTheme theme);
 
 /* Physics & Simulation Tick (60 Hz deterministic fixed-point) */
 void golf_tick(GolfState *gs);

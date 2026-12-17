@@ -13,6 +13,9 @@ void golf_audio_start_intro_music(void) {}
 void golf_audio_stop_intro_music(void) {}
 void golf_audio_update_ambient(fixed wind_speed, int water_proximity_percent) { (void)wind_speed; (void)water_proximity_percent; }
 void golf_audio_update_ambient_pro(fixed wind_speed, int water_proximity_percent, int clubhouse_proximity_percent) { (void)wind_speed; (void)water_proximity_percent; (void)clubhouse_proximity_percent; }
+void golf_audio_toggle_lounge_music(void) {}
+bool golf_audio_is_lounge_music_on(void) { return false; }
+void golf_audio_set_theme(int theme) { (void)theme; }
 #else
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_audio.h>
@@ -94,6 +97,14 @@ static float s_m_bass_phase = 0.0f;
 static float s_m_chord_phase[3] = { 0.0f, 0.0f, 0.0f };
 static float s_m_lead_phase = 0.0f;
 static float s_m_kick_phase = 0.0f;
+
+/* SimGolf Lounge Mode & Theme Wildlife */
+static int s_current_theme = 0;
+static bool s_lounge_music_on = false;
+static float s_lounge_vol = 0.0f;
+static uint32_t s_lounge_clock = 0;
+static float s_l_bass_phase = 0.0f;
+static float s_l_ep_phases[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
 /* Chord triads for 8 measures: Em, D, Em, C, D, Em, C, D */
 static const float s_caddy_chords[8][3] = {
@@ -684,6 +695,102 @@ static float synthesize_sfx_sample(SfxVoice *v) {
             break;
         }
 
+        case SFX_SAND_SPLASH: {
+            /* Heavy bunker sand trap blast: soft thud + gritty granular sand spray */
+            float sand_thump = sinf(2.0f * (float)M_PI * (115.0f * expf(-t * 16.0f)) * t) * expf(-t * 20.0f) * 0.70f;
+            float spray_env = (t < 0.05f) ? (t / 0.05f) : expf(-(t - 0.05f) * 8.5f);
+            float grit = audio_noise() * spray_env * 0.85f;
+            float patter = sinf(2.0f * (float)M_PI * 1950.0f * t) * audio_noise() * expf(-t * 12.0f) * 0.35f;
+            out = (sand_thump + grit + patter) * v->volume * 1.15f;
+            break;
+        }
+
+        case SFX_UI_CLICK: {
+            /* Crisp SimGolf wooden/marimba click */
+            float env = expf(-t * 52.0f);
+            float tone = sinf(2.0f * (float)M_PI * 720.0f * t) * 0.65f +
+                         sinf(2.0f * (float)M_PI * 1440.0f * t) * 0.35f;
+            out = tone * env * v->volume * 0.80f;
+            break;
+        }
+
+        case SFX_CASH_REGISTER: {
+            /* Mechanical drawer slide + bright double bell CHA-CHING! */
+            float drawer = (t < 0.06f) ? (audio_noise() * expf(-t * 40.0f) * 0.45f) : 0.0f;
+            float chime_t = (t > 0.05f) ? (t - 0.05f) : 0.0f;
+            float bell = 0.0f;
+            if (t >= 0.05f) {
+                float env = expf(-chime_t * 10.5f);
+                bell = (sinf(2.0f * (float)M_PI * 1760.0f * chime_t) * 0.55f +
+                        sinf(2.0f * (float)M_PI * 2637.0f * chime_t) * 0.45f +
+                        sinf(2.0f * (float)M_PI * 3520.0f * chime_t) * 0.30f) * env;
+            }
+            out = (drawer + bell) * v->volume * 0.90f;
+            break;
+        }
+
+        case SFX_SAD_TROMBONE: {
+            /* Comical descending 4-note brass trombone: Wah - Wah - Wah - Waaaah... */
+            static const float notes[4] = { 233.08f, 220.00f, 207.65f, 196.00f };
+            int idx = (progress < 0.22f) ? 0 : ((progress < 0.44f) ? 1 : ((progress < 0.66f) ? 2 : 3));
+            float seg_t = (idx < 3) ? (fmodf(t, 0.24f)) : (t - 0.66f);
+            float f = notes[idx];
+            if (idx == 3 && seg_t > 0.08f) f -= (seg_t - 0.08f) * 28.0f;
+            float vib = sinf(2.0f * (float)M_PI * 6.5f * t) * 2.5f;
+            float ph = 2.0f * (float)M_PI * (f + vib) * t;
+            float brass = sinf(ph) * 0.60f + sinf(ph * 2.0f) * 0.40f + sinf(ph * 3.0f) * 0.22f;
+            float env = (seg_t < 0.02f) ? (seg_t / 0.02f) : expf(-seg_t * ((idx == 3) ? 2.4f : 5.0f));
+            out = brass * env * v->volume * 0.95f;
+            break;
+        }
+
+        case SFX_BIRDIE_FANFARE: {
+            /* Country club bright brass + chime major-9th arpeggio! */
+            static const float notes[5] = { 523.25f, 659.25f, 783.99f, 987.77f, 1174.66f };
+            float chord = 0.0f;
+            for (int n = 0; n < 5; ++n) {
+                float nt = t - n * 0.085f;
+                if (nt >= 0.0f) {
+                    float env = (nt < 0.01f) ? (nt / 0.01f) : expf(-nt * 3.2f);
+                    float w = sinf(2.0f * (float)M_PI * notes[n] * nt) +
+                              0.35f * sinf(4.0f * (float)M_PI * notes[n] * nt);
+                    chord += w * env * 0.24f;
+                }
+            }
+            out = chord * v->volume * 1.10f;
+            break;
+        }
+
+        case SFX_MOOD_HAPPY: {
+            /* Ascending two-note SimGolf happy sparkle */
+            float f = (t < 0.10f) ? 783.99f : 1174.66f;
+            float st = (t < 0.10f) ? t : (t - 0.10f);
+            float env = expf(-st * 16.0f);
+            out = (sinf(2.0f * (float)M_PI * f * t) + 0.35f * sinf(4.0f * (float)M_PI * f * t)) * env * v->volume * 0.85f;
+            break;
+        }
+
+        case SFX_MOOD_GRUMBLE: {
+            /* Grumpy Judge Smails comic low mutter */
+            float f = 132.0f + sinf(t * 24.0f) * 18.0f - progress * 25.0f;
+            float ph = 2.0f * (float)M_PI * f * t;
+            float mod = 0.6f + 0.4f * sinf(t * 38.0f);
+            float env = sinf(progress * (float)M_PI);
+            out = (sinf(ph) * 0.6f + sinf(ph * 2.1f) * 0.4f) * mod * env * v->volume * 0.90f;
+            break;
+        }
+
+        case SFX_FIZZ_POUR: {
+            /* Crystal ice clink + cold beverage fizzy pour */
+            float clink = (sinf(2.0f * (float)M_PI * 3150.0f * t) * 0.5f +
+                           sinf(2.0f * (float)M_PI * 4420.0f * t) * 0.35f) * expf(-t * 19.0f);
+            float fizz_env = (t > 0.04f) ? sinf(((t - 0.04f) / 0.55f) * (float)M_PI) : 0.0f;
+            if (fizz_env < 0.0f) fizz_env = 0.0f;
+            float fizz = audio_noise() * fizz_env * 0.38f;
+            out = (clink + fizz) * v->volume * 0.95f;
+            break;
+        }
+
         default:
             break;
     }
@@ -773,6 +880,42 @@ static void synthesize_music_sample(uint32_t clock, float vol, float *out_l, flo
     *out_r = (drum * 0.5f + bass * 0.5f + chord * 0.35f + lead * 0.55f) * vol;
 }
 
+/* Soft SimGolf Country-Club Lounge Groove (Rhodes + Upright Bass) */
+static void synthesize_lounge_sample(uint32_t clock, float vol, float *out_l, float *out_r) {
+    /* Smooth 96 BPM Bossa groove: Fmaj7 -> Bbmaj7 -> Gm7 -> C9 */
+    static const float chords[4][4] = {
+        { 174.61f, 261.63f, 329.63f, 440.00f }, /* Fmaj7 */
+        { 233.08f, 349.23f, 440.00f, 587.33f }, /* Bbmaj7 */
+        { 196.00f, 293.66f, 349.23f, 466.16f }, /* Gm7 */
+        { 261.63f, 329.63f, 466.16f, 587.33f }  /* C9 */
+    };
+    static const float bass_roots[4] = { 87.31f, 116.54f, 98.00f, 130.81f };
+    uint32_t bar_samples = AUDIO_SAMPLE_RATE * 2; /* ~2s per chord bar */
+    uint32_t bar = (clock / bar_samples) % 4;
+    uint32_t bar_pos = clock % bar_samples;
+    float t_bar = (float)bar_pos / (float)AUDIO_SAMPLE_RATE;
+
+    /* Warm upright bass on beat 1 & dotted-quarter syncopation */
+    float b_env = (t_bar < 0.85f) ? expf(-t_bar * 2.8f) : expf(-(t_bar - 0.85f) * 3.2f);
+    float b_freq = bass_roots[bar] * ((t_bar >= 0.85f && t_bar < 1.35f) ? 1.5f : 1.0f);
+    s_l_bass_phase += 2.0f * (float)M_PI * b_freq / (float)AUDIO_SAMPLE_RATE;
+    if (s_l_bass_phase > 2.0f * (float)M_PI) s_l_bass_phase -= 2.0f * (float)M_PI;
+    float bass = (sinf(s_l_bass_phase) * 0.8f + 0.2f * sinf(s_l_bass_phase * 2.0f)) * b_env * 0.30f;
+
+    /* Rhodes Electric Piano soft bossa stabs */
+    float ep_t = fmodf(t_bar, 0.50f);
+    float ep_env = (ep_t < 0.01f) ? (ep_t / 0.01f) : expf(-ep_t * 3.6f);
+    float ep = 0.0f;
+    for (int n = 0; n < 4; ++n) {
+        s_l_ep_phases[n] += 2.0f * (float)M_PI * chords[bar][n] / (float)AUDIO_SAMPLE_RATE;
+        if (s_l_ep_phases[n] > 2.0f * (float)M_PI) s_l_ep_phases[n] -= 2.0f * (float)M_PI;
+        ep += sinf(s_l_ep_phases[n]) * ep_env * 0.085f;
+    }
+
+    *out_l = (bass + ep * 0.65f) * vol;
+    *out_r = (bass + ep * 0.35f) * vol;
+}
+
 /* Audio Callback (Runs on audio thread) */
 static void audio_callback(void *userdata, Uint8 *stream, int len) {
     (void)userdata;
@@ -802,19 +945,33 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             clubhouse_sample = murmur * s_clubhouse_current_vol * 0.4f;
         }
         
-        /* 4. Procedural Bird Chirps */
+        /* 4. Procedural Theme Wildlife (Songbirds / Desert Hawk / Nocturnal Owl) */
         float bird_left = 0.0f;
         float bird_right = 0.0f;
         
         if (s_bird_active) {
             float b_prog = (float)s_bird_pos / (float)s_bird_dur;
-            float freq_mod = sinf(b_prog * 4.0f * (float)M_PI) * 500.0f;
+            float freq_mod;
+            float b_env;
+            if (s_current_theme == 1) {
+                /* Desert Hawk downward canyon cry */
+                freq_mod = -b_prog * 750.0f;
+                b_env = sinf(b_prog * (float)M_PI);
+            } else if (s_current_theme == 2) {
+                /* Nocturnal Owl twin hoot ("hoo... hoo-hoo!") */
+                freq_mod = -b_prog * 60.0f;
+                float pulse = (b_prog < 0.32f) ? sinf((b_prog / 0.32f) * (float)M_PI) : ((b_prog > 0.48f) ? sinf(((b_prog - 0.48f) / 0.52f) * (float)M_PI) : 0.0f);
+                b_env = pulse;
+            } else {
+                /* Bushwood Songbird trill */
+                freq_mod = sinf(b_prog * 4.0f * (float)M_PI) * 500.0f;
+                b_env = sinf(b_prog * (float)M_PI);
+            }
             float freq = s_bird_base_freq + freq_mod;
             s_bird_phase += 2.0f * (float)M_PI * freq / (float)AUDIO_SAMPLE_RATE;
             if (s_bird_phase > 2.0f * (float)M_PI) s_bird_phase -= 2.0f * (float)M_PI;
             
-            float b_env = sinf(b_prog * (float)M_PI);
-            float chirp = sinf(s_bird_phase) * b_env * 0.09f;
+            float chirp = sinf(s_bird_phase) * b_env * 0.085f;
             
             float pan_l = 0.5f - (s_bird_pan * 0.4f);
             float pan_r = 0.5f + (s_bird_pan * 0.4f);
@@ -824,7 +981,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             s_bird_pos++;
             if (s_bird_pos >= s_bird_dur) {
                 s_bird_active = false;
-                /* Intervals of quietude between bird calls: 8 to 20 seconds */
+                /* Intervals of quietude between calls: 8 to 20 seconds */
                 s_bird_timer_samples = AUDIO_SAMPLE_RATE * 8 + (s_audio_rand % (AUDIO_SAMPLE_RATE * 12));
             }
         } else {
@@ -832,8 +989,16 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             if (s_bird_timer_samples <= 0) {
                 s_bird_active = true;
                 s_bird_pos = 0;
-                s_bird_dur = AUDIO_SAMPLE_RATE / 6 + (s_audio_rand % (AUDIO_SAMPLE_RATE / 8));
-                s_bird_base_freq = 2400.0f + (float)(s_audio_rand % 1200);
+                if (s_current_theme == 1) {
+                    s_bird_dur = AUDIO_SAMPLE_RATE * 45 / 100;
+                    s_bird_base_freq = 1650.0f + (float)(s_audio_rand % 300);
+                } else if (s_current_theme == 2) {
+                    s_bird_dur = AUDIO_SAMPLE_RATE * 85 / 100;
+                    s_bird_base_freq = 490.0f + (float)(s_audio_rand % 60);
+                } else {
+                    s_bird_dur = AUDIO_SAMPLE_RATE / 6 + (s_audio_rand % (AUDIO_SAMPLE_RATE / 8));
+                    s_bird_base_freq = 2400.0f + (float)(s_audio_rand % 1200);
+                }
                 s_bird_pan = audio_noise();
                 s_bird_phase = 0.0f;
             }
@@ -956,7 +1121,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             }
         }
         
-        /* 6. Procedural Intro Screen Melody */
+        /* 6. Procedural Intro Screen Melody & Lounge Groove */
         float music_left = 0.0f;
         float music_right = 0.0f;
         if (s_intro_music_active || s_intro_music_vol > 0.001f) {
@@ -966,6 +1131,13 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             } else {
                 synthesize_music_sample(s_music_sample_clock, s_intro_music_vol, &music_left, &music_right);
                 s_music_sample_clock++;
+            }
+        } else if (s_lounge_music_on || s_lounge_vol > 0.001f) {
+            float l_target = s_lounge_music_on ? 0.18f : 0.0f;
+            s_lounge_vol += (l_target - s_lounge_vol) * 0.0003f;
+            if (s_lounge_vol > 0.001f) {
+                synthesize_lounge_sample(s_lounge_clock, s_lounge_vol, &music_left, &music_right);
+                s_lounge_clock++;
             }
         }
         
@@ -1091,6 +1263,14 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
             case SFX_SEAMONSTER:       v->total_samples = AUDIO_SAMPLE_RATE * 150 / 100; v->volume = 1.45f; break;
             case SFX_BURP:             v->total_samples = AUDIO_SAMPLE_RATE * 55 / 100; v->volume = 1.55f; break;
             case SFX_GOLFER_JUMP:      v->total_samples = AUDIO_SAMPLE_RATE * 24 / 100; v->volume = 1.15f; break;
+            case SFX_SAND_SPLASH:      v->total_samples = AUDIO_SAMPLE_RATE * 45 / 100; v->volume = 1.25f; break;
+            case SFX_UI_CLICK:         v->total_samples = AUDIO_SAMPLE_RATE * 10 / 100; v->volume = 0.85f; break;
+            case SFX_CASH_REGISTER:    v->total_samples = AUDIO_SAMPLE_RATE * 48 / 100; v->volume = 0.95f; break;
+            case SFX_SAD_TROMBONE:     v->total_samples = AUDIO_SAMPLE_RATE * 140 / 100; v->volume = 1.15f; break;
+            case SFX_BIRDIE_FANFARE:   v->total_samples = AUDIO_SAMPLE_RATE * 115 / 100; v->volume = 1.25f; break;
+            case SFX_MOOD_HAPPY:       v->total_samples = AUDIO_SAMPLE_RATE * 32 / 100; v->volume = 0.95f; break;
+            case SFX_MOOD_GRUMBLE:     v->total_samples = AUDIO_SAMPLE_RATE * 42 / 100; v->volume = 0.95f; break;
+            case SFX_FIZZ_POUR:        v->total_samples = AUDIO_SAMPLE_RATE * 62 / 100; v->volume = 1.05f; break;
             default: v->total_samples = AUDIO_SAMPLE_RATE / 4; break;
         }
     }
@@ -1143,6 +1323,21 @@ void golf_audio_update_ambient_pro(fixed wind_speed, int water_proximity_percent
     if (c_prox < 0.0f) c_prox = 0.0f;
     if (c_prox > 1.0f) c_prox = 1.0f;
     s_clubhouse_target_vol = c_prox * 0.22f;
+}
+
+void golf_audio_toggle_lounge_music(void) {
+    s_lounge_music_on = !s_lounge_music_on;
+    golf_audio_play_sfx(SFX_UI_CLICK);
+}
+
+bool golf_audio_is_lounge_music_on(void) {
+    return s_lounge_music_on;
+}
+
+void golf_audio_set_theme(int theme) {
+    if (theme >= 0 && theme <= 2) {
+        s_current_theme = theme;
+    }
 }
 
 #endif /* !USE_WIN32_GDI */

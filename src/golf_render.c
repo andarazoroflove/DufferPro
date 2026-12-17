@@ -1,5 +1,6 @@
 #include "golf_render.h"
 #include "font8x8.h"
+#include "sim_sprites.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -113,8 +114,12 @@ static uint32_t s_sprite_carl_celebrate[2][SPRITE_CARL_W * SPRITE_CARL_H];
 #define SPRITE_TNT_BOX_H 18
 static uint32_t s_sprite_tnt_box[2][SPRITE_TNT_BOX_W * SPRITE_TNT_BOX_H];
 
-/* Depth Buffer for screen-space occlusion (1024x768) */
-static int32_t s_depth_buffer[SCREEN_W * SCREEN_H];
+/* Fast integer hash for procedural micro-texture & noise */
+static inline uint32_t fast_hash2d(int32_t x, int32_t y) {
+    uint32_t h = (uint32_t)(x * 374761393 + y * 668265263);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
 
 /* Fast PRNG for procedural textures */
 static uint32_t s_tex_rand = 987654321;
@@ -185,8 +190,8 @@ static void draw_drop_shadow(RenderContext *rc, int32_t cx, int32_t cy, int32_t 
     int x1 = cx + rx;
     int y0 = cy - ry;
     int y1 = cy + ry;
-    if (x0 < 0) x0 = 0; if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
-    if (y0 < 0) y0 = 0; if (y1 >= SCREEN_H) y1 = SCREEN_H - 1;
+    if (x0 < 0) x0 = 0; if (x1 >= rc->width) x1 = rc->width - 1;
+    if (y0 < 0) y0 = 0; if (y1 >= rc->height) y1 = rc->height - 1;
     
     int rx2 = rx * rx;
     int ry2 = ry * ry;
@@ -202,7 +207,7 @@ static void draw_drop_shadow(RenderContext *rc, int32_t cx, int32_t cy, int32_t 
                 int factor = 255 - (dist2 * 255) / (rx2 * ry2);
                 int a = (max_alpha * factor) / 255;
                 if (a > 0) {
-                    int idx = y * SCREEN_W + x;
+                    int idx = y * rc->width + x;
                     rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(12, 18, 14), (uint8_t)a);
                 }
             }
@@ -655,20 +660,38 @@ static void generate_procedural_graphics(void) {
         }
     }
     
-    /* 14. Azalea Bush (32x24) */
+    /* 14. Lush Layered Evergreen & Azalea Shrub (32x24) */
     memset(s_sprite_bush, 0, sizeof(s_sprite_bush));
     for (int y = 0; y < SPRITE_BUSH_H; ++y) {
         for (int x = 0; x < SPRITE_BUSH_W; ++x) {
             int idx = y * SPRITE_BUSH_W + x;
-            int dx = x - 16;
-            int dy = y - 13;
-            if (dx * dx * 2 + dy * dy * 4 <= 190) {
-                bool is_bloom = ((x * 11 + y * 17) % 7 == 0);
-                if (is_bloom) {
-                    s_sprite_bush[idx] = COLOR_RGB(235, 45, 125); /* bright magenta */
+            int lobes[4][3] = {
+                { 16, 11, 8 },
+                { 10, 14, 7 },
+                { 22, 14, 7 },
+                { 16, 15, 7 }
+            };
+            bool hit = false;
+            int best_d2 = 9999;
+            int best_dy = 0;
+            for (int l = 0; l < 4; ++l) {
+                int ldx = x - lobes[l][0];
+                int ldy = y - lobes[l][1];
+                int lr = lobes[l][2];
+                int d2 = ldx * ldx + ldy * ldy;
+                if (d2 <= lr * lr && d2 < best_d2) {
+                    hit = true;
+                    best_d2 = d2;
+                    best_dy = ldy;
+                }
+            }
+            if (hit) {
+                int shade = (best_dy < -1) ? 24 : ((best_dy > 2) ? -22 : 0);
+                int leaf = (trand() % 14) - 7;
+                if (trand() % 23 == 0 && best_dy <= 1) {
+                    s_sprite_bush[idx] = COLOR_RGB(242, 105, 165); /* Occasional subtle azalea blossom */
                 } else {
-                    int light = (dy < 0) ? 20 : -18;
-                    s_sprite_bush[idx] = COLOR_RGB(42 + light, 115 + light * 2, 38);
+                    s_sprite_bush[idx] = COLOR_RGB(38 + shade + leaf, 112 + shade + leaf, 36 + leaf / 2);
                 }
             }
         }
@@ -1471,10 +1494,16 @@ static void generate_procedural_graphics(void) {
     }
 }
 
-/* Initialization */
-void render_init(RenderContext *rc, uint32_t *buffer) {
+/* Initialization & Dynamic Resizing */
+void render_init_sized(RenderContext *rc, uint32_t *buffer, int32_t w, int32_t h) {
+    if (w < 320) w = 320;
+    if (h < 240) h = 240;
     rc->framebuffer = buffer;
     rc->hud_framebuffer = NULL;
+    rc->width = w;
+    rc->height = h;
+    rc->depth_buffer = (int32_t *)malloc((size_t)w * (size_t)h * sizeof(int32_t));
+    rc->owns_depth_buffer = true;
     rc->camera_x = 0;
     rc->camera_y = 0;
     rc->mouse_gx = 0;
@@ -1483,12 +1512,38 @@ void render_init(RenderContext *rc, uint32_t *buffer) {
     rc->mouse_sy = 0;
     rc->mouse_valid = false;
     rc->tick_count = 0;
+    rc->show_leaderboard = true;
+    rc->show_minimap = false;
+    rc->lounge_music_on = false;
+    rc->zoom_level = 0;
     
     generate_procedural_graphics();
 }
 
+void render_init(RenderContext *rc, uint32_t *buffer) {
+    render_init_sized(rc, buffer, SCREEN_W, SCREEN_H);
+}
+
+void render_resize(RenderContext *rc, uint32_t *world_buf, uint32_t *hud_buf, int32_t new_w, int32_t new_h) {
+    if (new_w < 320) new_w = 320;
+    if (new_h < 240) new_h = 240;
+    rc->framebuffer = world_buf;
+    rc->hud_framebuffer = hud_buf;
+    rc->width = new_w;
+    rc->height = new_h;
+    if (rc->owns_depth_buffer) {
+        free(rc->depth_buffer);
+    }
+    rc->depth_buffer = (int32_t *)malloc((size_t)new_w * (size_t)new_h * sizeof(int32_t));
+    rc->owns_depth_buffer = true;
+}
+
 void render_free(RenderContext *rc) {
-    (void)rc;
+    if (rc->owns_depth_buffer && rc->depth_buffer) {
+        free(rc->depth_buffer);
+        rc->depth_buffer = NULL;
+        rc->owns_depth_buffer = false;
+    }
 }
 
 /* Coordinate conversions */
@@ -1550,8 +1605,8 @@ bool screen_to_grid(const GolfState *gs, int32_t sx, int32_t sy, int32_t cam_x, 
 void render_center_camera_on(RenderContext *rc, int32_t gx, int32_t gy, int32_t elevation) {
     int32_t target_sx = (gx - gy) * TILE_HALF_W;
     int32_t target_sy = (gx + gy) * TILE_HALF_H - (elevation * HEIGHT_STEP_PX);
-    rc->camera_x = SCREEN_W / 2 - target_sx - TILE_HALF_W;
-    rc->camera_y = SCREEN_H / 2 - target_sy - TILE_HALF_H;
+    rc->camera_x = rc->width / 2 - target_sx - TILE_HALF_W;
+    rc->camera_y = rc->height / 2 - target_sy - TILE_HALF_H;
 }
 
 void render_pan_camera(RenderContext *rc, int32_t dx, int32_t dy) {
@@ -1563,11 +1618,11 @@ void render_pan_camera(RenderContext *rc, int32_t dx, int32_t dy) {
 void draw_rect(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
     for (int dy = 0; dy < h; ++dy) {
         int py = y + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = 0; dx < w; ++dx) {
             int px = x + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
-            rc->framebuffer[py * SCREEN_W + px] = color;
+            if (px < 0 || px >= rc->width) continue;
+            rc->framebuffer[py * rc->width + px] = color;
         }
     }
 }
@@ -1575,11 +1630,11 @@ void draw_rect(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, ui
 void draw_rect_alpha(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color, uint8_t alpha) {
     for (int dy = 0; dy < h; ++dy) {
         int py = y + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = 0; dx < w; ++dx) {
             int px = x + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
-            int idx = py * SCREEN_W + px;
+            if (px < 0 || px >= rc->width) continue;
+            int idx = py * rc->width + px;
             if (rc->hud_framebuffer != NULL && rc->framebuffer == rc->hud_framebuffer) {
                 rc->framebuffer[idx] = COLOR_ARGB(alpha, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
             } else {
@@ -1612,12 +1667,12 @@ void draw_text(RenderContext *rc, int32_t x, int32_t y, const char *str, uint32_
                         if (shadow) {
                             int spx = px + 1;
                             int spy = py + 1;
-                            if (spx >= 0 && spx < SCREEN_W && spy >= 0 && spy < SCREEN_H) {
-                                rc->framebuffer[spy * SCREEN_W + spx] = COLOR_RGB(10, 15, 20);
+                            if (spx >= 0 && spx < rc->width && spy >= 0 && spy < rc->height) {
+                                rc->framebuffer[spy * rc->width + spx] = COLOR_RGB(10, 15, 20);
                             }
                         }
-                        if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                            rc->framebuffer[py * SCREEN_W + px] = color;
+                        if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                            rc->framebuffer[py * rc->width + px] = color;
                         }
                     }
                 }
@@ -1645,12 +1700,12 @@ void draw_text_2x(RenderContext *rc, int32_t x, int32_t y, const char *str, uint
                                 if (shadow) {
                                     int spx = px + 2;
                                     int spy = py + 2;
-                                    if (spx >= 0 && spx < SCREEN_W && spy >= 0 && spy < SCREEN_H) {
-                                        rc->framebuffer[spy * SCREEN_W + spx] = COLOR_RGB(10, 15, 20);
+                                    if (spx >= 0 && spx < rc->width && spy >= 0 && spy < rc->height) {
+                                        rc->framebuffer[spy * rc->width + spx] = COLOR_RGB(10, 15, 20);
                                     }
                                 }
-                                if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                                    rc->framebuffer[py * SCREEN_W + px] = color;
+                                if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                                    rc->framebuffer[py * rc->width + px] = color;
                                 }
                             }
                         }
@@ -1660,6 +1715,306 @@ void draw_text_2x(RenderContext *rc, int32_t x, int32_t y, const char *str, uint
         }
         cur_x += 16;
     }
+}
+
+/* ========================================================================= */
+/* SIMGOLF DRAWING PRIMITIVES & HYBRID SPRITE BLITTER                        */
+/* ========================================================================= */
+
+static inline void put_pixel_alpha(RenderContext *rc, int32_t px, int32_t py, uint32_t color, uint8_t alpha) {
+    if (px < 0 || px >= rc->width || py < 0 || py >= rc->height || alpha == 0) return;
+    int idx = py * rc->width + px;
+    if (rc->hud_framebuffer != NULL && rc->framebuffer == rc->hud_framebuffer) {
+        if (alpha == 255) {
+            rc->framebuffer[idx] = COLOR_ARGB(255, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+        } else {
+            uint32_t prev = rc->framebuffer[idx];
+            uint8_t prev_a = (prev >> 24) & 0xFF;
+            if (prev_a == 0) {
+                rc->framebuffer[idx] = COLOR_ARGB(alpha, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF);
+            } else {
+                uint32_t blended = alpha_blend_pixel(prev, color, alpha);
+                uint8_t out_a = (alpha > prev_a) ? alpha : prev_a;
+                rc->framebuffer[idx] = (blended & 0x00FFFFFFu) | ((uint32_t)out_a << 24);
+            }
+        }
+    } else {
+        rc->framebuffer[idx] = (alpha == 255) ? color : alpha_blend_pixel(rc->framebuffer[idx], color, alpha);
+    }
+}
+
+static void draw_circle_filled(RenderContext *rc, int32_t cx, int32_t cy, int32_t r, uint32_t color, uint8_t alpha) {
+    int32_t r2 = r * r;
+    for (int32_t dy = -r; dy <= r; ++dy) {
+        for (int32_t dx = -r; dx <= r; ++dx) {
+            if (dx * dx + dy * dy <= r2) {
+                put_pixel_alpha(rc, cx + dx, cy + dy, color, alpha);
+            }
+        }
+    }
+}
+
+static void draw_circle_outline(RenderContext *rc, int32_t cx, int32_t cy, int32_t r, uint32_t color) {
+    int32_t r2_out = r * r;
+    int32_t r2_in = (r - 1) * (r - 1);
+    for (int32_t dy = -r; dy <= r; ++dy) {
+        for (int32_t dx = -r; dx <= r; ++dx) {
+            int32_t d2 = dx * dx + dy * dy;
+            if (d2 <= r2_out && d2 >= r2_in - 1) {
+                put_pixel_alpha(rc, cx + dx, cy + dy, color, 255);
+            }
+        }
+    }
+}
+
+static void draw_line_thick(RenderContext *rc, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t color, uint8_t alpha, int32_t radius) {
+    int32_t dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int32_t dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int32_t err = dx + dy;
+    int steps = 0;
+    while (steps < 1200) {
+        steps++;
+        for (int32_t oy = -radius; oy <= radius; ++oy) {
+            for (int32_t ox = -radius; ox <= radius; ++ox) {
+                if (ox * ox + oy * oy <= radius * radius + 1) {
+                    put_pixel_alpha(rc, x0 + ox, y0 + oy, color, alpha);
+                }
+            }
+        }
+        if (x0 == x1 && y0 == y1) break;
+        int32_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void draw_beveled_pill(RenderContext *rc, int32_t x, int32_t y, int32_t w, int32_t h,
+                              uint32_t fill, uint32_t hi, uint32_t lo, uint8_t alpha) {
+    draw_rect_alpha(rc, x, y, w, h, fill, alpha);
+    draw_rect(rc, x + 1, y, w - 2, 1, hi);
+    draw_rect(rc, x, y + 1, 1, h - 2, hi);
+    draw_rect(rc, x + 1, y + h - 1, w - 2, 1, lo);
+    draw_rect(rc, x + w - 1, y + 1, 1, h - 2, lo);
+}
+
+static void draw_speech_bubble(RenderContext *rc, int32_t cx, int32_t top_y, const char *msg, uint32_t text_col) {
+    if (!msg || !msg[0]) return;
+    int len = (int)strlen(msg);
+    if (len > 36) len = 36;
+    int w = len * 8 + 14;
+    int h = 18;
+    int x = cx - w / 2;
+    int y = top_y - h;
+    if (x < 4) x = 4;
+    if (x + w > rc->width - 4) x = rc->width - 4 - w;
+    if (y < 4) y = 4;
+    draw_rect_alpha(rc, x, y, w, h, COLOR_RGB(16, 22, 32), 210);
+    draw_rect_border(rc, x, y, w, h, COLOR_RGB(120, 145, 180));
+    /* Tail notch */
+    draw_rect_alpha(rc, cx - 2, y + h, 5, 3, COLOR_RGB(16, 22, 32), 210);
+    char buf[40];
+    memcpy(buf, msg, (size_t)len);
+    buf[len] = '\0';
+    draw_text(rc, x + 7, y + 5, buf, text_col, true);
+}
+
+static void draw_mood_badge(RenderContext *rc, int32_t cx, int32_t cy, int32_t mood) {
+    uint32_t face_col = COLOR_RGB(255, 220, 50); /* Calm/Happy yellow */
+    if (mood >= 85) face_col = COLOR_RGB(255, 238, 80);
+    else if (mood < 35) face_col = COLOR_RGB(235, 65, 55); /* Steaming red */
+    else if (mood < 52) face_col = COLOR_RGB(115, 185, 245); /* Nervous blue */
+    draw_circle_filled(rc, cx, cy, 5, COLOR_RGB(18, 22, 28), 255);
+    draw_circle_filled(rc, cx, cy, 4, face_col, 255);
+    /* Eyes */
+    put_pixel_alpha(rc, cx - 2, cy - 1, COLOR_RGB(25, 25, 25), 255);
+    put_pixel_alpha(rc, cx + 2, cy - 1, COLOR_RGB(25, 25, 25), 255);
+    /* Smile or frown */
+    if (mood >= 52) {
+        put_pixel_alpha(rc, cx - 2, cy + 1, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx - 1, cy + 2, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx,     cy + 2, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx + 1, cy + 2, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx + 2, cy + 1, COLOR_RGB(25, 25, 25), 255);
+    } else {
+        put_pixel_alpha(rc, cx - 1, cy + 2, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx,     cy + 1, COLOR_RGB(25, 25, 25), 255);
+        put_pixel_alpha(rc, cx + 1, cy + 2, COLOR_RGB(25, 25, 25), 255);
+    }
+}
+
+/* Hybrid High-Detail SimSprite Blitter with Angled SE Ground Shadow & Depth Test */
+static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
+                            int32_t item_depth, bool cast_shadow) {
+    const SimSprite *sp = sim_get_sprite(id);
+    if (!sp) return;
+    if (cast_shadow) {
+        draw_drop_shadow(rc, foot_sx + sp->w / 7, foot_sy - 2, sp->w / 2 - 4, sp->w / 6 + 3, 115);
+    }
+    int32_t sx0 = foot_sx - sp->anchor_x;
+    int32_t sy0 = foot_sy - sp->anchor_y;
+    for (int32_t py = 0; py < sp->h; ++py) {
+        int32_t f_py = sy0 + py;
+        if (f_py < 0 || f_py >= rc->height) continue;
+        const uint8_t *px_row = &sp->pixels[py * sp->w];
+        const uint8_t *al_row = &sp->alphas[py * sp->w];
+        for (int32_t px = 0; px < sp->w; ++px) {
+            uint8_t a = al_row[px];
+            if (a == 0) continue;
+            uint8_t idx = px_row[px];
+            if (idx == 0) continue;
+            int32_t f_px = sx0 + px;
+            if (f_px < 0 || f_px >= rc->width) continue;
+            int32_t fb_idx = f_py * rc->width + f_px;
+            if (item_depth + 48 >= rc->depth_buffer[fb_idx]) {
+                uint32_t col = sp->palette[idx];
+                if (a >= 245) {
+                    rc->framebuffer[fb_idx] = col;
+                } else {
+                    rc->framebuffer[fb_idx] = alpha_blend_pixel(rc->framebuffer[fb_idx], col, a);
+                }
+            }
+        }
+    }
+}
+
+/* Sparkling Animated Lake Water Fountain (Matches SimGolf) */
+static void render_fountain(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick, int32_t depth) {
+    /* Concentric animated splash ripples */
+    for (int r = 0; r < 2; ++r) {
+        int phase = (int)((tick + r * 22) % 44);
+        int rx = 6 + (phase * 18) / 44;
+        int ry = rx / 2;
+        uint8_t ra = (uint8_t)(210 - (phase * 180) / 44);
+        for (int a = 0; a < 256; a += 12) {
+            int px = sx + FROM_FIXED(FMUL(TO_FIXED(rx), fixed_cos((uint8_t)a)));
+            int py = sy + FROM_FIXED(FMUL(TO_FIXED(ry), fixed_sin((uint8_t)a)));
+            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                int idx = py * rc->width + px;
+                if (depth >= rc->depth_buffer[idx] - 16) {
+                    rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(225, 245, 255), ra);
+                }
+            }
+        }
+    }
+    /* Central vertical water plume */
+    int plume_h = 22 + ((int)(tick / 4) % 4);
+    for (int y = 0; y < plume_h; ++y) {
+        int w = (y < 6) ? 3 : ((y < 14) ? 2 : 1);
+        for (int dx = -w; dx <= w; ++dx) {
+            int px = sx + dx;
+            int py = sy - y;
+            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                uint8_t sp_a = (abs(dx) == 0) ? 230 : 145;
+                rc->framebuffer[py * rc->width + px] = alpha_blend_pixel(rc->framebuffer[py * rc->width + px], COLOR_RGB(245, 252, 255), sp_a);
+            }
+        }
+    }
+    /* Falling sparkling droplets */
+    for (int d = 0; d < 10; ++d) {
+        int t = (int)((tick * 2 + d * 7) % 24);
+        float tf = (float)t / 24.0f;
+        int side = (d % 2 == 0) ? 1 : -1;
+        int px = sx + side * (int)(tf * (8 + (d % 5) * 2));
+        int py = sy - (int)(20.0f * (1.0f - (tf - 0.35f) * (tf - 0.35f) * 2.2f));
+        put_pixel_alpha(rc, px, py, COLOR_RGB(240, 252, 255), (uint8_t)(220 - t * 6));
+    }
+}
+
+/* Render Golfer / Rival with Custom Shirt & Hat Colors + Depth Test */
+static void blit_golfer_recolored(RenderContext *rc, int32_t sx, int32_t sy, const uint32_t *spr,
+                                  uint32_t shirt_col, uint32_t hat_col, int32_t item_depth, bool shadow) {
+    if (shadow) draw_drop_shadow(rc, sx, sy, 9, 4, 130);
+    int sp_x = sx - SPRITE_GOLFER_W / 2;
+    int sp_y = sy - SPRITE_GOLFER_H + 4;
+    for (int py = 0; py < SPRITE_GOLFER_H; ++py) {
+        int f_py = sp_y + py;
+        if (f_py < 0 || f_py >= rc->height) continue;
+        for (int px = 0; px < SPRITE_GOLFER_W; ++px) {
+            int f_px = sp_x + px;
+            if (f_px < 0 || f_px >= rc->width) continue;
+            uint32_t col = spr[py * SPRITE_GOLFER_W + px];
+            if (col == 0) continue;
+            /* Recolor default red shirt & white cap smoothly */
+            int r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
+            if (r > 170 && g < 85 && b < 85 && py >= 12 && py <= 26) {
+                float lum = (float)r / 225.0f;
+                col = shade_color(shirt_col, lum);
+            } else if (py <= 11 && r > 200 && g > 200 && b > 200) {
+                float lum = (float)r / 245.0f;
+                col = shade_color(hat_col, lum);
+            }
+            int idx = f_py * rc->width + f_px;
+            if (item_depth + 48 >= rc->depth_buffer[idx]) {
+                rc->framebuffer[idx] = col;
+            }
+        }
+    }
+}
+
+/* Smooth 3D Parabolic Trajectory Preview & Live Trail Ribbon (SimGolf Signature!) */
+static void render_trajectory_preview(RenderContext *rc, const GolfState *gs) {
+    int32_t bsx, bsy;
+    world_to_screen_fixed(gs->ball.x, gs->ball.y, gs->ball.ground_z, rc->camera_x, rc->camera_y, &bsx, &bsy);
+
+    fixed gz_aim = golf_get_ground_z_fixed(gs, gs->aim_target_x, gs->aim_target_y);
+    int32_t asx, asy;
+    world_to_screen_fixed(gs->aim_target_x, gs->aim_target_y, gz_aim, rc->camera_x, rc->camera_y, &asx, &asy);
+
+    const ClubData *cd = golf_get_club_data(gs->current_club);
+    float peak_px = 0.0f;
+    if (!cd->is_putter) {
+        float dist_tiles = (float)gs->aim_distance_yds / (float)YARDS_PER_TILE;
+        peak_px = 14.0f + dist_tiles * 3.1f;
+        if (peak_px > 125.0f) peak_px = 125.0f;
+        if (gs->shot_shape == SHOT_HIGH_LOB) peak_px *= 1.45f;
+        else if (gs->shot_shape == SHOT_LOW_PUNCH) peak_px *= 0.45f;
+    }
+
+    int32_t prev_ax = bsx, prev_ay = bsy;
+    int32_t prev_gx = bsx, prev_gy = bsy;
+    const int STEPS = 28;
+    for (int i = 1; i <= STEPS; ++i) {
+        float t = (float)i / (float)STEPS;
+        /* Bezier/sine lateral bend for DRAW / FADE */
+        float bend = sinf(t * (float)M_PI);
+        float lat_px = 0.0f;
+        if (gs->shot_shape == SHOT_DRAW) lat_px = -bend * 18.0f;
+        else if (gs->shot_shape == SHOT_FADE) lat_px = bend * 18.0f;
+
+        float dx_s = (float)(asx - bsx);
+        float dy_s = (float)(asy - bsy);
+        float len_s = sqrtf(dx_s * dx_s + dy_s * dy_s) + 1.0f;
+        float nx_s = -dy_s / len_s;
+        float ny_s = dx_s / len_s;
+
+        int32_t cur_gx = bsx + (int32_t)(dx_s * t + nx_s * lat_px);
+        int32_t cur_gy = bsy + (int32_t)(dy_s * t + ny_s * lat_px);
+        int32_t cur_ax = cur_gx;
+        int32_t cur_ay = cur_gy - (int32_t)(4.0f * peak_px * t * (1.0f - t));
+
+        if (!cd->is_putter && peak_px > 4.0f && (i & 1) == 0) {
+            draw_line_thick(rc, prev_gx, prev_gy, cur_gx, cur_gy, COLOR_RGB(16, 26, 18), 42, 1);
+        }
+        uint32_t arc_col = (i > STEPS - 5) ? COLOR_RGB(255, 225, 85) : COLOR_RGB(245, 250, 255);
+        draw_line_thick(rc, prev_ax, prev_ay, cur_ax, cur_ay, arc_col, 220, 1);
+        prev_ax = cur_ax; prev_ay = cur_ay;
+        prev_gx = cur_gx; prev_gy = cur_gy;
+    }
+}
+
+static void render_live_ball_trail(RenderContext *rc, const fixed *tx, const fixed *ty, const fixed *tz,
+                                   int32_t count, fixed end_x, fixed end_y, fixed end_z) {
+    if (count <= 0) return;
+    int32_t px0, py0, px1, py1;
+    world_to_screen_fixed(tx[0], ty[0], tz[0], rc->camera_x, rc->camera_y, &px0, &py0);
+    for (int i = 1; i < count; ++i) {
+        world_to_screen_fixed(tx[i], ty[i], tz[i], rc->camera_x, rc->camera_y, &px1, &py1);
+        uint8_t al = (uint8_t)(80 + (i * 170) / (count + 1));
+        draw_line_thick(rc, px0, py0, px1, py1, COLOR_RGB(255, 255, 240), al, 1);
+        px0 = px1; py0 = py1;
+    }
+    world_to_screen_fixed(end_x, end_y, end_z, rc->camera_x, rc->camera_y, &px1, &py1);
+    draw_line_thick(rc, px0, py0, px1, py1, COLOR_RGB(255, 255, 255), 245, 1);
 }
 
 /* Render Georgian Neoclassical Luxury Clubhouse (140x95) */
@@ -1677,7 +2032,7 @@ static void render_clubhouse(RenderContext *rc, int32_t sx, int32_t sy) {
         for (int x = 0; x < b_w; ++x) {
             int px = base_x + x;
             int py = base_y + y;
-            if (px < 0 || px >= SCREEN_W || py < 0 || py >= SCREEN_H) continue;
+            if (px < 0 || px >= rc->width || py < 0 || py >= rc->height) continue;
             
             uint32_t col = 0;
             
@@ -1740,7 +2095,7 @@ static void render_clubhouse(RenderContext *rc, int32_t sx, int32_t sy) {
             }
             
             if (col != 0) {
-                rc->framebuffer[py * SCREEN_W + px] = col;
+                rc->framebuffer[py * rc->width + px] = col;
             }
         }
     }
@@ -1752,10 +2107,10 @@ static void render_clubhouse(RenderContext *rc, int32_t sx, int32_t sy) {
     draw_rect(rc, flag_x + 1, flag_y - 14, 12, 7, COLOR_RGB(220, 42, 42));
 }
 
-/* Modern Minimap Radar */
+/* Modern Minimap Radar (Docked cleanly under Top-Right Metric Pills when enabled) */
 static void render_minimap(RenderContext *rc, const GolfState *gs) {
-    int mm_x = SCREEN_W - 170;
-    int mm_y = 52;
+    int mm_x = rc->width - 170;
+    int mm_y = 114;
     int mm_w = 156;
     int mm_h = 130;
     
@@ -1782,7 +2137,7 @@ static void render_minimap(RenderContext *rc, const GolfState *gs) {
             else if (t->surface == SURF_CARTPATH) c = COLOR_RGB(155, 155, 150);
             else if (t->surface == SURF_BRIDGE) c = COLOR_RGB(145, 95, 55);
             else if (t->surface == SURF_TEE) c = COLOR_RGB(95, 185, 55);
-            rc->framebuffer[py * SCREEN_W + px] = c;
+            rc->framebuffer[py * rc->width + px] = c;
         }
     }
     
@@ -1805,12 +2160,15 @@ static void render_minimap(RenderContext *rc, const GolfState *gs) {
 
 typedef enum {
     DRAWABLE_CLUBHOUSE,
+    DRAWABLE_BRIDGE,
     DRAWABLE_FEATURE,
     DRAWABLE_FLAGSTICK,
     DRAWABLE_SPECTATOR,
     DRAWABLE_CADDY,
     DRAWABLE_GOLFER,
+    DRAWABLE_RIVAL,
     DRAWABLE_BALL,
+    DRAWABLE_RIVAL_BALL,
     DRAWABLE_BEV_CART,
     DRAWABLE_GOPHER_HOLE,
     DRAWABLE_GOPHER,
@@ -1847,16 +2205,16 @@ static void blit_sprite_depth(RenderContext *rc, int32_t sp_x, int32_t sp_y, int
                               const uint32_t *sprite, int32_t item_depth) {
     for (int py = 0; py < h; ++py) {
         int f_py = sp_y + py;
-        if (f_py < 0 || f_py >= SCREEN_H) continue;
+        if (f_py < 0 || f_py >= rc->height) continue;
         for (int px = 0; px < w; ++px) {
             int f_px = sp_x + px;
-            if (f_px < 0 || f_px >= SCREEN_W) continue;
+            if (f_px < 0 || f_px >= rc->width) continue;
             uint32_t col = sprite[py * w + px];
             if (col == 0) continue;
             
             /* Depth occlusion test: only occluded if a foreground hill/cliff is higher depth */
-            int idx = f_py * SCREEN_W + f_px;
-            if (item_depth >= s_depth_buffer[idx] - 12) {
+            int idx = f_py * rc->width + f_px;
+            if (item_depth + 48 >= rc->depth_buffer[idx]) {
                 rc->framebuffer[idx] = col;
             }
         }
@@ -1867,61 +2225,7 @@ static void blit_sprite_depth(RenderContext *rc, int32_t sp_x, int32_t sp_y, int
 /* THEMED ENTITIES & SCENERY RENDERERS                                       */
 /* ========================================================================= */
 
-static void render_cactus(RenderContext *rc, int32_t sx, int32_t sy, int32_t depth) {
-    int w = 38, h = 56;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 4;
-    draw_drop_shadow(rc, sx, sy, 18, 8, 130);
-    
-    for (int y = 0; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
-        for (int x = 0; x < w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
-            
-            bool inside = false;
-            int rib = 0;
-            
-            /* Central Trunk (x = 14..23, y = 4..55) */
-            if (x >= 14 && x <= 23 && y >= 4 && y <= 55) {
-                if (y >= 6 || (x >= 16 && x <= 21)) {
-                    inside = true;
-                    rib = (x % 3 == 0) ? -24 : 12;
-                }
-            }
-            /* Left Arm: branches at y = 30..36, goes left to x = 4..14, then up to y = 14..36 */
-            if ((y >= 30 && y <= 36 && x >= 4 && x <= 14) ||
-                (y >= 14 && y <= 35 && x >= 4 && x <= 10)) {
-                if (y >= 16 || (x >= 5 && x <= 9)) {
-                    inside = true;
-                    rib = (x % 2 == 0) ? -20 : 10;
-                }
-            }
-            /* Right Arm: branches at y = 24..30, goes right to x = 23..33, then up to y = 8..30 */
-            if ((y >= 24 && y <= 30 && x >= 23 && x <= 33) ||
-                (y >= 8 && y <= 29 && x >= 27 && x <= 33)) {
-                if (y >= 10 || (x >= 28 && x <= 32)) {
-                    inside = true;
-                    rib = (x % 2 == 0) ? -20 : 10;
-                }
-            }
-            
-            if (inside) {
-                int r = 58 + rib;
-                int g = 118 + rib * 2;
-                int b = 48 + rib / 2;
-                if (((x * 5 + y * 7) % 11 == 0)) {
-                    r = 240; g = 235; b = 180;
-                }
-                int idx = py * SCREEN_W + px;
-                if (depth >= s_depth_buffer[idx] - 12) {
-                    rc->framebuffer[idx] = COLOR_RGB(r, g, b);
-                }
-            }
-        }
-    }
-}
+/* Procedural fallback cactus & castle removed (replaced by crisp SimSprite art in sim_sprites.h) */
 
 static void render_desert_monolith_rock(RenderContext *rc, int32_t sx, int32_t sy, int32_t depth) {
     int w = 46, h = 34;
@@ -1931,10 +2235,10 @@ static void render_desert_monolith_rock(RenderContext *rc, int32_t sx, int32_t s
     
     for (int y = 0; y < h; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int x = 0; x < w; ++x) {
             int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             
             int dx = x - w / 2;
             if (y >= 4 && abs(dx) <= (w / 2 - 2 - (34 - y) / 6)) {
@@ -1953,8 +2257,8 @@ static void render_desert_monolith_rock(RenderContext *rc, int32_t sx, int32_t s
                 if (g > 255) g = 255; if (g < 0) g = 0;
                 if (b > 255) b = 255; if (b < 0) b = 0;
                 
-                int idx = py * SCREEN_W + px;
-                if (depth >= s_depth_buffer[idx] - 12) {
+                int idx = py * rc->width + px;
+                if (depth >= rc->depth_buffer[idx] - 12) {
                     rc->framebuffer[idx] = COLOR_RGB(r, g, b);
                 }
             }
@@ -1968,10 +2272,10 @@ static void render_tumbleweed(RenderContext *rc, int32_t sx, int32_t sy, int rot
     
     for (int dy = -rad; dy <= rad; ++dy) {
         int py = sy - rad + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = -rad; dx <= rad; ++dx) {
             int px = sx + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             
             int d2 = dx * dx + dy * dy;
             if (d2 <= rad * rad) {
@@ -1985,8 +2289,8 @@ static void render_tumbleweed(RenderContext *rc, int32_t sx, int32_t sy, int rot
                     int r = 195 + light;
                     int g = 160 + light;
                     int b = 105 + light;
-                    int idx = py * SCREEN_W + px;
-                    if (depth >= s_depth_buffer[idx] - 12) {
+                    int idx = py * rc->width + px;
+                    if (depth >= rc->depth_buffer[idx] - 12) {
                         rc->framebuffer[idx] = COLOR_RGB(r, g, b);
                     }
                 }
@@ -2004,12 +2308,12 @@ static void render_autumn_tree(RenderContext *rc, int32_t sx, int32_t sy, int fe
     
     for (int y = 38; y < h; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int x = 22; x <= 29; ++x) {
             int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
-            int idx = py * SCREEN_W + px;
-            if (depth >= s_depth_buffer[idx] - 12) {
+            if (px < 0 || px >= rc->width) continue;
+            int idx = py * rc->width + px;
+            if (depth >= rc->depth_buffer[idx] - 12) {
                 rc->framebuffer[idx] = COLOR_RGB(55, 38, 28);
             }
         }
@@ -2030,10 +2334,10 @@ static void render_autumn_tree(RenderContext *rc, int32_t sx, int32_t sy, int fe
         
         for (int dy = -rad; dy <= rad; ++dy) {
             int py = ccy + dy;
-            if (py < 0 || py >= SCREEN_H) continue;
+            if (py < 0 || py >= rc->height) continue;
             for (int dx = -rad; dx <= rad; ++dx) {
                 int px = ccx + dx;
-                if (px < 0 || px >= SCREEN_W) continue;
+                if (px < 0 || px >= rc->width) continue;
                 if (dx * dx + dy * dy <= rad * rad) {
                     int light = (dy < -2 && dx < 2) ? 25 : ((dy > 4) ? -22 : 0);
                     int r, g, b;
@@ -2048,8 +2352,8 @@ static void render_autumn_tree(RenderContext *rc, int32_t sx, int32_t sy, int fe
                     if (g > 255) g = 255; if (g < 0) g = 0;
                     if (b > 255) b = 255; if (b < 0) b = 0;
                     
-                    int idx = py * SCREEN_W + px;
-                    if (depth >= s_depth_buffer[idx] - 12) {
+                    int idx = py * rc->width + px;
+                    if (depth >= rc->depth_buffer[idx] - 12) {
                         rc->framebuffer[idx] = COLOR_RGB(r, g, b);
                     }
                 }
@@ -2066,10 +2370,10 @@ static void render_sickly_bush(RenderContext *rc, int32_t sx, int32_t sy, int32_
     
     for (int y = 0; y < h; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int x = 0; x < w; ++x) {
             int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             
             int dx = x - 16;
             int dy = y - 13;
@@ -2081,8 +2385,8 @@ static void render_sickly_bush(RenderContext *rc, int32_t sx, int32_t sy, int32_
                 if ((x * 7 + y * 13) % 9 == 0) {
                     r = 65; g = 55; b = 30;
                 }
-                int idx = py * SCREEN_W + px;
-                if (depth >= s_depth_buffer[idx] - 12) {
+                int idx = py * rc->width + px;
+                if (depth >= rc->depth_buffer[idx] - 12) {
                     rc->framebuffer[idx] = COLOR_RGB(r, g, b);
                 }
             }
@@ -2101,10 +2405,10 @@ static void render_coffin_pile(RenderContext *rc, int32_t sx, int32_t sy, int32_
         int oy = (c == 0) ? 6 : 0;
         for (int y = 0; y < 14; ++y) {
             int py = base_y + oy + y;
-            if (py < 0 || py >= SCREEN_H) continue;
+            if (py < 0 || py >= rc->height) continue;
             for (int x = 0; x < 28; ++x) {
                 int px = base_x + ox + x;
-                if (px < 0 || px >= SCREEN_W) continue;
+                if (px < 0 || px >= rc->width) continue;
                 
                 int max_dx = (x < 6) ? x * 2 : ((x > 22) ? (27 - x) * 2 : 12);
                 int dy = abs(y - 7);
@@ -2117,8 +2421,8 @@ static void render_coffin_pile(RenderContext *rc, int32_t sx, int32_t sy, int32_
                         (y == 2 && (x == 8 || x == 20)) || (y == 11 && (x == 8 || x == 20))) {
                         r = 195; g = 200; b = 210;
                     }
-                    int idx = py * SCREEN_W + px;
-                    if (depth >= s_depth_buffer[idx] - 12) {
+                    int idx = py * rc->width + px;
+                    if (depth >= rc->depth_buffer[idx] - 12) {
                         rc->framebuffer[idx] = COLOR_RGB(r, g, b);
                     }
                 }
@@ -2133,14 +2437,14 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
     
     for (int y = 45; y < 65; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         int half_w = 16 + (y - 45);
         for (int dx = -half_w; dx <= half_w; ++dx) {
             int px = sx + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             int timber = ((dx ^ y) & 3) ? 14 : -14;
             int r = 160 + timber, g = 115 + timber, b = 65 + timber;
-            rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(r, g, b);
+            rc->framebuffer[py * rc->width + px] = COLOR_RGB(r, g, b);
         }
     }
     
@@ -2151,8 +2455,8 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
         for (int dx = -3; dx <= 3; ++dx) {
             if (abs(dx) + abs(dy) <= 4) {
                 int px = sx + dx, py = base_y + 6 + dy;
-                if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                    rc->framebuffer[py * SCREEN_W + px] = (abs(dx) + abs(dy) >= 3) ? neon_col : COLOR_RGB(210, 155, 80);
+                if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                    rc->framebuffer[py * rc->width + px] = (abs(dx) + abs(dy) >= 3) ? neon_col : COLOR_RGB(210, 155, 80);
                 }
             }
         }
@@ -2160,11 +2464,11 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
     
     for (int y = 11; y <= 28; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = -2; dx <= 2; ++dx) {
             int px = sx + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
-            rc->framebuffer[py * SCREEN_W + px] = (dx == -2 || dx == 2) ? neon_col : COLOR_RGB(195, 140, 75);
+            if (px < 0 || px >= rc->width) continue;
+            rc->framebuffer[py * rc->width + px] = (dx == -2 || dx == 2) ? neon_col : COLOR_RGB(195, 140, 75);
         }
     }
     
@@ -2172,9 +2476,9 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
         int ly = base_y + 18 - i;
         int lx1 = sx - 3 - i;
         int lx2 = sx + 3 + i;
-        if (ly >= 0 && ly < SCREEN_H) {
-            if (lx1 >= 0 && lx1 < SCREEN_W) rc->framebuffer[ly * SCREEN_W + lx1] = neon_col;
-            if (lx2 >= 0 && lx2 < SCREEN_W) rc->framebuffer[ly * SCREEN_W + lx2] = neon_col;
+        if (ly >= 0 && ly < rc->height) {
+            if (lx1 >= 0 && lx1 < rc->width) rc->framebuffer[ly * rc->width + lx1] = neon_col;
+            if (lx2 >= 0 && lx2 < rc->width) rc->framebuffer[ly * rc->width + lx2] = neon_col;
         }
     }
     
@@ -2182,9 +2486,9 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
         int ly = base_y + 29 + i;
         int lx1 = sx - 1 - i * 8 / 16;
         int lx2 = sx + 1 + i * 8 / 16;
-        if (ly >= 0 && ly < SCREEN_H) {
-            if (lx1 >= 0 && lx1 < SCREEN_W) rc->framebuffer[ly * SCREEN_W + lx1] = neon_col;
-            if (lx2 >= 0 && lx2 < SCREEN_W) rc->framebuffer[ly * SCREEN_W + lx2] = neon_col;
+        if (ly >= 0 && ly < rc->height) {
+            if (lx1 >= 0 && lx1 < rc->width) rc->framebuffer[ly * rc->width + lx1] = neon_col;
+            if (lx2 >= 0 && lx2 < rc->width) rc->framebuffer[ly * rc->width + lx2] = neon_col;
         }
     }
     
@@ -2206,56 +2510,7 @@ static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy,
     draw_text(rc, sx - 44, sy + 14, "THE MAN BURNS!", COLOR_RGB(255, 215, 65), true);
 }
 
-static void render_transylvania_castle(RenderContext *rc, int32_t sx, int32_t sy) {
-    int b_w = 120, b_h = 80;
-    int base_x = sx - b_w / 2;
-    int base_y = sy - b_h + 10;
-    draw_drop_shadow(rc, sx, sy, 55, 22, 150);
-    
-    for (int y = 0; y < b_h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
-        for (int x = 0; x < b_w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
-            
-            uint32_t col = 0;
-            if ((x >= 10 && x <= 30) || (x >= 90 && x <= 110)) {
-                int cx = (x < 50) ? 20 : 100;
-                if (y < 28) {
-                    if (abs(x - cx) <= (y + 1) * 10 / 28) {
-                        col = COLOR_RGB(78, 48, 98);
-                    }
-                } else if (y <= 70) {
-                    int brick = ((x ^ y) & 2) ? 10 : -10;
-                    col = COLOR_RGB(56 + brick, 52 + brick, 66 + brick);
-                    if (y >= 40 && y <= 50 && abs(x - cx) <= 2) {
-                        col = COLOR_RGB(235, 42, 42);
-                    }
-                }
-            }
-            if (x >= 30 && x <= 90 && y >= 25 && y <= 72) {
-                int brick = ((x ^ y) & 2) ? 10 : -10;
-                col = COLOR_RGB(52 + brick, 48 + brick, 62 + brick);
-                if (y >= 25 && y <= 30 && ((x / 8) % 2 == 1)) {
-                    col = 0;
-                }
-                if (y >= 38 && y <= 54 && abs(x - 60) <= 6) {
-                    col = COLOR_RGB(220, 35, 35);
-                    if (x == 60 || y == 46) col = COLOR_RGB(30, 25, 35);
-                }
-                if (y >= 58 && y <= 72 && abs(x - 60) <= 8) {
-                    col = (x % 3 == 0 || y % 3 == 0) ? COLOR_RGB(25, 20, 28) : COLOR_RGB(165, 45, 45);
-                }
-            }
-            
-            if (col != 0) {
-                rc->framebuffer[py * SCREEN_W + px] = col;
-            }
-        }
-    }
-    draw_text(rc, sx - 42, sy + 14, "CASTLE DRACULA", COLOR_RGB(195, 175, 225), true);
-}
+/* Castle Dracula uses SIM_SPR_CASTLE SimSprite */
 
 static void render_raver(RenderContext *rc, int32_t sx, int32_t sy, int32_t pass_out_timer, uint32_t tick_count, int32_t depth) {
     (void)depth;
@@ -2264,9 +2519,9 @@ static void render_raver(RenderContext *rc, int32_t sx, int32_t sy, int32_t pass
         for (int dx = -10; dx <= 10; ++dx) {
             for (int dy = -4; dy <= 2; ++dy) {
                 int px = sx + dx, py = sy + dy;
-                if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
+                if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
                     uint32_t c = (dx < -4) ? COLOR_RGB(255, 60, 180) : ((dx < 4) ? COLOR_RGB(40, 230, 255) : COLOR_RGB(45, 45, 55));
-                    rc->framebuffer[py * SCREEN_W + px] = c;
+                    rc->framebuffer[py * rc->width + px] = c;
                 }
             }
         }
@@ -2315,10 +2570,10 @@ static void render_police_cart(RenderContext *rc, int32_t sx, int32_t sy, uint32
     
     for (int y = 0; y < h; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int x = 0; x < w; ++x) {
             int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             
             uint32_t col = 0;
             if (y >= 26 && ((x >= 6 && x <= 12) || (x >= 28 && x <= 34))) {
@@ -2341,8 +2596,8 @@ static void render_police_cart(RenderContext *rc, int32_t sx, int32_t sy, uint32
             }
             
             if (col != 0) {
-                int idx = py * SCREEN_W + px;
-                if (depth >= s_depth_buffer[idx] - 12) {
+                int idx = py * rc->width + px;
+                if (depth >= rc->depth_buffer[idx] - 12) {
                     rc->framebuffer[idx] = col;
                 }
             }
@@ -2428,22 +2683,22 @@ static void render_sea_monster(RenderContext *rc, int32_t sx, int32_t sy, int st
         int th = 42;
         for (int y = 0; y < th; ++y) {
             int py = sy - y;
-            if (py < 0 || py >= SCREEN_H) continue;
+            if (py < 0 || py >= rc->height) continue;
             int curve_x = (int)(sinf((float)y * 0.12f) * 9.0f);
             int half_w = 6 - (y * 4 / th);
             if (half_w < 2) half_w = 2;
             for (int dx = -half_w; dx <= half_w; ++dx) {
                 int px = sx + curve_x + dx;
-                if (px < 0 || px >= SCREEN_W) continue;
+                if (px < 0 || px >= rc->width) continue;
                 uint32_t col = (dx == half_w) ? COLOR_RGB(240, 220, 200) : COLOR_RGB(75, 35, 95);
-                rc->framebuffer[py * SCREEN_W + px] = col;
+                rc->framebuffer[py * rc->width + px] = col;
             }
         }
         for (int i = 0; i < 8; ++i) {
             int sp_x = sx - 12 + (i * 3);
             int sp_y = sy - 2 + (i % 3);
-            if (sp_x >= 0 && sp_x < SCREEN_W && sp_y >= 0 && sp_y < SCREEN_H) {
-                rc->framebuffer[sp_y * SCREEN_W + sp_x] = COLOR_RGB(240, 248, 255);
+            if (sp_x >= 0 && sp_x < rc->width && sp_y >= 0 && sp_y < rc->height) {
+                rc->framebuffer[sp_y * rc->width + sp_x] = COLOR_RGB(240, 248, 255);
             }
         }
         draw_text(rc, sx - 35, sy - th - 14, "LEVIATHAN SWIPE!", COLOR_RGB(165, 225, 255), true);
@@ -2458,10 +2713,10 @@ static void render_ranger(RenderContext *rc, const GolfState *gs, int32_t sx, in
     
     for (int y = 0; y < h; ++y) {
         int py = base_y + y;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int x = 0; x < w; ++x) {
             int px = base_x + x;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             
             uint32_t col = 0;
             if (y >= 26 && ((x >= 6 && x <= 12) || (x >= 28 && x <= 34))) {
@@ -2479,8 +2734,8 @@ static void render_ranger(RenderContext *rc, const GolfState *gs, int32_t sx, in
             }
             
             if (col != 0) {
-                int idx = py * SCREEN_W + px;
-                if (depth >= s_depth_buffer[idx] - 12) {
+                int idx = py * rc->width + px;
+                if (depth >= rc->depth_buffer[idx] - 12) {
                     rc->framebuffer[idx] = col;
                 }
             }
@@ -2509,6 +2764,262 @@ static void render_ranger(RenderContext *rc, const GolfState *gs, int32_t sx, in
 /* WORLD RENDER PASS                                                         */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* WORLD RENDER PASS: CONTINUOUS BACKDROP + SMOOTH SLOPED GOURAUD TERRAIN    */
+/* ========================================================================= */
+
+static inline uint32_t shade_color_256(uint32_t c, int32_t s256) {
+    if (s256 == 256) return c;
+    int32_t r = (((int32_t)(c >> 16) & 0xFF) * s256) >> 8;
+    int32_t g = (((int32_t)(c >> 8) & 0xFF) * s256) >> 8;
+    int32_t b = (((int32_t)c & 0xFF) * s256) >> 8;
+    if (r > 255) r = 255; else if (r < 0) r = 0;
+    if (g > 255) g = 255; else if (g < 0) g = 0;
+    if (b > 255) b = 255; else if (b < 0) b = 0;
+    return COLOR_RGB(r, g, b);
+}
+
+static void fill_world_backdrop(RenderContext *rc, const GolfState *gs) {
+    int32_t w = rc->width;
+    int32_t h = rc->height;
+    int32_t cam_x = rc->camera_x;
+    int32_t cam_y = rc->camera_y;
+    int32_t anim = (int32_t)(rc->tick_count / 4);
+
+    for (int32_t y = 0; y < h; ++y) {
+        int32_t wy = y - cam_y;
+        uint32_t base_row;
+        if (gs->theme == THEME_LA_PLAYA) {
+            int32_t r = 136 - (y * 20) / h;
+            int32_t g = 108 - (y * 18) / h;
+            int32_t b = 74  - (y * 14) / h;
+            base_row = COLOR_RGB(r, g, b);
+        } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+            int32_t r = 16 + (y * 10) / h;
+            int32_t g = 22 + (y * 12) / h;
+            int32_t b = 44 + (y * 18) / h;
+            base_row = COLOR_RGB(r, g, b);
+        } else {
+            /* Bushwood deep shimmering SimGolf lake/ocean */
+            int32_t r = 30 + (y * 12) / h;
+            int32_t g = 80 + (y * 22) / h;
+            int32_t b = 128 + (y * 24) / h;
+            base_row = COLOR_RGB(r, g, b);
+        }
+
+        uint32_t *fb_row = &rc->framebuffer[y * w];
+        int32_t *db_row = &rc->depth_buffer[y * w];
+        for (int32_t x = 0; x < w; ++x) {
+            db_row[x] = -999999;
+            int32_t wx = x - cam_x;
+            uint32_t hsh = fast_hash2d(wx >> 2, wy >> 2);
+            if (gs->theme == THEME_LA_PLAYA) {
+                int32_t ripple = ((wx + wy * 2) >> 4) & 3;
+                int32_t delta = (ripple == 0) ? 5 : ((int32_t)(hsh & 7) - 3);
+                fb_row[x] = shade_color_256(base_row, 256 + delta);
+            } else {
+                int32_t wave = ((wx + anim * 2 + (wy * 3)) >> 4) & 7;
+                if (wave == 0 && (hsh & 15) == 0) {
+                    fb_row[x] = (gs->theme == THEME_NOCTURNAL_GREEN) ? COLOR_RGB(60, 74, 118) : COLOR_RGB(78, 148, 198);
+                } else {
+                    int32_t s = 250 + (int32_t)((wave == 1) ? 10 : ((hsh & 7) - 3));
+                    fb_row[x] = shade_color_256(base_row, s);
+                }
+            }
+        }
+    }
+}
+
+static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
+                                         int32_t gx, int32_t gy, int32_t u256, int32_t v256,
+                                         uint32_t hsh, uint32_t tick) {
+    int32_t fine = (int32_t)(hsh & 7) - 4;
+    if (surf == SURF_FAIRWAY) {
+        int32_t stripe = (((gx - gy) * 256 + (u256 - v256)) >> 7) & 1;
+        if (theme == THEME_LA_PLAYA) {
+            return stripe ? COLOR_RGB(124 + fine, 142 + fine, 68) : COLOR_RGB(112 + fine, 130 + fine, 60);
+        } else if (theme == THEME_NOCTURNAL_GREEN) {
+            return stripe ? COLOR_RGB(56 + fine, 112 + fine, 72) : COLOR_RGB(48 + fine, 98 + fine, 64);
+        }
+        return stripe ? COLOR_RGB(78 + fine, 188 + fine, 68) : COLOR_RGB(62 + fine, 166 + fine, 58);
+    } else if (surf == SURF_GREEN) {
+        int32_t stripe = ((gx * 256 + u256) >> 6) & 1;
+        if (theme == THEME_LA_PLAYA) {
+            return stripe ? COLOR_RGB(116 + fine, 182 + fine, 72) : COLOR_RGB(104 + fine, 168 + fine, 64);
+        } else if (theme == THEME_NOCTURNAL_GREEN) {
+            return stripe ? COLOR_RGB(72 + fine, 142 + fine, 98) : COLOR_RGB(64 + fine, 128 + fine, 88);
+        }
+        return stripe ? COLOR_RGB(98 + fine, 210 + fine, 82) : COLOR_RGB(86 + fine, 196 + fine, 74);
+    } else if (surf == SURF_TEE) {
+        int32_t stripe = ((gy * 256 + v256) >> 6) & 1;
+        return stripe ? COLOR_RGB(86 + fine, 195 + fine, 72) : COLOR_RGB(72 + fine, 178 + fine, 62);
+    } else if (surf == SURF_SAND) {
+        int32_t dune = ((u256 + v256) >> 5) & 1;
+        int32_t grain = (int32_t)(hsh & 15) - 7;
+        if (theme == THEME_NOCTURNAL_GREEN) {
+            return COLOR_RGB(154 + grain, 148 + grain, 134 + grain);
+        }
+        return dune ? COLOR_RGB(232 + grain / 2, 214 + grain / 2, 162 + grain / 2)
+                    : COLOR_RGB(220 + grain / 2, 200 + grain / 2, 148 + grain / 2);
+    } else if (surf == SURF_CARTPATH) {
+        int32_t cob = (int32_t)(hsh & 31) - 15;
+        return COLOR_RGB(168 + cob / 2, 168 + cob / 2, 162 + cob / 2);
+    } else if (surf == SURF_WATER) {
+        int32_t wave = ((gx * 128 + u256 / 2 + gy * 64 + (int32_t)(tick * 2)) >> 5) & 7;
+        if (theme == THEME_LA_PLAYA) {
+            return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(108, 188, 212) : COLOR_RGB(52 + fine, 132 + fine, 162);
+        } else if (theme == THEME_NOCTURNAL_GREEN) {
+            return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(68, 86, 136) : COLOR_RGB(24 + fine / 2, 34 + fine / 2, 66);
+        }
+        return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(115, 195, 235) : COLOR_RGB(38 + fine, 102 + fine, 152 + fine);
+    }
+    /* SURF_ROUGH */
+    int32_t patch = (int32_t)(fast_hash2d((gx * 4 + (u256 >> 6)), (gy * 4 + (v256 >> 6))) & 15) - 7;
+    if (theme == THEME_LA_PLAYA) {
+        return COLOR_RGB(186 + patch + fine, 152 + patch + fine, 102 + fine);
+    } else if (theme == THEME_NOCTURNAL_GREEN) {
+        return COLOR_RGB(48 + patch + fine, 62 + patch + fine, 56 + fine);
+    }
+    return COLOR_RGB(56 + patch + fine, 128 + patch + fine, 44 + fine);
+}
+
+static inline uint32_t shade_organic_tile_pixel(const GolfState *gs, int32_t gx, int32_t gy,
+                                                SurfaceType surf, SurfaceType nN, SurfaceType nE, SurfaceType nS, SurfaceType nW,
+                                                int32_t u256, int32_t v256, int32_t shade256, uint32_t tick) {
+    uint32_t hsh = fast_hash2d((gx << 4) + (u256 >> 4), (gy << 4) + (v256 >> 4));
+    int32_t jit = ((int32_t)(fast_hash2d((gx << 3) + (u256 >> 5), (gy << 3) + (v256 >> 5)) & 31) - 16);
+    int32_t up = u256 + jit;
+    int32_t vp = v256 + jit;
+    if (up < 0) up = 0; else if (up > 255) up = 255;
+    if (vp < 0) vp = 0; else if (vp > 255) vp = 255;
+
+    SurfaceType eff = surf;
+    int32_t collar_tint = 0;
+    int32_t rim_darken = 0;
+
+    if (surf == SURF_BRIDGE) {
+        /* Bridge sits above water: render shimmering water + dark shadow underneath bridge span */
+        eff = SURF_WATER;
+        if (vp > 55 && vp < 200) rim_darken = 95;
+    } else if (surf == SURF_WATER) {
+        /* Feathered sandy shoreline bank where water touches land */
+        int32_t min_d = 999;
+        if (nN != SURF_WATER && nN != SURF_BRIDGE && vp < min_d) min_d = vp;
+        if (nS != SURF_WATER && nS != SURF_BRIDGE && (255 - vp) < min_d) min_d = 255 - vp;
+        if (nW != SURF_WATER && nW != SURF_BRIDGE && up < min_d) min_d = up;
+        if (nE != SURF_WATER && nE != SURF_BRIDGE && (255 - up) < min_d) min_d = 255 - up;
+        uint32_t wc = eval_surface_base(gs->theme, SURF_WATER, gx, gy, u256, v256, hsh, tick);
+        if (min_d < 22) {
+            uint32_t bank = COLOR_RGB(192, 182, 134);
+            wc = blend_color(bank, wc, (min_d * 256) / 22);
+        } else if (min_d < 56) {
+            uint32_t shallow = (gs->theme == THEME_NOCTURNAL_GREEN) ? COLOR_RGB(48, 66, 98) : COLOR_RGB(78, 172, 198);
+            wc = blend_color(shallow, wc, ((min_d - 22) * 256) / 34);
+        }
+        return shade_color_256(wc, shade256);
+    } else {
+        /* Curved corner & edge neighbor organic blending */
+        if (surf == SURF_SAND) {
+            if ((nN != SURF_SAND && vp < 46) || (nW != SURF_SAND && up < 46)) {
+                rim_darken = 56; /* Sunken NW sand bunker lip shadow */
+            }
+            /* Round outer corners back toward neighboring turf */
+            if (nN != SURF_SAND && nW != SURF_SAND && up * up + vp * vp < 120 * 120) eff = nN;
+            else if (nN != SURF_SAND && nE != SURF_SAND && (255 - up) * (255 - up) + vp * vp < 120 * 120) eff = nN;
+            else if (nS != SURF_SAND && nW != SURF_SAND && up * up + (255 - vp) * (255 - vp) < 120 * 120) eff = nS;
+            else if (nS != SURF_SAND && nE != SURF_SAND && (255 - up) * (255 - up) + (255 - vp) * (255 - vp) < 120 * 120) eff = nS;
+        } else if (surf == SURF_ROUGH) {
+            /* Fairway / Green / Cartpath curved extensions into rough */
+            if (nN == SURF_GREEN && vp < 48) { eff = SURF_FAIRWAY; collar_tint = 1; }
+            else if (nS == SURF_GREEN && vp > 208) { eff = SURF_FAIRWAY; collar_tint = 1; }
+            else if (nW == SURF_GREEN && up < 48) { eff = SURF_FAIRWAY; collar_tint = 1; }
+            else if (nE == SURF_GREEN && up > 208) { eff = SURF_FAIRWAY; collar_tint = 1; }
+            else if (nN == SURF_FAIRWAY && nW == SURF_FAIRWAY && up + vp < 175) eff = SURF_FAIRWAY;
+            else if (nN == SURF_FAIRWAY && nE == SURF_FAIRWAY && (255 - up) + vp < 175) eff = SURF_FAIRWAY;
+            else if (nS == SURF_FAIRWAY && nW == SURF_FAIRWAY && up + (255 - vp) < 175) eff = SURF_FAIRWAY;
+            else if (nS == SURF_FAIRWAY && nE == SURF_FAIRWAY && (255 - up) + (255 - vp) < 175) eff = SURF_FAIRWAY;
+            else if (nN == SURF_FAIRWAY && vp < 54) eff = SURF_FAIRWAY;
+            else if (nS == SURF_FAIRWAY && vp > 202) eff = SURF_FAIRWAY;
+            else if (nW == SURF_FAIRWAY && up < 54) eff = SURF_FAIRWAY;
+            else if (nE == SURF_FAIRWAY && up > 202) eff = SURF_FAIRWAY;
+        } else if (surf == SURF_CARTPATH) {
+            /* Keep center gravel path clean, feather outer edges into rough */
+            int32_t dist_mid_u = abs(u256 - 128);
+            int32_t dist_mid_v = abs(v256 - 128);
+            bool path_n = (nN == SURF_CARTPATH || nN == SURF_TEE || nN == SURF_BRIDGE);
+            bool path_s = (nS == SURF_CARTPATH || nS == SURF_TEE || nS == SURF_BRIDGE);
+            bool path_w = (nW == SURF_CARTPATH || nW == SURF_TEE || nW == SURF_BRIDGE);
+            bool path_e = (nE == SURF_CARTPATH || nE == SURF_TEE || nE == SURF_BRIDGE);
+            bool in_path = (dist_mid_u < 72 && dist_mid_v < 72) ||
+                           (path_n && dist_mid_u < 68 && v256 <= 128) ||
+                           (path_s && dist_mid_u < 68 && v256 >= 128) ||
+                           (path_w && dist_mid_v < 68 && u256 <= 128) ||
+                           (path_e && dist_mid_v < 68 && u256 >= 128);
+            if (!in_path) eff = SURF_ROUGH;
+        }
+    }
+
+    uint32_t col = eval_surface_base(gs->theme, eff, gx, gy, u256, v256, hsh, tick);
+    if (collar_tint) col = shade_color_256(col, 272);
+    if (rim_darken > 0) col = shade_color_256(col, 256 - rim_darken);
+    return shade_color_256(col, shade256);
+}
+
+typedef struct {
+    int32_t sx, sy;
+    int32_t u256, v256;
+    int32_t shade256;
+} TerrainVert;
+
+static void rasterize_iso_tri(RenderContext *rc, const GolfState *gs, int32_t gx, int32_t gy,
+                              SurfaceType surf, SurfaceType nN, SurfaceType nE, SurfaceType nS, SurfaceType nW,
+                              TerrainVert v0, TerrainVert v1, TerrainVert v2, int32_t tile_depth) {
+    int32_t min_x = v0.sx; if (v1.sx < min_x) min_x = v1.sx; if (v2.sx < min_x) min_x = v2.sx;
+    int32_t max_x = v0.sx; if (v1.sx > max_x) max_x = v1.sx; if (v2.sx > max_x) max_x = v2.sx;
+    int32_t min_y = v0.sy; if (v1.sy < min_y) min_y = v1.sy; if (v2.sy < min_y) min_y = v2.sy;
+    int32_t max_y = v0.sy; if (v1.sy > max_y) max_y = v1.sy; if (v2.sy > max_y) max_y = v2.sy;
+
+    if (min_x < 0) min_x = 0;
+    if (max_x >= rc->width) max_x = rc->width - 1;
+    if (min_y < 0) min_y = 0;
+    if (max_y >= rc->height) max_y = rc->height - 1;
+    if (min_x > max_x || min_y > max_y) return;
+
+    int32_t area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+    if (area == 0) return;
+
+    int32_t sign = (area > 0) ? 1 : -1;
+    int32_t abs_area = area * sign;
+
+    int32_t a12 = (v1.sy - v2.sy) * sign, b12 = (v2.sx - v1.sx) * sign;
+    int32_t a20 = (v2.sy - v0.sy) * sign, b20 = (v0.sx - v2.sx) * sign;
+    int32_t a01 = (v0.sy - v1.sy) * sign, b01 = (v1.sx - v0.sx) * sign;
+
+    int32_t w0_row = ((v2.sx - v1.sx) * (min_y - v1.sy) - (v2.sy - v1.sy) * (min_x - v1.sx)) * sign;
+    int32_t w1_row = ((v0.sx - v2.sx) * (min_y - v2.sy) - (v0.sy - v2.sy) * (min_x - v2.sx)) * sign;
+    int32_t w2_row = ((v1.sx - v0.sx) * (min_y - v0.sy) - (v1.sy - v0.sy) * (min_x - v0.sx)) * sign;
+
+    for (int32_t py = min_y; py <= max_y; ++py) {
+        int32_t w0 = w0_row, w1 = w1_row, w2 = w2_row;
+        uint32_t *fb_row = &rc->framebuffer[py * rc->width];
+        int32_t *db_row = &rc->depth_buffer[py * rc->width];
+        for (int32_t px = min_x; px <= max_x; ++px) {
+            if ((w0 | w1 | w2) >= 0) {
+                int32_t u256 = (w0 * v0.u256 + w1 * v1.u256 + w2 * v2.u256) / abs_area;
+                int32_t v256 = (w0 * v0.v256 + w1 * v1.v256 + w2 * v2.v256) / abs_area;
+                int32_t s256 = (w0 * v0.shade256 + w1 * v1.shade256 + w2 * v2.shade256) / abs_area;
+                int32_t p_depth = tile_depth + ((u256 + v256) >> 4);
+                if (p_depth >= db_row[px]) {
+                    fb_row[px] = shade_organic_tile_pixel(gs, gx, gy, surf, nN, nE, nS, nW, u256, v256, s256, rc->tick_count);
+                    db_row[px] = p_depth;
+                }
+            }
+            w0 += a12; w1 += a20; w2 += a01;
+        }
+        w0_row += b12; w1_row += b20; w2_row += b01;
+    }
+}
+
 void render_world(RenderContext *rc, const GolfState *gs) {
     static CourseTheme s_last_rendered_theme = (CourseTheme)-1;
     if (gs->theme != s_last_rendered_theme) {
@@ -2516,18 +3027,11 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         s_last_rendered_theme = gs->theme;
     }
     
-    /* 1. Clear Framebuffer to Sky Backdrop & Depth Buffer */
-    uint32_t sky_col;
-    if (gs->theme == THEME_LA_PLAYA) sky_col = COLOR_RGB(82, 68, 54);
-    else if (gs->theme == THEME_NOCTURNAL_GREEN) sky_col = COLOR_RGB(22, 18, 30);
-    else sky_col = COLOR_RGB(34, 46, 58);
-    for (int i = 0; i < SCREEN_W * SCREEN_H; ++i) {
-        rc->framebuffer[i] = sky_col;
-        s_depth_buffer[i] = -999999;
-    }
+    /* 1. Continuous Sparkling Water / Horizon Backdrop + Clear Depth Buffer */
+    fill_world_backdrop(rc, gs);
     
     /* ===================================================================== */
-    /* PASS 1: TERRAIN GRID (Diagonal Scan Order d = 0..126)                 */
+    /* PASS 1: SMOOTH VERTEX-SLOPED GOURAUD TERRAIN MESH                     */
     /* ===================================================================== */
     for (int d = 0; d < GRID_W + GRID_H - 1; ++d) {
         for (int x = 0; x <= d; ++x) {
@@ -2535,22 +3039,63 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             if (x >= GRID_W || y >= GRID_H) continue;
             
             const GolfTile *tile = &gs->grid[x][y];
-            int32_t sx, sy;
-            grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &sx, &sy);
+            int32_t base_sx = (x - y) * TILE_HALF_W + rc->camera_x;
+            int32_t base_sy = (x + y) * TILE_HALF_H + rc->camera_y;
+            int32_t t_elev = (tile->elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : tile->elevation;
+            int32_t sx = base_sx;
+            int32_t sy = base_sy - (t_elev * HEIGHT_STEP_PX);
             
             /* View frustum clipping */
-            if (sx < -140 || sx > SCREEN_W + 140 || sy < -140 || sy > SCREEN_H + 140) {
+            if (sx < -160 || sx > rc->width + 160 || sy < -160 || sy > rc->height + 160) {
                 continue;
             }
             
-            /* Base depth for this tile: (x + y) * 32 */
             int32_t tile_base_depth = (x + y) * 32;
             
-            /* Cliff Skirt Walls */
-            int32_t t_elev = (tile->elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : tile->elevation;
-            /* SW Edge: neighbor is in +Y direction (x, y + 1) */
+            /* Compute smooth watertight corner elevations (blends steps <= 1 tier; preserves steep >= 2 tier cliffs!) */
+            int32_t corner_h[4];
+            int32_t corner_s[4];
+            static const int32_t c_dx[4] = { 0, 1, 1, 0 };
+            static const int32_t c_dy[4] = { 0, 0, 1, 1 };
+            for (int c = 0; c < 4; ++c) {
+                int32_t vx = x + c_dx[c];
+                int32_t vy = y + c_dy[c];
+                if (t_elev == 0) {
+                    corner_h[c] = 0;
+                    corner_s[c] = 256;
+                } else {
+                    int32_t sum_h = t_elev * HEIGHT_STEP_PX;
+                    int32_t cnt = 1;
+                    for (int oy = -1; oy <= 0; ++oy) {
+                        for (int ox = -1; ox <= 0; ++ox) {
+                            int32_t nx = vx + ox, ny = vy + oy;
+                            if (nx == x && ny == y) continue;
+                            if (nx >= 0 && nx < GRID_W && ny >= 0 && ny < GRID_H) {
+                                int32_t ne = gs->grid[nx][ny].elevation;
+                                if (ne > MAX_ELEVATION_TIER) ne = MAX_ELEVATION_TIER;
+                                if (abs(ne - t_elev) <= 1) {
+                                    sum_h += ne * HEIGHT_STEP_PX;
+                                    cnt++;
+                                }
+                            }
+                        }
+                    }
+                    corner_h[c] = sum_h / cnt;
+                    /* Directional NW Sun Gouraud Lighting at vertex (vx, vy) */
+                    int32_t e_nw = (vx > 0 && vy > 0) ? gs->grid[vx - 1][vy - 1].elevation : t_elev;
+                    int32_t e_se = (vx < GRID_W && vy < GRID_H) ? gs->grid[vx][vy].elevation : t_elev;
+                    int32_t e_ne = (vx < GRID_W && vy > 0) ? gs->grid[vx][vy - 1].elevation : t_elev;
+                    int32_t e_sw = (vx > 0 && vy < GRID_H) ? gs->grid[vx - 1][vy].elevation : t_elev;
+                    int32_t light = 256 + (e_se - e_nw) * 16 + (e_ne - e_sw) * 8;
+                    if (light < 204) light = 204;
+                    if (light > 304) light = 304;
+                    corner_s[c] = light;
+                }
+            }
+
+            /* Cliff Skirt Walls ONLY where elevation jumps sharply (>= 2 tiers, e.g. high columns or cliffs) */
             int32_t sw_elev = (y < GRID_H - 1) ? ((gs->grid[x][y + 1].elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : gs->grid[x][y + 1].elevation) : 0;
-            if (t_elev > sw_elev) {
+            if (t_elev - sw_elev >= 2) {
                 int drop_h = (t_elev - sw_elev) * HEIGHT_STEP_PX;
                 int32_t cliff_depth = tile_base_depth + 16;
                 for (int dy = 0; dy < drop_h; ++dy) {
@@ -2558,18 +3103,17 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                         int r_py = 16 + (dx / 2) + dy;
                         int px = sx + dx;
                         int py = sy + r_py;
-                        if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                            int idx = py * SCREEN_W + px;
+                        if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                            int idx = py * rc->width + px;
                             rc->framebuffer[idx] = s_cliff_sw[(dy % 72) * 64 + dx];
-                            s_depth_buffer[idx] = cliff_depth;
+                            rc->depth_buffer[idx] = cliff_depth;
                         }
                     }
                 }
             }
             
-            /* SE Edge: neighbor is in +X direction (x + 1, y) */
             int32_t se_elev = (x < GRID_W - 1) ? ((gs->grid[x + 1][y].elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : gs->grid[x + 1][y].elevation) : 0;
-            if (t_elev > se_elev) {
+            if (t_elev - se_elev >= 2) {
                 int drop_h = (t_elev - se_elev) * HEIGHT_STEP_PX;
                 int32_t cliff_depth = tile_base_depth + 16;
                 for (int dy = 0; dy < drop_h; ++dy) {
@@ -2577,63 +3121,50 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                         int r_py = 31 - (dx / 2) + dy;
                         int px = sx + TILE_HALF_W + dx;
                         int py = sy + r_py;
-                        if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                            int idx = py * SCREEN_W + px;
+                        if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                            int idx = py * rc->width + px;
                             rc->framebuffer[idx] = s_cliff_se[(dy % 72) * 64 + dx];
-                            s_depth_buffer[idx] = cliff_depth;
+                            rc->depth_buffer[idx] = cliff_depth;
                         }
                     }
                 }
             }
             
-            /* Surface Tile Blit */
-            const uint32_t *tile_pixels = s_tile_rough[tile->variant % 4];
-            if (tile->surface == SURF_FAIRWAY) tile_pixels = s_tile_fairway[tile->autotile_mask & 15];
-            else if (tile->surface == SURF_GREEN) tile_pixels = s_tile_green[tile->autotile_mask & 15];
-            else if (tile->surface == SURF_SAND) tile_pixels = s_tile_sand[tile->autotile_mask & 15];
-            else if (tile->surface == SURF_WATER) tile_pixels = s_tile_water[(rc->tick_count / 8) % 4];
-            else if (tile->surface == SURF_CARTPATH) tile_pixels = s_tile_cartpath[tile->autotile_mask & 15];
-            else if (tile->surface == SURF_BRIDGE) tile_pixels = s_tile_bridge[tile->variant % 4];
-            else if (tile->surface == SURF_TEE) tile_pixels = s_tile_tee;
-            
-            /* Slope lighting modifier */
-            float slope_factor = 1.0f;
-            if (x > 0 && x < GRID_W - 1 && y > 0 && y < GRID_H - 1) {
-                int de_x = gs->grid[x + 1][y].elevation - gs->grid[x - 1][y].elevation;
-                int de_y = gs->grid[x][y + 1].elevation - gs->grid[x][y - 1].elevation;
-                slope_factor += (float)(de_x - de_y) * 0.05f;
-                if (slope_factor < 0.75f) slope_factor = 0.75f;
-                if (slope_factor > 1.25f) slope_factor = 1.25f;
-            }
-            
-            for (int py = 0; py < TILE_H; ++py) {
-                int f_py = sy + py;
-                if (f_py < 0 || f_py >= SCREEN_H) continue;
-                for (int px = 0; px < TILE_W; ++px) {
-                    int f_px = sx + px;
-                    if (f_px < 0 || f_px >= SCREEN_W) continue;
-                    uint32_t col = tile_pixels[py * TILE_W + px];
-                    if (col != 0) {
-                        if (slope_factor != 1.0f) col = shade_color(col, slope_factor);
-                        int idx = f_py * SCREEN_W + f_px;
-                        rc->framebuffer[idx] = col;
-                        s_depth_buffer[idx] = tile_base_depth + py;
-                    }
-                }
+            /* Rasterize Smooth Sloped Gouraud Triangles (N-E-S and N-S-W) */
+            TerrainVert vN = { base_sx + TILE_HALF_W, base_sy - corner_h[0],              0,   0,   corner_s[0] };
+            TerrainVert vE = { base_sx + TILE_W,      base_sy + TILE_HALF_H - corner_h[1], 255, 0,   corner_s[1] };
+            TerrainVert vS = { base_sx + TILE_HALF_W, base_sy + TILE_H - corner_h[2],      255, 255, corner_s[2] };
+            TerrainVert vW = { base_sx,               base_sy + TILE_HALF_H - corner_h[3], 0,   255, corner_s[3] };
+
+            SurfaceType surf = (SurfaceType)tile->surface;
+            SurfaceType nN = (y > 0)          ? (SurfaceType)gs->grid[x][y - 1].surface : SURF_WATER;
+            SurfaceType nE = (x < GRID_W - 1) ? (SurfaceType)gs->grid[x + 1][y].surface : SURF_WATER;
+            SurfaceType nS = (y < GRID_H - 1) ? (SurfaceType)gs->grid[x][y + 1].surface : SURF_WATER;
+            SurfaceType nW = (x > 0)          ? (SurfaceType)gs->grid[x - 1][y].surface : SURF_WATER;
+
+            rasterize_iso_tri(rc, gs, x, y, surf, nN, nE, nS, nW, vN, vE, vS, tile_base_depth);
+            rasterize_iso_tri(rc, gs, x, y, surf, nN, nE, nS, nW, vN, vS, vW, tile_base_depth);
+
+            /* Tee Box Crisp Wooden Markers */
+            if (x == gs->tee_gx && y == gs->tee_gy) {
+                int32_t tsx = (vN.sx + vS.sx) / 2;
+                int32_t tsy = (vN.sy + vS.sy) / 2;
+                draw_rect(rc, tsx - 12, tsy - 3, 4, 4, COLOR_RGB(250, 250, 252));
+                draw_rect(rc, tsx + 9,  tsy - 3, 4, 4, COLOR_RGB(250, 250, 252));
             }
             
             /* Putting Cup Hole on Green (Flag Base) */
             if (gs->has_pin && x == gs->pin_gx && y == gs->pin_gy) {
-                int cup_x = sx + TILE_HALF_W;
-                int cup_y = sy + TILE_HALF_H;
+                int cup_x = (vN.sx + vS.sx) / 2;
+                int cup_y = (vN.sy + vS.sy) / 2;
                 for (int dy = -2; dy <= 2; ++dy) {
                     for (int dx = -3; dx <= 3; ++dx) {
                         if (dx * dx * 2 + dy * dy * 5 <= 16) {
                             int px = cup_x + dx;
                             int py = cup_y + dy;
-                            if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
+                            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
                                 uint32_t col = (dy == -2) ? COLOR_RGB(245, 248, 252) : COLOR_RGB(16, 22, 18);
-                                rc->framebuffer[py * SCREEN_W + px] = col;
+                                rc->framebuffer[py * rc->width + px] = col;
                             }
                         }
                     }
@@ -2644,15 +3175,16 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             if (gs->mode == MODE_BUILD && rc->mouse_valid) {
                 int rad = (gs->brush_size == 2) ? 1 : 0;
                 if (abs(x - rc->mouse_gx) <= rad && abs(y - rc->mouse_gy) <= rad) {
+                    int mid_sy = (vN.sy + vS.sy) / 2 - TILE_HALF_H;
                     for (int py = 0; py < TILE_H; ++py) {
-                        int f_py = sy + py;
-                        if (f_py < 0 || f_py >= SCREEN_H) continue;
+                        int f_py = mid_sy + py;
+                        if (f_py < 0 || f_py >= rc->height) continue;
                         for (int px = 0; px < TILE_W; ++px) {
                             int f_px = sx + px;
-                            if (f_px < 0 || f_px >= SCREEN_W) continue;
+                            if (f_px < 0 || f_px >= rc->width) continue;
                             if (is_in_diamond(px, py, NULL)) {
-                                int idx = f_py * SCREEN_W + f_px;
-                                rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(255, 235, 90), 85);
+                                int idx = f_py * rc->width + f_px;
+                                rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(255, 235, 90), 95);
                             }
                         }
                     }
@@ -2666,11 +3198,21 @@ void render_world(RenderContext *rc, const GolfState *gs) {
     /* ===================================================================== */
     s_drawable_count = 0;
     
-    /* 1. Scenery Features & Clubhouse */
+    /* 1. Scenery Features, Buildings, Landmarks & Bridges */
     bool clubhouse_added = false;
     for (int y = 0; y < GRID_H; ++y) {
         for (int x = 0; x < GRID_W; ++x) {
             const GolfTile *tile = &gs->grid[x][y];
+            if (tile->surface == SURF_BRIDGE && s_drawable_count < MAX_DRAWABLES) {
+                DrawableItem *bitem = &s_drawables[s_drawable_count++];
+                bitem->type = DRAWABLE_BRIDGE;
+                bitem->gx = x;
+                bitem->gy = y;
+                bitem->sort_key = (x + y) * 32 + 12;
+                grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &bitem->foot_sx, &bitem->foot_sy);
+                bitem->foot_sx += TILE_HALF_W;
+                bitem->foot_sy += TILE_HALF_H;
+            }
             if (tile->feature == FEAT_NONE) continue;
             
             if (tile->feature == FEAT_CLUBHOUSE) {
@@ -2680,10 +3222,12 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                         item->type = DRAWABLE_CLUBHOUSE;
                         item->gx = gs->clubhouse_gx;
                         item->gy = gs->clubhouse_gy;
-                        item->sort_key = (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32;
-                        grid_to_screen(gs->clubhouse_gx, gs->clubhouse_gy,
+                        item->sort_key = (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18;
+                        grid_to_screen(gs->clubhouse_gx + 1, gs->clubhouse_gy + 1,
                                        gs->grid[gs->clubhouse_gx][gs->clubhouse_gy].elevation,
                                        rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+                        item->foot_sx += TILE_HALF_W;
+                        item->foot_sy += TILE_HALF_H + 8;
                     }
                     clubhouse_added = true;
                 }
@@ -2750,12 +3294,33 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         world_to_screen_fixed(gs->golfer.x, gs->golfer.y, gs->golfer.current_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
     }
     
-    /* 6. Ball */
+    /* 6. Ball & Living AI Rival Golfers + Rival Balls */
     if (gs->mode == MODE_PLAY && s_drawable_count < MAX_DRAWABLES) {
         DrawableItem *item = &s_drawables[s_drawable_count++];
         item->type = DRAWABLE_BALL;
         item->sort_key = FROM_FIXED(FMUL(gs->ball.x + gs->ball.y, TO_FIXED(32)));
         world_to_screen_fixed(gs->ball.x, gs->ball.y, gs->ball.ground_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+    }
+
+    if (gs->mode == MODE_PLAY) {
+        for (int i = 0; i < MAX_RIVALS; ++i) {
+            const RivalGolfer *rv = &gs->rivals[i];
+            if (rv->name[0] == '\0') continue;
+            if (s_drawable_count < MAX_DRAWABLES) {
+                DrawableItem *item = &s_drawables[s_drawable_count++];
+                item->type = DRAWABLE_RIVAL;
+                item->data = i;
+                item->sort_key = FROM_FIXED(FMUL(rv->x + rv->y, TO_FIXED(32))) + 2;
+                world_to_screen_fixed(rv->x, rv->y, rv->current_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+            }
+            if (rv->state != RIVAL_STATE_WAITING && s_drawable_count < MAX_DRAWABLES) {
+                DrawableItem *item = &s_drawables[s_drawable_count++];
+                item->type = DRAWABLE_RIVAL_BALL;
+                item->data = i;
+                item->sort_key = FROM_FIXED(FMUL(rv->ball_x + rv->ball_y, TO_FIXED(32)));
+                world_to_screen_fixed(rv->ball_x, rv->ball_y, rv->ball_ground_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+            }
+        }
     }
     
     /* 7. Beverage Cart Girl */
@@ -2865,12 +3430,16 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         switch (item->type) {
             case DRAWABLE_CLUBHOUSE: {
                 if (gs->theme == THEME_LA_PLAYA) {
-                    render_burning_man_effigy(rc, item->foot_sx, item->foot_sy, rc->tick_count);
+                    render_burning_man_effigy(rc, item->foot_sx - 18, item->foot_sy, rc->tick_count);
                 } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
-                    render_transylvania_castle(rc, item->foot_sx, item->foot_sy);
+                    blit_sim_sprite(rc, SIM_SPR_CASTLE, item->foot_sx, item->foot_sy, item->sort_key, true);
                 } else {
-                    render_clubhouse(rc, item->foot_sx, item->foot_sy);
+                    blit_sim_sprite(rc, SIM_SPR_CLUBHOUSE, item->foot_sx, item->foot_sy, item->sort_key, true);
                 }
+                break;
+            }
+            case DRAWABLE_BRIDGE: {
+                blit_sim_sprite(rc, SIM_SPR_BRIDGE, item->foot_sx, item->foot_sy + 4, item->sort_key, false);
                 break;
             }
             case DRAWABLE_FEATURE: {
@@ -2878,9 +3447,23 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
                 
+                if (feat == FEAT_FOUNTAIN) {
+                    render_fountain(rc, fx, fy, rc->tick_count + (uint32_t)(item->gx * 13), item->sort_key);
+                    break;
+                } else if (feat == FEAT_SNACK_SHACK) {
+                    blit_sim_sprite(rc, SIM_SPR_SNACK_SHACK, fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_LIGHTHOUSE) {
+                    blit_sim_sprite(rc, SIM_SPR_LIGHTHOUSE, fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_TV_TOWER) {
+                    blit_sim_sprite(rc, SIM_SPR_TV_TOWER, fx, fy, item->sort_key, true);
+                    break;
+                }
+
                 if (gs->theme == THEME_LA_PLAYA) {
                     if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) {
-                        render_cactus(rc, fx, fy, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_CACTUS, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
                         render_tumbleweed(rc, fx, fy, 0, item->sort_key);
                     } else if (feat == FEAT_ROCK) {
@@ -2917,23 +3500,17 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                                           SPRITE_CART_W, SPRITE_CART_H, s_sprite_cart, item->sort_key);
                     }
                 } else {
-                    /* Bushwood Theme */
+                    /* Bushwood Theme - High-Detail SimSprite Foliage! */
                     if (feat == FEAT_PINE) {
-                        draw_drop_shadow(rc, fx, fy, 18, 9, 130);
-                        blit_sprite_depth(rc, fx - SPRITE_PINE_W / 2, fy - SPRITE_PINE_H + 4,
-                                          SPRITE_PINE_W, SPRITE_PINE_H, s_sprite_pine, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_PINE, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_OAK) {
-                        draw_drop_shadow(rc, fx, fy, 22, 11, 140);
-                        blit_sprite_depth(rc, fx - SPRITE_OAK_W / 2, fy - SPRITE_OAK_H + 6,
-                                          SPRITE_OAK_W, SPRITE_OAK_H, s_sprite_oak, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_OAK, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_PALM) {
                         draw_drop_shadow(rc, fx, fy, 16, 8, 120);
                         blit_sprite_depth(rc, fx - SPRITE_PALM_W / 2, fy - SPRITE_PALM_H + 4,
                                           SPRITE_PALM_W, SPRITE_PALM_H, s_sprite_palm, item->sort_key);
                     } else if (feat == FEAT_FLOWERING) {
-                        draw_drop_shadow(rc, fx, fy, 20, 10, 130);
-                        blit_sprite_depth(rc, fx - SPRITE_FLOWERING_W / 2, fy - SPRITE_FLOWERING_H + 4,
-                                          SPRITE_FLOWERING_W, SPRITE_FLOWERING_H, s_sprite_flowering, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_FLOWERING, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
                         draw_drop_shadow(rc, fx, fy, 14, 6, 120);
                         blit_sprite_depth(rc, fx - SPRITE_BUSH_W / 2, fy - SPRITE_BUSH_H + 2,
@@ -3021,11 +3598,36 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 draw_drop_shadow(rc, shadow_sx, shadow_sy, 9, 4, 130);
                 blit_sprite_depth(rc, fx - SPRITE_GOLFER_W / 2, fy - SPRITE_GOLFER_H + 4,
                                   SPRITE_GOLFER_W, SPRITE_GOLFER_H, g_spr, item->sort_key);
+                draw_text(rc, fx - 24, fy + 6, "Danny", COLOR_RGB(140, 255, 160), true);
+                draw_mood_badge(rc, fx, fy - SPRITE_GOLFER_H - 4, gs->golfer_mood);
+                if (gs->golfer_speech_timer > 0) {
+                    draw_speech_bubble(rc, fx, fy - SPRITE_GOLFER_H - 12, gs->golfer_speech, COLOR_RGB(255, 255, 255));
+                }
+                break;
+            }
+            case DRAWABLE_RIVAL: {
+                const RivalGolfer *rv = &gs->rivals[item->data];
+                int fx = item->foot_sx;
+                int fy = item->foot_sy;
+                const uint32_t *r_spr = (rv->state == RIVAL_STATE_WALKING)
+                    ? s_sprite_golfer_walk[rv->walk_frame % 6]
+                    : s_sprite_golfer;
+                blit_golfer_recolored(rc, fx, fy, r_spr, rv->shirt_color, rv->hat_color, item->sort_key, true);
+                if (fx >= 20 && fx < rc->width - 20 && fy >= 40 && fy < rc->height - 40) {
+                    draw_mood_badge(rc, fx, fy - SPRITE_GOLFER_H - 4, rv->mood);
+                    if (rv->speech_timer > 0) {
+                        draw_speech_bubble(rc, fx, fy - SPRITE_GOLFER_H - 12, rv->speech_text, COLOR_RGB(255, 240, 175));
+                    }
+                }
                 break;
             }
             case DRAWABLE_BALL: {
                 int bsx = item->foot_sx;
                 int bsy = item->foot_sy;
+                if (gs->ball.state == BALL_IN_FLIGHT && gs->ball_trail_len > 0) {
+                    render_live_ball_trail(rc, gs->ball_trail_x, gs->ball_trail_y, gs->ball_trail_z,
+                                           gs->ball_trail_len, gs->ball.x, gs->ball.y, gs->ball.z);
+                }
                 
                 /* Ground Drop Shadow */
                 draw_drop_shadow(rc, bsx, bsy, 3, 2, 140);
@@ -3037,13 +3639,26 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                         if (dx * dx + dy * dy <= 4) {
                             int px = bsx + dx;
                             int py = ball_screen_y + dy;
-                            if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
+                            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
                                 uint32_t bcol = (dx == -1 && dy == -1) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(220, 225, 230);
-                                rc->framebuffer[py * SCREEN_W + px] = bcol;
+                                rc->framebuffer[py * rc->width + px] = bcol;
                             }
                         }
                     }
                 }
+                break;
+            }
+            case DRAWABLE_RIVAL_BALL: {
+                const RivalGolfer *rv = &gs->rivals[item->data];
+                if (rv->ball_in_flight && rv->trail_len > 0) {
+                    render_live_ball_trail(rc, rv->trail_x, rv->trail_y, rv->trail_z,
+                                           rv->trail_len, rv->ball_x, rv->ball_y, rv->ball_z);
+                }
+                int bsx = item->foot_sx;
+                int bsy = item->foot_sy;
+                int ball_sy = bsy - FROM_FIXED(rv->ball_z - rv->ball_ground_z);
+                draw_drop_shadow(rc, bsx, bsy, 2, 1, 110);
+                draw_circle_filled(rc, bsx, ball_sy, 2, COLOR_RGB(250, 250, 255), 255);
                 break;
             }
             case DRAWABLE_BEV_CART: {
@@ -3115,8 +3730,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     float t = (float)s / (float)steps;
                     int wx = (int)(fx + t * (hole_sx - fx));
                     int wy = (int)(fy + t * (hole_sy - fy) + sinf(t * (float)M_PI) * 4.0f);
-                    if (wx >= 0 && wx < SCREEN_W && wy >= 0 && wy < SCREEN_H) {
-                        rc->framebuffer[wy * SCREEN_W + wx] = ((s & 3) == 0) ? COLOR_RGB(220, 45, 45) : COLOR_RGB(30, 25, 25);
+                    if (wx >= 0 && wx < rc->width && wy >= 0 && wy < rc->height) {
+                        rc->framebuffer[wy * rc->width + wx] = ((s & 3) == 0) ? COLOR_RGB(220, 45, 45) : COLOR_RGB(30, 25, 25);
                     }
                 }
                 break;
@@ -3169,11 +3784,11 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                                 float t = (float)s / (float)steps;
                                 int wx = (int)(nozzle_sx + t * (hole_sx - nozzle_sx) + stream * (1.0f - t) * 1.5f);
                                 int wy = (int)(nozzle_sy + t * (hole_sy - nozzle_sy) - sinf(t * (float)M_PI) * 12.0f);
-                                if (wx >= 0 && wx < SCREEN_W && wy >= 0 && wy < SCREEN_H) {
+                                if (wx >= 0 && wx < rc->width && wy >= 0 && wy < rc->height) {
                                     uint32_t wcol = ((s + rc->tick_count * 2) % 4 == 0) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(80, 185, 245);
-                                    rc->framebuffer[wy * SCREEN_W + wx] = wcol;
-                                    if (wy + 1 < SCREEN_H && (s % 2 == 0)) {
-                                        rc->framebuffer[(wy + 1) * SCREEN_W + wx] = COLOR_RGB(45, 140, 215);
+                                    rc->framebuffer[wy * rc->width + wx] = wcol;
+                                    if (wy + 1 < rc->height && (s % 2 == 0)) {
+                                        rc->framebuffer[(wy + 1) * rc->width + wx] = COLOR_RGB(45, 140, 215);
                                     }
                                 }
                             }
@@ -3183,8 +3798,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                             int f_dy = ((sp * 11 + rc->tick_count * 3) % 15) - 7;
                             int px = hole_sx + f_dx;
                             int py = hole_sy + f_dy;
-                            if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                                rc->framebuffer[py * SCREEN_W + px] = (sp % 2 == 0) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(130, 220, 255);
+                            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                                rc->framebuffer[py * rc->width + px] = (sp % 2 == 0) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(130, 220, 255);
                             }
                         }
                     }
@@ -3200,15 +3815,15 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                                 if (r2 <= max_rad * max_rad) {
                                     int px = hole_sx + dx;
                                     int py = hole_sy - 12 + dy;
-                                    if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
+                                    if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
                                         int dist = (int)sqrtf((float)r2);
                                         if (dist < max_rad / 3) {
-                                            rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(255, 250, 190);
+                                            rc->framebuffer[py * rc->width + px] = COLOR_RGB(255, 250, 190);
                                         } else if (dist < (max_rad * 2) / 3) {
-                                            rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(255, 140, 25);
+                                            rc->framebuffer[py * rc->width + px] = COLOR_RGB(255, 140, 25);
                                         } else {
                                             if (((dx * 7 + dy * 13 + blast_t) & 3) != 0) {
-                                                rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(75, 68, 62);
+                                                rc->framebuffer[py * rc->width + px] = COLOR_RGB(75, 68, 62);
                                             }
                                         }
                                     }
@@ -3224,8 +3839,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                                 for (int cdx = 0; cdx <= 1; ++cdx) {
                                     int px = clod_x + cdx;
                                     int py = clod_y + cdy;
-                                    if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                                        rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(55, 38, 25);
+                                    if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                                        rc->framebuffer[py * rc->width + px] = COLOR_RGB(55, 38, 25);
                                     }
                                 }
                             }
@@ -3233,26 +3848,18 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                     
                     const char *cmsg = NULL;
-                    if (gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) {
-                        cmsg = "DIE GOPHER! lol";
+                    if (gs->carl_speech_timer > 0) {
+                        cmsg = gs->carl_speech;
+                    } else if (gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) {
+                        cmsg = "DIE GOPHER!";
                     } else if (gs->carl.state == CARL_STATE_HOSE_SPRAY) {
-                        cmsg = "HAVE SOME WATER! lol";
+                        cmsg = "HAVE SOME WATER!";
                     } else if (gs->carl.state == CARL_STATE_CELEBRATING) {
-                        cmsg = (gs->carl.attack_type == CARL_ATTACK_DYNAMITE) ? "CINDERELLA STORY! lol" : "IN THE HOLE! lol";
+                        cmsg = (gs->carl.attack_type == CARL_ATTACK_DYNAMITE) ? "CINDERELLA STORY!" : "IN THE HOLE!";
                     }
                     
                     if (cmsg != NULL) {
-                        int bub_w = (int)strlen(cmsg) * 8 + 16;
-                        int bub_h = 22;
-                        int bub_x = fx - bub_w / 2;
-                        int bub_y = fy - SPRITE_CARL_H - 24;
-                        draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
-                        draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(35, 45, 55));
-                        for (int dy = 0; dy < 5; ++dy) {
-                            draw_rect(rc, fx - 2 + dy / 2, bub_y + bub_h + dy, 5 - dy, 1, COLOR_RGB(255, 255, 255));
-                        }
-                        int b_tx = bub_x + 8;
-                        draw_text(rc, b_tx, bub_y + 7, cmsg, COLOR_RGB(25, 40, 60), false);
+                        draw_speech_bubble(rc, fx, fy - SPRITE_CARL_H - 6, cmsg, COLOR_RGB(255, 240, 140));
                     }
                 }
                 break;
@@ -3272,32 +3879,14 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         }
     }
     
-    /* 3. High-Visibility Game Boy Aim Line, Reticle & Planted Flag in Play Mode */
+    /* 3. SimGolf 3D Parabolic Trajectory Ribbon + High-Visibility Aim Reticle & Flag */
     if (gs->mode == MODE_PLAY && (gs->ball.state == BALL_IDLE || !gs->aim_planted)) {
-        int bsx, bsy;
-        world_to_screen_fixed(gs->ball.x, gs->ball.y, gs->ball.ground_z, rc->camera_x, rc->camera_y, &bsx, &bsy);
-        
         fixed gz_aim = golf_get_ground_z_fixed(gs, gs->aim_target_x, gs->aim_target_y);
         int asx, asy;
         world_to_screen_fixed(gs->aim_target_x, gs->aim_target_y, gz_aim, rc->camera_x, rc->camera_y, &asx, &asy);
         
-        /* 1. Trajectory Flight Arc (Dashed Line with High-Contrast Golden / White Pips) */
-        int steps = 30;
-        for (int i = 0; i <= steps; ++i) {
-            if ((i % 3) == 0) continue;
-            int px = bsx + ((asx - bsx) * i) / steps;
-            int py = bsy + ((asy - bsy) * i) / steps;
-            uint32_t dot_col = (i % 2 == 0) ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 225, 60);
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    int dpx = px + ox, dpy = py + oy;
-                    if (dpx >= 0 && dpx < SCREEN_W && dpy >= 0 && dpy < SCREEN_H) {
-                        if (ox == 0 && oy == 0) rc->framebuffer[dpy * SCREEN_W + dpx] = dot_col;
-                        else rc->framebuffer[dpy * SCREEN_W + dpx] = COLOR_RGB(15, 20, 25);
-                    }
-                }
-            }
-        }
+        /* 1. Glowing 3D Parabolic Shot Arc + Ground Shadow */
+        render_trajectory_preview(rc, gs);
         
         /* 2. Soft Ground Shadow at landing point */
         draw_drop_shadow(rc, asx, asy, 22, 10, 140);
@@ -3313,8 +3902,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     int px = rx + dx, py = ry + dy;
-                    if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                        rc->framebuffer[py * SCREEN_W + px] = (dx == 0 && dy == 0) ? COLOR_RGB(255, 235, 60) : COLOR_RGB(20, 20, 20);
+                    if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                        rc->framebuffer[py * rc->width + px] = (dx == 0 && dy == 0) ? COLOR_RGB(255, 235, 60) : COLOR_RGB(20, 20, 20);
                     }
                 }
             }
@@ -3324,8 +3913,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         for (int a = 0; a < 256; a += 12) {
             int rx = asx + FROM_FIXED(FMUL(TO_FIXED(rad_in_x), fixed_cos((uint8_t)a)));
             int ry = asy + FROM_FIXED(FMUL(TO_FIXED(rad_in_y), fixed_sin((uint8_t)a)));
-            if (rx >= 0 && rx < SCREEN_W && ry >= 0 && ry < SCREEN_H) {
-                rc->framebuffer[ry * SCREEN_W + rx] = COLOR_RGB(255, 255, 255);
+            if (rx >= 0 && rx < rc->width && ry >= 0 && ry < rc->height) {
+                rc->framebuffer[ry * rc->width + rx] = COLOR_RGB(255, 255, 255);
             }
         }
         
@@ -3388,156 +3977,353 @@ void render_world(RenderContext *rc, const GolfState *gs) {
 /* ========================================================================= */
 
 void render_hud(RenderContext *rc, const GolfState *gs) {
-    /* 1. Minimap Radar */
-    render_minimap(rc, gs);
-    
-    /* 2. Top Status Bar (0..46 px) - High Contrast, Big & Readable, NO BRANDING */
-    draw_rect_alpha(rc, 0, 0, SCREEN_W, 46, COLOR_RGB(16, 24, 32), 235);
-    draw_rect(rc, 0, 46, SCREEN_W, 1, COLOR_RGB(65, 85, 110));
-    
-    /* Section 1: Hole, Par, Yards, Stroke, Pin distance */
-    char hole_buf[64];
-    snprintf(hole_buf, sizeof(hole_buf), "HOLE 1  PAR %d  %d YDS", gs->par, gs->hole_yards);
-    draw_text_2x(rc, 16, 7, hole_buf, COLOR_RGB(255, 235, 90), true);
-    
-    char stroke_buf[128];
-    snprintf(stroke_buf, sizeof(stroke_buf), "STROKE %d   PIN: %d YDS", gs->strokes, golf_distance_to_pin_yards(gs));
-    draw_text(rc, 16, 28, stroke_buf, COLOR_RGB(230, 240, 255), true);
-    
-    /* Section 2: Wind and Economy */
-    char wind_buf[64];
-    snprintf(wind_buf, sizeof(wind_buf), "WIND: %d MPH", gs->wind.speed);
-    draw_text_2x(rc, 380, 7, wind_buf, COLOR_RGB(135, 215, 255), true);
-    
-    char eco_buf[128];
-    snprintf(eco_buf, sizeof(eco_buf), "FUNDS: $%d   FUN: %d%%", gs->club_funds, gs->fun_rating);
-    draw_text(rc, 380, 28, eco_buf, COLOR_RGB(120, 235, 120), true);
-    
-    /* Section 3: Action Buttons */
-    int btn_replay_x = SCREEN_W - 390;
-    draw_rect_alpha(rc, btn_replay_x, 8, 115, 30, COLOR_RGB(35, 65, 55), 210);
-    draw_rect_border(rc, btn_replay_x, 8, 115, 30, COLOR_RGB(95, 175, 135));
-    draw_text(rc, btn_replay_x + 14, 17, "REPLAY HOLE", COLOR_RGB(255, 255, 255), true);
-    
-    int btn_rand_x = SCREEN_W - 265;
-    draw_rect_alpha(rc, btn_rand_x, 8, 115, 30, COLOR_RGB(35, 55, 75), 210);
-    draw_rect_border(rc, btn_rand_x, 8, 115, 30, COLOR_RGB(85, 125, 165));
-    draw_text(rc, btn_rand_x + 10, 17, "RANDOM HOLE", COLOR_RGB(255, 255, 255), true);
-    
-    int btn_mode_x = SCREEN_W - 140;
-    uint32_t mode_col = (gs->mode == MODE_PLAY) ? COLOR_RGB(45, 135, 65) : COLOR_RGB(175, 115, 35);
-    draw_rect_alpha(rc, btn_mode_x, 8, 125, 30, mode_col, 225);
-    draw_rect_border(rc, btn_mode_x, 8, 125, 30, COLOR_RGB(255, 255, 255));
-    draw_text(rc, btn_mode_x + 18, 17, (gs->mode == MODE_PLAY) ? "PLAY MODE" : "DESIGN MODE", COLOR_RGB(255, 255, 255), true);
-    
-    /* 3. Bottom Control Deck (Height 76 px, y = 692..768) */
-    int btm_y = SCREEN_H - 76;
-    draw_rect_alpha(rc, 0, btm_y, SCREEN_W, 76, COLOR_RGB(16, 24, 32), 240);
-    draw_rect(rc, 0, btm_y, SCREEN_W, 2, COLOR_RGB(55, 80, 110));
-    
-    if (gs->mode == MODE_BUILD) {
-        /* COURSE ARCHITECT (Continuous 22-Tool Overhaul - NO TABS) */
-        /* Active Selected Item Card on left */
-        int card_x = 12, card_y = btm_y + 6, card_w = 240, card_h = 64;
-        draw_rect_alpha(rc, card_x, card_y, card_w, card_h, COLOR_RGB(24, 36, 50), 220);
-        draw_rect_border(rc, card_x, card_y, card_w, card_h, (gs->edit_phase == EDIT_PHASE_PLACING) ? COLOR_RGB(95, 225, 125) : COLOR_RGB(255, 215, 65));
-        
-        char cat_str[64];
-        snprintf(cat_str, sizeof(cat_str), "[%s  %d/%d]", golf_get_tool_category_name(gs->current_tool), gs->current_tool + 1, TOOL_COUNT);
-        draw_text(rc, card_x + 10, card_y + 6, cat_str, COLOR_RGB(160, 200, 235), true);
-        draw_text_2x(rc, card_x + 10, card_y + 20, golf_get_tool_name(gs->current_tool), COLOR_RGB(255, 235, 90), true);
-        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
-            draw_text(rc, card_x + 10, card_y + 45, "[A] CONFIRM CHOICE", COLOR_RGB(120, 240, 120), true);
-        } else {
-            draw_text(rc, card_x + 10, card_y + 45, "PLACING  |  [B] BACK", COLOR_RGB(255, 215, 65), true);
-        }
-        
-        /* Middle Control Area */
-        int mid_x = 260, mid_y = btm_y + 6, mid_w = 620, mid_h = 64;
-        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
-            /* 5-Item Continuous Carousel */
-            draw_rect_alpha(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(20, 28, 40), 235);
-            draw_rect_border(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(70, 100, 130));
-            
-            for (int off = -2; off <= 2; ++off) {
-                int t_idx = (gs->current_tool + off + TOOL_COUNT) % TOOL_COUNT;
-                int item_x = mid_x + 8 + (off + 2) * 120;
-                int item_y = mid_y + 6;
-                bool is_sel = (off == 0);
-                draw_rect_alpha(rc, item_x, item_y, 116, 34, is_sel ? COLOR_RGB(45, 115, 75) : COLOR_RGB(28, 40, 54), 220);
-                draw_rect_border(rc, item_x, item_y, 116, 34, is_sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(65, 85, 110));
-                draw_text(rc, item_x + 6, item_y + 4, golf_get_tool_category_name((BuildTool)t_idx), is_sel ? COLOR_RGB(255, 245, 150) : COLOR_RGB(140, 165, 190), false);
-                draw_text(rc, item_x + 6, item_y + 18, golf_get_tool_name((BuildTool)t_idx), is_sel ? COLOR_RGB(255, 255, 255) : COLOR_RGB(200, 215, 230), true);
+    /* 1. Optional Minimap Radar */
+    if (rc->show_minimap) {
+        render_minimap(rc, gs);
+    }
+
+    /* 2. Top-Left Tournament Leaderboard (matches SimGolf layout) */
+    if (rc->show_leaderboard) {
+        int lb_x = 12, lb_y = 10, lb_w = 240, lb_h = 122;
+        draw_beveled_pill(rc, lb_x, lb_y, lb_w, lb_h,
+                          COLOR_RGB(14, 22, 34), COLOR_RGB(90, 115, 150), COLOR_RGB(8, 12, 18), 210);
+        draw_text(rc, lb_x + 8, lb_y + 7, golf_get_tournament_name(gs->theme), COLOR_RGB(255, 228, 115), true);
+        char purse_buf[64];
+        snprintf(purse_buf, sizeof(purse_buf), "$%d PURSE  H1/PAR %d", gs->tournament_purse, gs->par);
+        draw_text(rc, lb_x + 8, lb_y + 20, purse_buf, COLOR_RGB(200, 215, 230), false);
+        draw_rect(rc, lb_x + 6, lb_y + 32, lb_w - 12, 1, COLOR_RGB(65, 85, 115));
+
+        typedef struct {
+            const char *name;
+            int score;
+            bool is_player;
+        } LbRow;
+        LbRow rows[1 + MAX_RIVALS];
+        rows[0].name = "Danny Noonan";
+        rows[0].score = gs->strokes - gs->par;
+        rows[0].is_player = true;
+        int row_count = 1;
+        for (int r = 0; r < MAX_RIVALS; ++r) {
+            if (gs->rivals[r].name[0] != '\0') {
+                rows[row_count].name = gs->rivals[r].name;
+                rows[row_count].score = gs->rivals[r].total_rel_par;
+                rows[row_count].is_player = false;
+                row_count++;
             }
-            draw_text(rc, mid_x + 18, mid_y + 46, "[L1] PREV  |  [R1] NEXT  |  [A] CONFIRM ITEM  |  [B] PLACING MODE", COLOR_RGB(200, 220, 240), true);
-        } else {
-            /* Placing HUD */
-            draw_rect_alpha(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(20, 38, 28), 235);
-            draw_rect_border(rc, mid_x, mid_y, mid_w, mid_h, COLOR_RGB(80, 180, 110));
-            draw_text_2x(rc, mid_x + 20, mid_y + 8, "[A] PLACE / PAINT TILE", COLOR_RGB(255, 255, 255), true);
-            draw_text(rc, mid_x + 20, mid_y + 30, "[B] FINISH & SELECT DIFFERENT ITEM", COLOR_RGB(255, 215, 65), true);
-            draw_text(rc, mid_x + 20, mid_y + 46, "D-PAD: STEP TILE  |  L-STICK: GLIDE  |  L1/R1: QUICK CYCLE", COLOR_RGB(180, 215, 240), false);
         }
-        
-        /* Brush Size toggle right */
-        int brush_x = SCREEN_W - 130;
-        draw_rect_alpha(rc, brush_x, btm_y + 6, 118, 64, COLOR_RGB(35, 55, 75), 220);
-        draw_rect_border(rc, brush_x, btm_y + 6, 118, 64, COLOR_RGB(105, 145, 185));
-        draw_text(rc, brush_x + 14, btm_y + 12, "BRUSH SIZE", COLOR_RGB(180, 210, 240), true);
-        char bsz[16];
-        snprintf(bsz, sizeof(bsz), "%s", (gs->brush_size == 1) ? "1 x 1" : "3 x 3");
-        draw_text_2x(rc, brush_x + 24, btm_y + 26, bsz, COLOR_RGB(255, 235, 90), true);
-        draw_text(rc, brush_x + 20, btm_y + 48, "[X] TOGGLE", COLOR_RGB(120, 205, 255), false);
+        /* Insertion sort ascending by score to par */
+        for (int i = 1; i < row_count; ++i) {
+            LbRow key = rows[i];
+            int j = i - 1;
+            while (j >= 0 && rows[j].score > key.score) {
+                rows[j + 1] = rows[j];
+                j--;
+            }
+            rows[j + 1] = key;
+        }
+        for (int i = 0; i < row_count && i < 6; ++i) {
+            char sc_str[16];
+            if (rows[i].score == 0) snprintf(sc_str, sizeof(sc_str), "(E)");
+            else if (rows[i].score > 0) snprintf(sc_str, sizeof(sc_str), "(+%d)", rows[i].score);
+            else snprintf(sc_str, sizeof(sc_str), "(%d)", rows[i].score);
+
+            char line_buf[64];
+            snprintf(line_buf, sizeof(line_buf), "%d. %-14.14s %s", i + 1, rows[i].name, sc_str);
+            uint32_t col = rows[i].is_player ? COLOR_RGB(85, 255, 110) : COLOR_RGB(220, 228, 238);
+            draw_text(rc, lb_x + 8, lb_y + 37 + i * 13, line_buf, col, rows[i].is_player);
+        }
+    }
+
+    /* 3. Top-Center Hole / Pin / Wind Pill */
+    {
+        int inf_x = rc->show_leaderboard ? 260 : 12;
+        int right_limit = rc->width - 456;
+        int inf_w = right_limit - inf_x;
+        if (inf_w > 340) inf_w = 340;
+        if (inf_w >= 210) {
+            draw_beveled_pill(rc, inf_x, 10, inf_w, 34,
+                              COLOR_RGB(16, 24, 36), COLOR_RGB(95, 120, 155), COLOR_RGB(8, 12, 18), 210);
+            char top1[64], top2[64];
+            snprintf(top1, sizeof(top1), "HOLE 1  PAR %d  %d YDS", gs->par, gs->hole_yards);
+            snprintf(top2, sizeof(top2), "STK:%d  PIN:%dY  WIND:%dMPH",
+                     gs->strokes, golf_distance_to_pin_yards(gs), gs->wind.speed);
+            draw_text(rc, inf_x + 10, 14, top1, COLOR_RGB(255, 235, 95), true);
+            draw_text(rc, inf_x + 10, 27, top2, COLOR_RGB(160, 225, 255), true);
+        }
+    }
+
+    /* 4. Top-Right Action Strip (compact pills left of metrics) */
+    int btn_replay_x = rc->width - 446;
+    draw_beveled_pill(rc, btn_replay_x, 12, 80, 28,
+                      COLOR_RGB(32, 68, 56), COLOR_RGB(100, 185, 145), COLOR_RGB(16, 36, 28), 220);
+    draw_text(rc, btn_replay_x + 16, 22, "REPLAY", COLOR_RGB(255, 255, 255), true);
+
+    int btn_rand_x = rc->width - 360;
+    draw_beveled_pill(rc, btn_rand_x, 12, 80, 28,
+                      COLOR_RGB(32, 54, 80), COLOR_RGB(95, 145, 195), COLOR_RGB(16, 28, 44), 220);
+    draw_text(rc, btn_rand_x + 16, 22, "RANDOM", COLOR_RGB(255, 255, 255), true);
+
+    int btn_mode_x = rc->width - 274;
+    uint32_t mfill = (gs->mode == MODE_PLAY) ? COLOR_RGB(42, 128, 62) : COLOR_RGB(168, 108, 32);
+    uint32_t mhi   = (gs->mode == MODE_PLAY) ? COLOR_RGB(120, 225, 145) : COLOR_RGB(240, 185, 95);
+    draw_beveled_pill(rc, btn_mode_x, 12, 88, 28, mfill, mhi, COLOR_RGB(18, 24, 30), 230);
+    draw_text(rc, btn_mode_x + 18, 22, (gs->mode == MODE_PLAY) ? "DESIGN" : "PLAY", COLOR_RGB(255, 255, 255), true);
+
+    /* 5. Top-Right SimGolf 3-Metric Pill Stack (Funds, Happiness, Challenge) */
+    {
+        int rx = rc->width - 178;
+        int rw = 166;
+        /* Pill 1: Club Funds */
+        draw_beveled_pill(rc, rx, 12, rw, 28,
+                          COLOR_RGB(16, 24, 36), COLOR_RGB(115, 140, 185), COLOR_RGB(8, 12, 20), 225);
+        char fbuf[32];
+        snprintf(fbuf, sizeof(fbuf), "%d", gs->club_funds);
+        draw_text_2x(rc, rx + 12, 18, fbuf, COLOR_RGB(88, 255, 120), true);
+        draw_circle_filled(rc, rx + 148, 26, 12, COLOR_RGB(118, 130, 188), 255);
+        draw_circle_outline(rc, rx + 148, 26, 12, COLOR_RGB(215, 225, 255));
+        draw_text(rc, rx + 145, 22, "$", COLOR_RGB(255, 245, 150), true);
+
+        /* Pill 2: Course Happiness */
+        draw_beveled_pill(rc, rx, 44, rw, 28,
+                          COLOR_RGB(16, 24, 36), COLOR_RGB(115, 140, 185), COLOR_RGB(8, 12, 20), 225);
+        char hbuf[32];
+        snprintf(hbuf, sizeof(hbuf), "%d", gs->happiness_rating);
+        draw_text_2x(rc, rx + 42, 50, hbuf, COLOR_RGB(255, 216, 80), true);
+        draw_circle_filled(rc, rx + 148, 58, 12, COLOR_RGB(118, 130, 188), 255);
+        draw_circle_outline(rc, rx + 148, 58, 12, COLOR_RGB(215, 225, 255));
+        draw_mood_badge(rc, rx + 148, 58, gs->happiness_rating);
+
+        /* Pill 3: Challenge Rating (e.g. 1.74) */
+        draw_beveled_pill(rc, rx, 76, rw, 28,
+                          COLOR_RGB(16, 24, 36), COLOR_RGB(115, 140, 185), COLOR_RGB(8, 12, 20), 225);
+        char cbuf[32];
+        snprintf(cbuf, sizeof(cbuf), "%d.%02d", gs->challenge_rating_x100 / 100, gs->challenge_rating_x100 % 100);
+        draw_text_2x(rc, rx + 36, 82, cbuf, COLOR_RGB(112, 232, 255), true);
+        draw_circle_filled(rc, rx + 148, 90, 12, COLOR_RGB(118, 130, 188), 255);
+        draw_circle_outline(rc, rx + 148, 90, 12, COLOR_RGB(215, 225, 255));
+        draw_circle_filled(rc, rx + 148, 90, 5, COLOR_RGB(248, 250, 255), 255);
+        draw_rect(rc, rx + 148, 82, 2, 7, COLOR_RGB(235, 55, 55));
+    }
+
+    /* 6. Bottom-Left Sculpted SimGolf Command Pod */
+    {
+        int pod_x = 8, pod_y = rc->height - 94, pod_w = 216, pod_h = 88;
+        draw_beveled_pill(rc, pod_x, pod_y, pod_w, pod_h,
+                          COLOR_RGB(95, 108, 152), COLOR_RGB(175, 188, 232), COLOR_RGB(35, 42, 68), 240);
+        draw_beveled_pill(rc, pod_x + 4, pod_y + 4, pod_w - 8, pod_h - 8,
+                          COLOR_RGB(62, 74, 112), COLOR_RGB(40, 48, 76), COLOR_RGB(145, 160, 210), 235);
+
+        /* Top 5 circular buttons: Mode, Leaderboard, Minimap, Music, Sneak */
+        const char *circ_lbl[5] = {
+            (gs->mode == MODE_BUILD) ? "PLY" : "BLD",
+            "LB", "MAP", "MUS", "SNK"
+        };
+        bool circ_on[5] = {
+            (gs->mode == MODE_BUILD),
+            rc->show_leaderboard,
+            rc->show_minimap,
+            rc->lounge_music_on,
+            gs->is_sneak_on
+        };
+        for (int i = 0; i < 5; ++i) {
+            int cx = 30 + i * 42;
+            int cy = pod_y + 24;
+            uint32_t cfill = circ_on[i] ? COLOR_RGB(60, 145, 95) : COLOR_RGB(46, 56, 92);
+            if (i == 4 && gs->is_sneak_on) cfill = COLOR_RGB(185, 65, 50);
+            uint32_t cedg = circ_on[i] ? COLOR_RGB(255, 225, 95) : COLOR_RGB(175, 190, 235);
+            draw_circle_filled(rc, cx, cy, 16, cfill, 255);
+            draw_circle_outline(rc, cx, cy, 16, cedg);
+            int lx = cx - ((int)strlen(circ_lbl[i]) * 8) / 2;
+            draw_text(rc, lx, cy - 4, circ_lbl[i], COLOR_RGB(255, 255, 255), true);
+        }
+
+        /* Bottom row speed (||, 1x, 2x) and zoom (Z-, Z+) pills */
+        int spd_x[3] = { 16, 54, 92 };
+        const char *spd_lbl[3] = { "||", "1x", "2x" };
+        for (int i = 0; i < 3; ++i) {
+            bool act = (gs->sim_speed == i);
+            draw_beveled_pill(rc, spd_x[i], pod_y + 54, 34, 24,
+                              act ? COLOR_RGB(65, 155, 85) : COLOR_RGB(40, 48, 78),
+                              act ? COLOR_RGB(165, 245, 175) : COLOR_RGB(120, 135, 185),
+                              COLOR_RGB(20, 24, 42), 245);
+            int tx = spd_x[i] + (34 - (int)strlen(spd_lbl[i]) * 8) / 2;
+            draw_text(rc, tx, pod_y + 62, spd_lbl[i], act ? COLOR_RGB(255, 250, 160) : COLOR_RGB(220, 230, 245), true);
+        }
+        draw_beveled_pill(rc, 132, pod_y + 54, 38, 24,
+                          COLOR_RGB(42, 62, 96), COLOR_RGB(125, 155, 205), COLOR_RGB(20, 28, 46), 245);
+        draw_text(rc, 143, pod_y + 62, "Z-", COLOR_RGB(220, 238, 255), true);
+
+        draw_beveled_pill(rc, 174, pod_y + 54, 38, 24,
+                          COLOR_RGB(42, 62, 96), COLOR_RGB(125, 155, 205), COLOR_RGB(20, 28, 46), 245);
+        draw_text(rc, 185, pod_y + 62, "Z+", COLOR_RGB(220, 238, 255), true);
+    }
+
+    /* 7. Bottom-Center Deck (Mode-specific) */
+    if (gs->mode == MODE_BUILD) {
+        int btm_y = rc->height - 88;
+        int btm_h = 80;
+        /* Selected Item Card */
+        int card_x = 232, card_w = 210;
+        draw_beveled_pill(rc, card_x, btm_y, card_w, btm_h,
+                          COLOR_RGB(24, 36, 54),
+                          (gs->edit_phase == EDIT_PHASE_PLACING) ? COLOR_RGB(95, 225, 125) : COLOR_RGB(255, 215, 65),
+                          COLOR_RGB(10, 14, 22), 235);
+        char cat_str[64];
+        snprintf(cat_str, sizeof(cat_str), "[%s %d/%d] $%d",
+                 golf_get_tool_category_name(gs->current_tool),
+                 gs->current_tool + 1, TOOL_COUNT,
+                 golf_get_tool_cost(gs->current_tool));
+        draw_text(rc, card_x + 8, btm_y + 8, cat_str, COLOR_RGB(150, 215, 245), true);
+        const char *tname = golf_get_tool_name(gs->current_tool);
+        if ((int)strlen(tname) <= 12) {
+            draw_text_2x(rc, card_x + 8, btm_y + 24, tname, COLOR_RGB(255, 235, 90), true);
+        } else {
+            draw_text(rc, card_x + 8, btm_y + 29, tname, COLOR_RGB(255, 235, 90), true);
+            draw_text(rc, card_x + 9, btm_y + 29, tname, COLOR_RGB(255, 235, 90), false);
+        }
+        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
+            draw_text(rc, card_x + 8, btm_y + 56, "[A] CONFIRM CHOICE", COLOR_RGB(120, 245, 130), true);
+        } else {
+            draw_text(rc, card_x + 8, btm_y + 56, "PLACING | [B] BACK", COLOR_RGB(255, 215, 65), true);
+        }
+
+        /* Middle Dynamic Carousel / Placing Prompt */
+        int mid_x = 450, mid_w = rc->width - 588;
+        if (mid_w < 240) mid_w = 240;
+        if (gs->edit_phase == EDIT_PHASE_CHOOSING) {
+            draw_beveled_pill(rc, mid_x, btm_y, mid_w, btm_h,
+                              COLOR_RGB(20, 28, 42), COLOR_RGB(85, 115, 155), COLOR_RGB(10, 14, 22), 235);
+            int slots = (mid_w - 16) / 118;
+            if ((slots & 1) == 0) slots--;
+            if (slots < 3) slots = 3;
+            int half = slots / 2;
+            int strip_w = slots * 118 - 4;
+            int start_x = mid_x + (mid_w - strip_w) / 2;
+            for (int off = -half; off <= half; ++off) {
+                int t_idx = ((int)gs->current_tool + off + TOOL_COUNT * 4) % TOOL_COUNT;
+                int item_x = start_x + (off + half) * 118;
+                int item_y = btm_y + 8;
+                bool is_sel = (off == 0);
+                draw_beveled_pill(rc, item_x, item_y, 114, 44,
+                                  is_sel ? COLOR_RGB(45, 115, 75) : COLOR_RGB(28, 40, 56),
+                                  is_sel ? COLOR_RGB(255, 235, 90) : COLOR_RGB(75, 95, 125),
+                                  COLOR_RGB(14, 18, 26), 235);
+                char cost_tag[32];
+                snprintf(cost_tag, sizeof(cost_tag), "%s $%d",
+                         golf_get_tool_category_name((BuildTool)t_idx),
+                         golf_get_tool_cost((BuildTool)t_idx));
+                draw_text(rc, item_x + 5, item_y + 6, cost_tag,
+                          is_sel ? COLOR_RGB(255, 245, 150) : COLOR_RGB(140, 175, 205), false);
+                char slot_lbl[14];
+                snprintf(slot_lbl, 13, "%s", golf_get_tool_name((BuildTool)t_idx));
+                draw_text(rc, item_x + 5, item_y + 22, slot_lbl,
+                          is_sel ? COLOR_RGB(255, 255, 255) : COLOR_RGB(205, 220, 235), true);
+            }
+            draw_text(rc, mid_x + 14, btm_y + 60, "[L1] PREV  |  [R1] NEXT  |  [A] CONFIRM  |  [B] PLACE",
+                      COLOR_RGB(200, 220, 245), true);
+        } else {
+            draw_beveled_pill(rc, mid_x, btm_y, mid_w, btm_h,
+                              COLOR_RGB(20, 38, 28), COLOR_RGB(85, 185, 115), COLOR_RGB(10, 20, 14), 235);
+            draw_text_2x(rc, mid_x + 18, btm_y + 10, "[A] PLACE / PAINT TILE", COLOR_RGB(255, 255, 255), true);
+            draw_text(rc, mid_x + 18, btm_y + 36, "[B] FINISH & PICK ITEM", COLOR_RGB(255, 215, 65), true);
+            draw_text(rc, mid_x + 18, btm_y + 56, "D-PAD: STEP  |  STICK/MOUSE: GLIDE  |  L1/R1: CYCLE",
+                      COLOR_RGB(185, 220, 245), false);
+        }
+
+        /* Brush Size Card */
+        int brush_x = rc->width - 130;
+        draw_beveled_pill(rc, brush_x, btm_y, 120, btm_h,
+                          COLOR_RGB(35, 55, 78), COLOR_RGB(105, 145, 185), COLOR_RGB(16, 24, 36), 235);
+        draw_text(rc, brush_x + 16, btm_y + 10, "BRUSH SIZE", COLOR_RGB(185, 215, 245), true);
+        draw_text_2x(rc, brush_x + 26, btm_y + 28, (gs->brush_size == 1) ? "1 x 1" : "3 x 3", COLOR_RGB(255, 235, 90), true);
+        draw_text(rc, brush_x + 22, btm_y + 58, "[X] TOGGLE", COLOR_RGB(120, 205, 255), false);
     } else {
-        /* PLAY MODE HUD: Giant Bottom Shot Bar & Club Card */
-        /* Selected Club Card on left */
-        int card_x = 12, card_y = btm_y + 6, card_w = 210, card_h = 64;
-        draw_rect_alpha(rc, card_x, card_y, card_w, card_h, COLOR_RGB(24, 36, 50), 220);
-        draw_rect_border(rc, card_x, card_y, card_w, card_h, COLOR_RGB(95, 145, 195));
+        /* PLAY MODE HUD */
+        /* 5 Oval Shot-Shaping Tabs above Bottom Card */
+        int tab_y = rc->height - 118;
+        const char *shape_lbl[SHOT_SHAPE_COUNT] = { "NORM", "LOB", "PNCH", "DRAW", "FADE" };
+        for (int i = 0; i < SHOT_SHAPE_COUNT; ++i) {
+            int tx = 234 + i * 92;
+            if (tx + 88 > rc->width - 8) break;
+            bool sel = ((int)gs->shot_shape == i);
+            draw_beveled_pill(rc, tx, tab_y, 88, 26,
+                              sel ? COLOR_RGB(142, 165, 235) : COLOR_RGB(62, 74, 114),
+                              sel ? COLOR_RGB(220, 245, 255) : COLOR_RGB(125, 140, 190),
+                              COLOR_RGB(25, 30, 50), 235);
+            /* Mini green trajectory arc preview inside tab */
+            int ax = tx + 8, ay = tab_y + 17;
+            uint32_t acol = sel ? COLOR_RGB(40, 245, 110) : COLOR_RGB(120, 215, 145);
+            if (i == SHOT_NORMAL) {
+                draw_line_thick(rc, ax, ay, ax + 14, ay - 9, acol, 255, 1);
+                draw_line_thick(rc, ax + 14, ay - 9, ax + 26, ay - 2, acol, 255, 1);
+            } else if (i == SHOT_HIGH_LOB) {
+                draw_line_thick(rc, ax, ay, ax + 13, ay - 12, acol, 255, 1);
+                draw_line_thick(rc, ax + 13, ay - 12, ax + 25, ay, acol, 255, 1);
+            } else if (i == SHOT_LOW_PUNCH) {
+                draw_line_thick(rc, ax, ay, ax + 14, ay - 4, acol, 255, 1);
+                draw_line_thick(rc, ax + 14, ay - 4, ax + 26, ay - 1, acol, 255, 1);
+            } else if (i == SHOT_DRAW) {
+                draw_line_thick(rc, ax, ay, ax + 16, ay - 10, acol, 255, 1);
+                draw_line_thick(rc, ax + 16, ay - 10, ax + 22, ay - 6, COLOR_RGB(255, 235, 90), 255, 1);
+            } else {
+                draw_line_thick(rc, ax, ay, ax + 10, ay - 10, acol, 255, 1);
+                draw_line_thick(rc, ax + 10, ay - 10, ax + 24, ay - 2, COLOR_RGB(255, 185, 90), 255, 1);
+            }
+            draw_text(rc, tx + 42, tab_y + 9, shape_lbl[i], sel ? COLOR_RGB(18, 24, 58) : COLOR_RGB(230, 238, 255), !sel);
+        }
+
+        /* SimGolf Periwinkle Golfer Card */
+        int card_x = 232, card_y = rc->height - 88, card_w = 216, card_h = 80;
+        draw_beveled_pill(rc, card_x, card_y, card_w, card_h,
+                          COLOR_RGB(158, 170, 226), COLOR_RGB(218, 228, 255), COLOR_RGB(55, 65, 108), 242);
         const ClubData *cdata = golf_get_club_data(gs->current_club);
-        draw_text_2x(rc, card_x + 12, card_y + 6, cdata->name, COLOR_RGB(255, 235, 90), true);
-        char c_yds[32];
-        snprintf(c_yds, sizeof(c_yds), "MAX: %d YDS", cdata->nominal_yards);
-        draw_text(rc, card_x + 12, card_y + 28, c_yds, COLOR_RGB(230, 240, 250), true);
-        draw_text(rc, card_x + 12, card_y + 44, "[L1]  [R1] CLUB", COLOR_RGB(120, 205, 255), true);
-        
-        /* Giant Precision Swing Gauge spanning the rest of bottom */
-        int sg_x = 232, sg_y = btm_y + 6, sg_w = 780, sg_h = 64;
-        draw_rect_alpha(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(20, 28, 40), 235);
-        draw_rect_border(rc, sg_x, sg_y, sg_w, sg_h, COLOR_RGB(80, 120, 160));
-        
-        /* 752px wide Power Meter Track (Centered cleanly in bottom panel) */
-        int trk_x = sg_x + 14, trk_w = 752, trk_h = 30;
+        SurfaceType ball_surf = golf_get_surface_at(gs, gs->ball.x, gs->ball.y);
+        char l1[48], l2[48], l3[48], l4[48];
+        snprintf(l1, sizeof(l1), "Attitude: %s", golf_get_attitude_name(golf_get_attitude(gs)));
+        snprintf(l2, sizeof(l2), "Club: %s", cdata->name);
+        snprintf(l3, sizeof(l3), "Target:%dY [L1/R1]", gs->aim_distance_yds);
+        snprintf(l4, sizeof(l4), "Lie: %s", golf_get_surface_name(ball_surf));
+        draw_text(rc, card_x + 10, card_y + 9,  l1, COLOR_RGB(18, 24, 62), false);
+        draw_text(rc, card_x + 10, card_y + 26, l2, COLOR_RGB(18, 24, 62), false);
+        draw_text(rc, card_x + 10, card_y + 43, l3, COLOR_RGB(28, 36, 86), false);
+        draw_text(rc, card_x + 10, card_y + 60, l4, COLOR_RGB(18, 24, 62), false);
+
+        /* Giant Clean Dynamic Swing Gauge (NO how-to text underneath!) */
+        int sg_x = 456, sg_y = rc->height - 88, sg_w = rc->width - 466, sg_h = 80;
+        if (sg_w < 180) sg_w = 180;
+        draw_beveled_pill(rc, sg_x, sg_y, sg_w, sg_h,
+                          COLOR_RGB(30, 42, 68), COLOR_RGB(145, 160, 220), COLOR_RGB(14, 20, 34), 240);
+
+        int trk_x = sg_x + 14;
+        int trk_w = sg_w - 28;
+        int trk_h = 32;
         int trk_y = sg_y + (sg_h - trk_h) / 2;
-        draw_rect(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(28, 38, 50));
-        draw_rect_border(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(70, 85, 105));
-        
-        /* Golden Sweet Spot Zone */
+        draw_rect(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(22, 30, 44));
+        draw_rect_border(rc, trk_x, trk_y, trk_w, trk_h, COLOR_RGB(95, 115, 155));
+
         int sw_x = trk_x + (trk_w * gs->swing.sweetspot_center) / FIXED_ONE;
         int sw_w = (trk_w * gs->swing.sweetspot_width * 2) / FIXED_ONE;
         if (sw_w < 20) sw_w = 20;
         draw_rect(rc, sw_x - sw_w / 2, trk_y + 2, sw_w, trk_h - 4, COLOR_RGB(245, 210, 45));
         draw_rect_border(rc, sw_x - sw_w / 2, trk_y + 1, sw_w, trk_h - 2, COLOR_RGB(255, 245, 120));
-        
-        /* Green Locked Power Fill */
+
         if (gs->swing.state >= SWING_STATE_ACCURACY) {
             int fill_w = (trk_w * gs->swing.locked_power) / FIXED_ONE;
-            draw_rect_alpha(rc, trk_x + 1, trk_y + 2, fill_w, trk_h - 4, COLOR_RGB(60, 195, 90), 180);
+            draw_rect_alpha(rc, trk_x + 1, trk_y + 2, fill_w, trk_h - 4, COLOR_RGB(60, 195, 90), 185);
         }
-        
-        /* Needle Cursor (Bold 5px with shadow) */
+
         int needle_x = trk_x + (trk_w * gs->swing.cursor_pos) / FIXED_ONE;
-        draw_rect(rc, needle_x - 2, trk_y - 3, 5, trk_h + 6, COLOR_RGB(255, 255, 255));
-        draw_rect_border(rc, needle_x - 3, trk_y - 4, 7, trk_h + 8, COLOR_RGB(20, 20, 20));
+        draw_rect(rc, needle_x - 2, trk_y - 4, 5, trk_h + 8, COLOR_RGB(255, 255, 255));
+        draw_rect_border(rc, needle_x - 3, trk_y - 5, 7, trk_h + 10, COLOR_RGB(20, 20, 20));
     }
-    
-    /* 4. Floating Notification Banner */
+
+    /* 8. Floating Notification Banner */
     if (gs->banner_timer > 0) {
-        int ban_w = 520, ban_h = 36;
-        int ban_x = SCREEN_W / 2 - ban_w / 2;
-        int ban_y = 55;
-        draw_rect_alpha(rc, ban_x, ban_y, ban_w, ban_h, COLOR_RGB(15, 25, 35), 235);
-        draw_rect_border(rc, ban_x, ban_y, ban_w, ban_h, COLOR_RGB(255, 215, 65));
+        int ban_w = 520, ban_h = 34;
+        int ban_x = rc->width / 2 - ban_w / 2;
+        int ban_y = 52;
+        draw_beveled_pill(rc, ban_x, ban_y, ban_w, ban_h,
+                          COLOR_RGB(15, 25, 36), COLOR_RGB(255, 215, 65), COLOR_RGB(10, 14, 20), 235);
         int text_len = (int)strlen(gs->banner_text);
         int tx = ban_x + (ban_w - text_len * 8) / 2;
         draw_text(rc, tx, ban_y + 13, gs->banner_text, COLOR_RGB(255, 245, 120), true);
@@ -3550,20 +4336,26 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
 
 void render_frame(RenderContext *rc, const GolfState *gs) {
     rc->tick_count++;
-    
+
     if (gs->mode == MODE_SPLASH) {
+        if (rc->hud_framebuffer != NULL) {
+            memset(rc->hud_framebuffer, 0, (size_t)rc->width * (size_t)rc->height * sizeof(uint32_t));
+        }
         render_splash_screen(rc, rc->tick_count);
         return;
     }
     if (gs->mode == MODE_SETUP) {
+        if (rc->hud_framebuffer != NULL) {
+            memset(rc->hud_framebuffer, 0, (size_t)rc->width * (size_t)rc->height * sizeof(uint32_t));
+        }
         render_setup_screen(rc, gs, rc->tick_count);
         return;
     }
-    
+
     render_world(rc, gs);
-    
+
     if (rc->hud_framebuffer != NULL) {
-        memset(rc->hud_framebuffer, 0, SCREEN_W * SCREEN_H * sizeof(uint32_t));
+        memset(rc->hud_framebuffer, 0, (size_t)rc->width * (size_t)rc->height * sizeof(uint32_t));
         uint32_t *orig_fb = rc->framebuffer;
         rc->framebuffer = rc->hud_framebuffer;
         render_hud(rc, gs);
@@ -3591,8 +4383,8 @@ static void draw_text_scaled(RenderContext *rc, int32_t x, int32_t y, const char
                                 for (int dx = 0; dx < scale; ++dx) {
                                     int spx = px0 + dx + scale;
                                     int spy = py0 + dy + scale;
-                                    if (spx >= 0 && spx < SCREEN_W && spy >= 0 && spy < SCREEN_H) {
-                                        rc->framebuffer[spy * SCREEN_W + spx] = COLOR_RGB(15, 12, 18);
+                                    if (spx >= 0 && spx < rc->width && spy >= 0 && spy < rc->height) {
+                                        rc->framebuffer[spy * rc->width + spx] = COLOR_RGB(15, 12, 18);
                                     }
                                 }
                             }
@@ -3601,8 +4393,8 @@ static void draw_text_scaled(RenderContext *rc, int32_t x, int32_t y, const char
                             for (int dx = 0; dx < scale; ++dx) {
                                 int px = px0 + dx;
                                 int py = py0 + dy;
-                                if (px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H) {
-                                    rc->framebuffer[py * SCREEN_W + px] = color;
+                                if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
+                                    rc->framebuffer[py * rc->width + px] = color;
                                 }
                             }
                         }
@@ -3614,11 +4406,17 @@ static void draw_text_scaled(RenderContext *rc, int32_t x, int32_t y, const char
     }
 }
 
-/* Native High-Definition 1024x768 Splash Screen Renderer */
+/* Native High-Definition Responsive Splash Screen Renderer */
 void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
-    /* 1. Golden Hour Sunset Sky Gradient (y = 0..440) */
-    for (int y = 0; y < 440; ++y) {
-        float t = (float)y / 440.0f;
+    int cx = rc->width / 2;
+    int sky_h = (rc->height * 57) / 100;
+    if (sky_h < 320) sky_h = 320;
+    int horizon_shift = sky_h - 440;
+    int x_off = cx - 512;
+
+    /* 1. Golden Hour Sunset Sky Gradient (y = 0..sky_h) */
+    for (int y = 0; y < sky_h && y < rc->height; ++y) {
+        float t = (float)y / (float)sky_h;
         int r, g, b;
         if (t < 0.40f) {
             float f = t / 0.40f;
@@ -3637,161 +4435,162 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
             b = (int)(55.0f * (1.0f - f) + 90.0f * f);
         }
         uint32_t col = COLOR_RGB(r, g, b);
-        for (int x = 0; x < SCREEN_W; ++x) {
-            rc->framebuffer[y * SCREEN_W + x] = col;
+        for (int x = 0; x < rc->width; ++x) {
+            rc->framebuffer[y * rc->width + x] = col;
         }
     }
-    
-    /* 2. Setting Sun Orb & Glowing Corona at (780, 230) */
-    int sun_cx = 780;
-    int sun_cy = 230;
+
+    /* 2. Setting Sun Orb & Glowing Corona */
+    int sun_cx = x_off + 780;
+    int sun_cy = horizon_shift + 230;
     for (int dy = -75; dy <= 75; ++dy) {
         int py = sun_cy + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = -75; dx <= 75; ++dx) {
             int px = sun_cx + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
+            if (px < 0 || px >= rc->width) continue;
             int d2 = dx * dx + dy * dy;
             if (d2 <= 50 * 50) {
-                rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(255, 252, 215);
+                rc->framebuffer[py * rc->width + px] = COLOR_RGB(255, 252, 215);
             } else if (d2 <= 75 * 75) {
                 int a = 200 - ((d2 - 50 * 50) * 200) / (75 * 75 - 50 * 50);
-                rc->framebuffer[py * SCREEN_W + px] = alpha_blend_pixel(rc->framebuffer[py * SCREEN_W + px], COLOR_RGB(255, 210, 95), (uint8_t)a);
+                rc->framebuffer[py * rc->width + px] = alpha_blend_pixel(rc->framebuffer[py * rc->width + px], COLOR_RGB(255, 210, 95), (uint8_t)a);
             }
         }
     }
-    
+
     /* Subtle Golden Clouds */
     for (int cy = 160; cy <= 280; cy += 50) {
-        for (int x = 0; x < SCREEN_W; ++x) {
+        int py0 = cy + horizon_shift;
+        for (int x = 0; x < rc->width; ++x) {
             int cloud = (int)(sinf((float)(x + cy * 7) * 0.015f) * 12.0f);
             if (cloud > 4) {
-                int py = cy + cloud;
-                if (py >= 0 && py < SCREEN_H) {
-                    rc->framebuffer[py * SCREEN_W + x] = alpha_blend_pixel(rc->framebuffer[py * SCREEN_W + x], COLOR_RGB(245, 175, 120), 80);
+                int py = py0 + cloud;
+                if (py >= 0 && py < rc->height) {
+                    rc->framebuffer[py * rc->width + x] = alpha_blend_pixel(rc->framebuffer[py * rc->width + x], COLOR_RGB(245, 175, 120), 80);
                 }
             }
         }
     }
-    
+
     /* 3. Distant Purple Mountain Ridge */
-    for (int x = 0; x < SCREEN_W; ++x) {
-        int my = 330 + (int)(sinf((float)x * 0.008f) * 36.0f + cosf((float)x * 0.021f) * 16.0f);
-        for (int y = my; y < 440; ++y) {
+    for (int x = 0; x < rc->width; ++x) {
+        int my = sky_h - 110 + (int)(sinf((float)x * 0.008f) * 36.0f + cosf((float)x * 0.021f) * 16.0f);
+        if (my < 0) my = 0;
+        for (int y = my; y < sky_h && y < rc->height; ++y) {
             int light = (y - my < 10) ? 22 : 0;
-            rc->framebuffer[y * SCREEN_W + x] = COLOR_RGB(65 + light, 48 + light, 78 + light);
+            rc->framebuffer[y * rc->width + x] = COLOR_RGB(65 + light, 48 + light, 78 + light);
         }
     }
-    
-    /* 4. Pine Foothills Silhouette (y = 370..440) */
-    for (int x = 0; x < SCREEN_W; ++x) {
-        int fy = 375 + (int)(sinf((float)x * 0.018f) * 20.0f + cosf((float)x * 0.045f) * 10.0f);
-        for (int y = fy; y < 440; ++y) {
-            rc->framebuffer[y * SCREEN_W + x] = COLOR_RGB(38, 55, 48);
+
+    /* 4. Pine Foothills Silhouette */
+    for (int x = 0; x < rc->width; ++x) {
+        int fy = sky_h - 65 + (int)(sinf((float)x * 0.018f) * 20.0f + cosf((float)x * 0.045f) * 10.0f);
+        if (fy < 0) fy = 0;
+        for (int y = fy; y < sky_h && y < rc->height; ++y) {
+            rc->framebuffer[y * rc->width + x] = COLOR_RGB(38, 55, 48);
         }
     }
-    
-    /* 5. Rolling Emerald Fairway Turf & Course Landscape (y = 370..768) */
-    for (int y = 370; y < SCREEN_H; ++y) {
-        float t = (float)(y - 370) / (float)(SCREEN_H - 370);
-        for (int x = 0; x < SCREEN_W; ++x) {
-            /* Rolling contour hill curve */
+
+    /* 5. Rolling Emerald Fairway Turf & Course Landscape */
+    int turf_start = sky_h - 70;
+    if (turf_start < 0) turf_start = 0;
+    for (int y = turf_start; y < rc->height; ++y) {
+        float t = (float)(y - turf_start) / (float)(rc->height - turf_start);
+        for (int x = 0; x < rc->width; ++x) {
             int hill_offset = (int)(sinf((float)x * 0.007f) * 20.0f + cosf((float)x * 0.016f) * 10.0f);
-            if (y < 395 + hill_offset) continue;
-            
-            /* Fairway stripes */
+            if (y < sky_h - 45 + hill_offset) continue;
+
             int stripe = ((x + y) / 24) & 1;
             int r = stripe ? (int)(55.0f * (1.0f - t) + 42.0f * t) : (int)(45.0f * (1.0f - t) + 34.0f * t);
             int g = stripe ? (int)(155.0f * (1.0f - t) + 115.0f * t) : (int)(135.0f * (1.0f - t) + 98.0f * t);
             int b = stripe ? (int)(45.0f * (1.0f - t) + 32.0f * t) : (int)(38.0f * (1.0f - t) + 26.0f * t);
-            rc->framebuffer[y * SCREEN_W + x] = COLOR_RGB(r, g, b);
+            rc->framebuffer[y * rc->width + x] = COLOR_RGB(r, g, b);
         }
     }
-    
-    /* 6. Grand Georgian Clubhouse on High Bluff (x = 173..303, y = 368..453 - 100% Dry Ground!) */
-    render_clubhouse(rc, 205, 420);
-    
+
+    /* 6. Grand Georgian Clubhouse on High Bluff */
+    render_clubhouse(rc, x_off + 205, horizon_shift + 420);
+
     /* 6c. Weathered Caddyshack Building with Caddy Kids */
-    int shack_x = 95;
-    int shack_y = 445;
+    int shack_x = x_off + 95;
+    int shack_y = horizon_shift + 445;
     draw_drop_shadow(rc, shack_x + 35, shack_y + 40, 36, 14, 140);
     for (int y = 14; y <= 40; ++y) {
         for (int x = 6; x <= 64; ++x) {
             int plank = (y % 3 == 0) ? -16 : 8;
-            rc->framebuffer[(shack_y + y) * SCREEN_W + (shack_x + x)] = COLOR_RGB(110 + plank, 95 + plank, 78 + plank);
+            draw_rect(rc, shack_x + x, shack_y + y, 1, 1, COLOR_RGB(110 + plank, 95 + plank, 78 + plank));
         }
     }
     for (int y = 0; y <= 14; ++y) {
         for (int x = 2; x <= 68; ++x) {
             if (x >= 2 + (14 - y) && x <= 68 - (14 - y)) {
                 int tin = (x % 4 == 0) ? 18 : -14;
-                rc->framebuffer[(shack_y + y) * SCREEN_W + (shack_x + x)] = COLOR_RGB(85 + tin, 88 + tin, 92 + tin);
+                draw_rect(rc, shack_x + x, shack_y + y, 1, 1, COLOR_RGB(85 + tin, 88 + tin, 92 + tin));
             }
         }
     }
     draw_rect(rc, shack_x + 28, shack_y + 20, 14, 20, COLOR_RGB(28, 22, 18));
     draw_rect(rc, shack_x + 16, shack_y + 15, 40, 8, COLOR_RGB(65, 48, 35));
     draw_text(rc, shack_x + 18, shack_y + 15, "CADDY", COLOR_RGB(255, 225, 120), false);
-    
+
     /* 3 Caddy Kids hanging around in white pants and red & black shirts */
-    /* Kid 1: Sitting by doorway, red shirt, white pants */
     draw_rect(rc, shack_x + 18, shack_y + 24, 5, 5, COLOR_RGB(245, 205, 175));
     draw_rect(rc, shack_x + 17, shack_y + 29, 7, 7, COLOR_RGB(220, 35, 35));
     draw_rect(rc, shack_x + 17, shack_y + 36, 7, 6, COLOR_RGB(245, 248, 252));
-    
-    /* Kid 2: Leaning against wall with golf bag, black shirt, white pants */
+
     draw_rect(rc, shack_x + 48, shack_y + 22, 5, 5, COLOR_RGB(245, 205, 175));
     draw_rect(rc, shack_x + 47, shack_y + 27, 7, 8, COLOR_RGB(32, 32, 38));
     draw_rect(rc, shack_x + 47, shack_y + 35, 7, 7, COLOR_RGB(245, 248, 252));
     draw_rect(rc, shack_x + 55, shack_y + 26, 4, 16, COLOR_RGB(95, 55, 35));
     draw_rect(rc, shack_x + 56, shack_y + 22, 2, 4, COLOR_RGB(190, 195, 205));
-    
-    /* Kid 3: Lounging on grass, red & black shirt, white pants */
+
     draw_rect(rc, shack_x + 72, shack_y + 32, 5, 5, COLOR_RGB(245, 205, 175));
     draw_rect(rc, shack_x + 71, shack_y + 37, 7, 6, COLOR_RGB(200, 30, 30));
     draw_rect(rc, shack_x + 70, shack_y + 43, 9, 4, COLOR_RGB(245, 248, 252));
-    
-    /* Water Hazard Lake down on lower left (x = 20..170, y = 545..585 - nestled in valley) */
+
+    /* Water Hazard Lake down on lower left */
     for (int dy = -20; dy <= 20; ++dy) {
-        int py = 565 + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        int py = horizon_shift + 565 + dy;
         for (int dx = -75; dx <= 75; ++dx) {
-            int px = 95 + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
+            int px = x_off + 95 + dx;
             if (dx * dx * 2 + dy * dy * 18 <= 75 * 75 * 2) {
                 int wave = (int)(sinf((float)px * 0.1f + (float)tick_count * 0.08f) * 1.5f);
-                rc->framebuffer[(py + wave) * SCREEN_W + px] = COLOR_RGB(42, 95, 165);
+                int wy = py + wave;
+                if (px >= 0 && px < rc->width && wy >= 0 && wy < rc->height) {
+                    rc->framebuffer[wy * rc->width + px] = COLOR_RGB(42, 95, 165);
+                }
             }
         }
     }
-    
-    /* White Sand Bunker Guarding Putting Green (x = 765..835, y = 450..480) */
+
+    /* White Sand Bunker Guarding Putting Green */
     for (int dy = -16; dy <= 16; ++dy) {
-        int py = 465 + dy;
-        if (py < 0 || py >= SCREEN_H) continue;
+        int py = horizon_shift + 465 + dy;
+        if (py < 0 || py >= rc->height) continue;
         for (int dx = -36; dx <= 36; ++dx) {
-            int px = 800 + dx;
-            if (px < 0 || px >= SCREEN_W) continue;
+            int px = x_off + 800 + dx;
+            if (px < 0 || px >= rc->width) continue;
             if (dx * dx * 2 + dy * dy * 10 <= 36 * 36 * 2) {
                 int shade = (dy < -8) ? -28 : 12;
-                rc->framebuffer[py * SCREEN_W + px] = COLOR_RGB(225 + shade, 210 + shade, 160 + shade);
+                rc->framebuffer[py * rc->width + px] = COLOR_RGB(225 + shade, 210 + shade, 160 + shade);
             }
         }
     }
-    
-    /* Flagstick on Putting Green (x = 840, y = 450) */
-    draw_rect(rc, 840, 415, 2, 35, COLOR_RGB(230, 235, 240));
-    draw_rect(rc, 842, 415, 14, 8, COLOR_RGB(225, 45, 45)); /* Red flag */
-    
+
+    /* Flagstick on Putting Green */
+    draw_rect(rc, x_off + 840, horizon_shift + 415, 2, 35, COLOR_RGB(230, 235, 240));
+    draw_rect(rc, x_off + 842, horizon_shift + 415, 14, 8, COLOR_RGB(225, 45, 45));
+
     /* Trees along ridge */
-    blit_sprite_depth(rc, 40, 390, SPRITE_PINE_W, SPRITE_PINE_H, s_sprite_pine, 999999);
-    blit_sprite_depth(rc, 280, 400, SPRITE_OAK_W, SPRITE_OAK_H, s_sprite_oak, 999999);
-    blit_sprite_depth(rc, 910, 420, SPRITE_PALM_W, SPRITE_PALM_H, s_sprite_palm, 999999);
-    blit_sprite_depth(rc, 870, 450, SPRITE_FLOWERING_W, SPRITE_FLOWERING_H, s_sprite_flowering, 999999);
-    
-    /* 6b. Carved Wooden "Bushwood" Sign by Clubhouse (drawn on top of lawn & ridge, fully visible) */
-    int sign_x = 338;
-    int sign_y = 436;
+    blit_sprite_depth(rc, x_off + 40,  horizon_shift + 390, SPRITE_PINE_W, SPRITE_PINE_H, s_sprite_pine, 999999);
+    blit_sprite_depth(rc, x_off + 280, horizon_shift + 400, SPRITE_OAK_W, SPRITE_OAK_H, s_sprite_oak, 999999);
+    blit_sprite_depth(rc, x_off + 910, horizon_shift + 420, SPRITE_PALM_W, SPRITE_PALM_H, s_sprite_palm, 999999);
+    blit_sprite_depth(rc, x_off + 870, horizon_shift + 450, SPRITE_FLOWERING_W, SPRITE_FLOWERING_H, s_sprite_flowering, 999999);
+
+    /* 6b. Carved Wooden "Bushwood" Sign */
+    int sign_x = x_off + 338;
+    int sign_y = horizon_shift + 436;
     draw_rect(rc, sign_x + 6, sign_y + 12, 3, 16, COLOR_RGB(78, 52, 34));
     draw_rect(rc, sign_x + 62, sign_y + 12, 3, 16, COLOR_RGB(78, 52, 34));
     draw_rect(rc, sign_x, sign_y, 72, 18, COLOR_RGB(145, 96, 56));
@@ -3799,22 +4598,19 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     draw_rect(rc, sign_x + 2, sign_y + 2, 2, 2, COLOR_RGB(220, 195, 60));
     draw_rect(rc, sign_x + 68, sign_y + 2, 2, 2, COLOR_RGB(220, 195, 60));
     draw_text(rc, sign_x + 5, sign_y + 5, "BUSHWOOD", COLOR_RGB(255, 235, 140), true);
-    
-    /* 7. Foreground Golfer on Left (x = 270, y = 520) */
-    draw_drop_shadow(rc, 284, 555, 14, 6, 140);
-    blit_sprite_depth(rc, 270, 520, SPRITE_GOLFER_W, SPRITE_GOLFER_H, s_sprite_golfer, 999999);
-    draw_text(rc, 252, 563, "CHAMPION", COLOR_RGB(255, 235, 110), true);
-    
-    /* 8. Foreground Beverage Cart Girl on Right (x = 710, y = 520) */
-    draw_drop_shadow(rc, 733, 556, 26, 10, 140);
-    blit_sprite_depth(rc, 710, 520, SPRITE_BEV_CART_W, SPRITE_BEV_CART_H, s_sprite_bev_cart, 999999);
-    
-    /* Floating Melodic Whistle Speech Bubble above Beverage Cart */
+
+    /* 7. Foreground Golfer on Left */
+    draw_drop_shadow(rc, x_off + 284, horizon_shift + 555, 14, 6, 140);
+    blit_sprite_depth(rc, x_off + 270, horizon_shift + 520, SPRITE_GOLFER_W, SPRITE_GOLFER_H, s_sprite_golfer, 999999);
+    draw_text(rc, x_off + 252, horizon_shift + 563, "CHAMPION", COLOR_RGB(255, 235, 110), true);
+
+    /* 8. Foreground Beverage Cart Girl on Right */
+    draw_drop_shadow(rc, x_off + 733, horizon_shift + 556, 26, 10, 140);
+    blit_sprite_depth(rc, x_off + 710, horizon_shift + 520, SPRITE_BEV_CART_W, SPRITE_BEV_CART_H, s_sprite_bev_cart, 999999);
+
     const char *bev_msg = "COLD DRINKS!";
-    int bub_w = 126;
-    int bub_h = 22;
-    int bub_x = 647;
-    int bub_y = 485;
+    int bub_w = 126, bub_h = 22;
+    int bub_x = x_off + 647, bub_y = horizon_shift + 485;
     draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
     draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(35, 45, 55));
     for (int dy = 0; dy < 6; ++dy) {
@@ -3822,26 +4618,19 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     }
     int b_tx = bub_x + (bub_w - (int)strlen(bev_msg) * 8) / 2;
     draw_text(rc, b_tx, bub_y + 7, bev_msg, COLOR_RGB(220, 20, 80), false);
-    
-    /* 8b. Foreground Caddyshack Gopher Dancing in Center (x = 490, y = 525) */
-    int goph_x = 490;
-    int goph_y = 525;
-    
-    /* Gopher hole dirt mound */
+
+    /* 8b. Foreground Caddyshack Gopher Dancing in Center */
+    int goph_x = x_off + 490;
+    int goph_y = horizon_shift + 525;
     draw_drop_shadow(rc, goph_x + 14, goph_y + 24, 20, 8, 150);
     blit_sprite_depth(rc, goph_x, goph_y + 16, SPRITE_GOPHER_HOLE_W, SPRITE_GOPHER_HOLE_H, s_sprite_gopher_hole, 999999);
-    
-    /* Dancing Caddyshack Gopher (grooving left/right to "I'm Alright" beat!) */
     int g_dance_frame = 2 + ((tick_count / 14) % 2);
     blit_sprite_depth(rc, goph_x + 1, goph_y, SPRITE_GOPHER_W, SPRITE_GOPHER_H, s_sprite_gopher[g_dance_frame], 999999);
     draw_text(rc, goph_x - 10, goph_y + 38, "CADDY GOPHER", COLOR_RGB(255, 235, 110), true);
-    
-    /* Floating Caddyshack Groove Speech Bubble above Gopher */
+
     const char *goph_msg = "I'M ALRIGHT!";
-    int gbub_w = 120;
-    int gbub_h = 22;
-    int gbub_x = goph_x - 44;
-    int gbub_y = goph_y - 32;
+    int gbub_w = 120, gbub_h = 22;
+    int gbub_x = goph_x - 44, gbub_y = goph_y - 32;
     draw_rect(rc, gbub_x, gbub_y, gbub_w, gbub_h, COLOR_RGB(255, 255, 255));
     draw_rect_border(rc, gbub_x, gbub_y, gbub_w, gbub_h, COLOR_RGB(35, 45, 55));
     for (int dy = 0; dy < 6; ++dy) {
@@ -3849,90 +4638,83 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     }
     int gbtx = gbub_x + (gbub_w - (int)strlen(goph_msg) * 8) / 2;
     draw_text(rc, gbtx, gbub_y + 7, goph_msg, COLOR_RGB(220, 120, 20), false);
-    
-    /* 9. Hero Title Logo: "DUFFER PRO" with 3D Embossing (All 3 framing boxes removed!) */
-    int title_y = 65;
+
+    /* 9. Hero Title Logo: "DUFFER PRO" */
+    int title_y = (horizon_shift / 2) + 65;
+    if (title_y < 40) title_y = 40;
     const char *title_text = "DUFFER PRO";
     int title_scale = 4;
     int title_w = (int)strlen(title_text) * 8 * title_scale;
-    int title_x = SCREEN_W / 2 - title_w / 2;
-    
-    /* 3D Drop Shadows */
+    int title_x = cx - title_w / 2;
+
     draw_text_scaled(rc, title_x + 4, title_y + 4, title_text, COLOR_RGB(20, 15, 10), title_scale, false);
     draw_text_scaled(rc, title_x + 2, title_y + 2, title_text, COLOR_RGB(45, 30, 15), title_scale, false);
-    /* Specular Bevel Top Highlight */
     draw_text_scaled(rc, title_x - 1, title_y - 1, title_text, COLOR_RGB(255, 255, 235), title_scale, false);
-    /* Metallic Gold Face */
     draw_text_scaled(rc, title_x, title_y, title_text, COLOR_RGB(255, 215, 65), title_scale, false);
-    
-    /* Subtitle Banner (Clean Text, no enclosing box) */
-    const char *ribbon_text = "★  CHAMPIONSHIP RESORT GOLF  ★";
-    int r_tx = SCREEN_W / 2 - (int)strlen(ribbon_text) * 8 / 2;
+
+    const char *ribbon_text = "*  CHAMPIONSHIP RESORT GOLF  *";
+    int r_tx = cx - (int)strlen(ribbon_text) * 8 / 2;
     draw_text(rc, r_tx, title_y + 42, ribbon_text, COLOR_RGB(255, 240, 140), true);
-    
-    /* Tagline */
+
     const char *sub_text = "The Definitive Isometric Country Club Simulation";
-    int s_tx = SCREEN_W / 2 - (int)strlen(sub_text) * 8 / 2;
+    int s_tx = cx - (int)strlen(sub_text) * 8 / 2;
     draw_text(rc, s_tx, title_y + 58, sub_text, COLOR_RGB(255, 225, 145), true);
-    
+
     /* 10. Interactive Dual Mode Buttons: [ SNEAK ON ] and [ PLAY A HOLE ] */
     int btn_w = 230;
     int btn_h = 46;
-    
-    /* SNEAK ON Button */
-    int btn_sneak_x = 240;
-    int btn_sneak_y = 632;
+    int btn_y = rc->height - 136;
+
+    int btn_sneak_x = cx - 250;
     bool sneak_hover = (rc->mouse_sx >= btn_sneak_x && rc->mouse_sx <= btn_sneak_x + btn_w &&
-                        rc->mouse_sy >= btn_sneak_y && rc->mouse_sy <= btn_sneak_y + btn_h);
-    draw_rect_alpha(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(35, 90, 50) : COLOR_RGB(25, 60, 35), 235);
-    draw_rect_border(rc, btn_sneak_x, btn_sneak_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
+                        rc->mouse_sy >= btn_y && rc->mouse_sy <= btn_y + btn_h);
+    draw_rect_alpha(rc, btn_sneak_x, btn_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(35, 90, 50) : COLOR_RGB(25, 60, 35), 235);
+    draw_rect_border(rc, btn_sneak_x, btn_y, btn_w, btn_h, sneak_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
     if (sneak_hover) {
-        draw_rect_border(rc, btn_sneak_x - 3, btn_sneak_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
+        draw_rect_border(rc, btn_sneak_x - 3, btn_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
     }
-    draw_text_2x(rc, btn_sneak_x + 51, btn_sneak_y + 15, "SNEAK ON", COLOR_RGB(255, 255, 255), true);
-    
-    /* PLAY A HOLE Button */
-    int btn_play_x = 554;
-    int btn_play_y = 632;
+    draw_text_2x(rc, btn_sneak_x + 51, btn_y + 15, "SNEAK ON", COLOR_RGB(255, 255, 255), true);
+
+    int btn_play_x = cx + 20;
     bool play_hover = (rc->mouse_sx >= btn_play_x && rc->mouse_sx <= btn_play_x + btn_w &&
-                       rc->mouse_sy >= btn_play_y && rc->mouse_sy <= btn_play_y + btn_h);
-    draw_rect_alpha(rc, btn_play_x, btn_play_y, btn_w, btn_h, play_hover ? COLOR_RGB(35, 75, 120) : COLOR_RGB(25, 45, 80), 235);
-    draw_rect_border(rc, btn_play_x, btn_play_y, btn_w, btn_h, play_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
+                       rc->mouse_sy >= btn_y && rc->mouse_sy <= btn_y + btn_h);
+    draw_rect_alpha(rc, btn_play_x, btn_y, btn_w, btn_h, play_hover ? COLOR_RGB(35, 75, 120) : COLOR_RGB(25, 45, 80), 235);
+    draw_rect_border(rc, btn_play_x, btn_y, btn_w, btn_h, play_hover ? COLOR_RGB(255, 255, 255) : COLOR_RGB(255, 215, 65));
     if (play_hover) {
-        draw_rect_border(rc, btn_play_x - 3, btn_play_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
+        draw_rect_border(rc, btn_play_x - 3, btn_y - 3, btn_w + 6, btn_h + 6, COLOR_RGB(255, 230, 80));
     }
-    draw_text_2x(rc, btn_play_x + 27, btn_play_y + 15, "PLAY A HOLE", COLOR_RGB(255, 255, 255), true);
-    
-    /* Clear Instruction & Controls */
+    draw_text_2x(rc, btn_play_x + 27, btn_y + 15, "PLAY A HOLE", COLOR_RGB(255, 255, 255), true);
+
     const char *note_text = "Handheld: D-PAD Select | [A] / ENTER Confirm | [X] Sneak On | [Y] Random Hole";
-    int ntx = SCREEN_W / 2 - (int)strlen(note_text) * 8 / 2;
-    draw_text(rc, ntx, 694, note_text, COLOR_RGB(255, 225, 130), true);
-    
-    const char *keys_hint = "In Game: D-PAD / L-Stick Aim | L1/R1 Clubs | [A] Swing / Hit | [B] Center Camera | SELECT Build";
-    int ktx = SCREEN_W / 2 - (int)strlen(keys_hint) * 8 / 2;
-    draw_text(rc, ktx, 714, keys_hint, COLOR_RGB(165, 195, 215), false);
-    draw_text(rc, SCREEN_W - 120, SCREEN_H - 18, "v" DUFFER_VERSION, COLOR_RGB(135, 165, 195), false);
-    
-    /* Outer screen vignette border */
-    draw_rect_border(rc, 0, 0, SCREEN_W, SCREEN_H, COLOR_RGB(35, 45, 55));
+    int ntx = cx - (int)strlen(note_text) * 8 / 2;
+    draw_text(rc, ntx, rc->height - 74, note_text, COLOR_RGB(255, 225, 130), true);
+
+    const char *keys_hint = "In Game: D-PAD / L-Stick Aim | L1/R1 Clubs | [A] Swing | [1-5] Shape | SELECT Build";
+    int ktx = cx - (int)strlen(keys_hint) * 8 / 2;
+    draw_text(rc, ktx, rc->height - 54, keys_hint, COLOR_RGB(165, 195, 215), false);
+    draw_text(rc, rc->width - 120, rc->height - 18, "v" DUFFER_VERSION, COLOR_RGB(135, 165, 195), false);
+
+    draw_rect_border(rc, 0, 0, rc->width, rc->height, COLOR_RGB(35, 45, 55));
 }
 
-/* Championship Setup Screen Renderer (1024x768) */
+/* Championship Setup Screen Renderer */
 void render_setup_screen(RenderContext *rc, const GolfState *gs, uint32_t tick_count) {
-    /* 1. Backdrop */
-    for (int y = 0; y < SCREEN_H; ++y) {
-        float t = (float)y / (float)SCREEN_H;
+    for (int y = 0; y < rc->height; ++y) {
+        float t = (float)y / (float)rc->height;
         int r = (int)(22.0f * (1.0f - t) + 12.0f * t);
         int g = (int)(32.0f * (1.0f - t) + 18.0f * t);
         int b = (int)(46.0f * (1.0f - t) + 26.0f * t);
         uint32_t c = COLOR_RGB(r, g, b);
-        for (int x = 0; x < SCREEN_W; ++x) {
-            rc->framebuffer[y * SCREEN_W + x] = c;
+        for (int x = 0; x < rc->width; ++x) {
+            rc->framebuffer[y * rc->width + x] = c;
         }
     }
-    
-    /* 2. Glassmorphism Main Dashboard Panel */
-    int pan_x = 100, pan_y = 50, pan_w = 824, pan_h = 660;
+
+    int pan_w = 824, pan_h = 660;
+    int pan_x = (rc->width - pan_w) / 2;
+    int pan_y = (rc->height - pan_h) / 2;
+    if (pan_x < 8) pan_x = 8;
+    if (pan_y < 8) pan_y = 8;
     draw_rect_alpha(rc, pan_x, pan_y, pan_w, pan_h, COLOR_RGB(18, 26, 36), 235);
     draw_rect_border(rc, pan_x, pan_y, pan_w, pan_h, COLOR_RGB(75, 115, 165));
     
@@ -3960,12 +4742,12 @@ void render_setup_screen(RenderContext *rc, const GolfState *gs, uint32_t tick_c
                     int d2 = dx * dx + dy * dy;
                     int spx = cx + dx;
                     int spy = cy + dy;
-                    if (spx >= 0 && spx < SCREEN_W && spy >= 0 && spy < SCREEN_H) {
+                    if (spx >= 0 && spx < rc->width && spy >= 0 && spy < rc->height) {
                         if (d2 <= 100 && d2 >= 64) {
-                            rc->framebuffer[spy * SCREEN_W + spx] = active ? COLOR_RGB(255, 220, 75) : COLOR_RGB(100, 120, 145);
+                            rc->framebuffer[spy * rc->width + spx] = active ? COLOR_RGB(255, 220, 75) : COLOR_RGB(100, 120, 145);
                         }
                         if (active && d2 <= 36) {
-                            rc->framebuffer[spy * SCREEN_W + spx] = COLOR_RGB(255, 215, 60);
+                            rc->framebuffer[spy * rc->width + spx] = COLOR_RGB(255, 215, 60);
                         }
                     }
                 }
@@ -4058,7 +4840,7 @@ bool render_save_bmp(const RenderContext *rc, const char *filename) {
     if (!f) return false;
     
     uint16_t bfType = 0x4D42;
-    uint32_t bfSize = 54 + (SCREEN_W * SCREEN_H * 3);
+    uint32_t bfSize = 54 + (rc->width * rc->height * 3);
     uint32_t bfReserved = 0;
     uint32_t bfOffBits = 54;
     
@@ -4068,12 +4850,12 @@ bool render_save_bmp(const RenderContext *rc, const char *filename) {
     fwrite(&bfOffBits, 4, 1, f);
     
     uint32_t biSize = 40;
-    int32_t biWidth = SCREEN_W;
-    int32_t biHeight = SCREEN_H;
+    int32_t biWidth = rc->width;
+    int32_t biHeight = rc->height;
     uint16_t biPlanes = 1;
     uint16_t biBitCount = 24;
     uint32_t biCompression = 0;
-    uint32_t biSizeImage = SCREEN_W * SCREEN_H * 3;
+    uint32_t biSizeImage = rc->width * rc->height * 3;
     int32_t biXPelsPerMeter = 2835;
     int32_t biYPelsPerMeter = 2835;
     uint32_t biClrUsed = 0;
@@ -4091,9 +4873,9 @@ bool render_save_bmp(const RenderContext *rc, const char *filename) {
     fwrite(&biClrUsed, 4, 1, f);
     fwrite(&biClrImportant, 4, 1, f);
     
-    for (int y = SCREEN_H - 1; y >= 0; --y) {
-        for (int x = 0; x < SCREEN_W; ++x) {
-            uint32_t p = rc->framebuffer[y * SCREEN_W + x];
+    for (int y = rc->height - 1; y >= 0; --y) {
+        for (int x = 0; x < rc->width; ++x) {
+            uint32_t p = rc->framebuffer[y * rc->width + x];
             uint8_t b = p & 0xFF;
             uint8_t g = (p >> 8) & 0xFF;
             uint8_t r = (p >> 16) & 0xFF;

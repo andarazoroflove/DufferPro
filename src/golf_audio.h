@@ -39,6 +39,14 @@ typedef enum {
     SFX_SEAMONSTER = 29,
     SFX_BURP = 30,
     SFX_GOLFER_JUMP = 31,
+    SFX_SAND_SPLASH = 32,
+    SFX_UI_CLICK = 33,
+    SFX_CASH_REGISTER = 34,
+    SFX_SAD_TROMBONE = 35,
+    SFX_BIRDIE_FANFARE = 36,
+    SFX_MOOD_HAPPY = 37,
+    SFX_MOOD_GRUMBLE = 38,
+    SFX_FIZZ_POUR = 39,
     SFX_COUNT
 } GolfSfxType;
 
@@ -46,9 +54,12 @@ typedef enum {
 bool golf_audio_init(void);
 void golf_audio_shutdown(void);
 
-/* Procedural Intro Melody */
+/* Procedural Intro & Lounge Music */
 void golf_audio_start_intro_music(void);
 void golf_audio_stop_intro_music(void);
+void golf_audio_toggle_lounge_music(void);
+bool golf_audio_is_lounge_music_on(void);
+void golf_audio_set_theme(int theme);
 
 /* Play one-shot procedural sound effect */
 void golf_audio_play_sfx(GolfSfxType sfx);

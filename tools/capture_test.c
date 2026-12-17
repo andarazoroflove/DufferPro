@@ -6,11 +6,13 @@
 int main(void) {
     static GolfState gs;
     static RenderContext rc;
-    static uint32_t fb[SCREEN_W * SCREEN_H];
-    
-    printf("=== DUFFER-PRO VERIFICATION TEST (1024x768) ===\n");
+    static uint32_t fb[1600 * 900];
+    static uint32_t hud[1600 * 900];
+
+    printf("=== DUFFER-PRO VERIFICATION TEST (1280x800 + 1600x900) ===\n");
     golf_init(&gs);
-    render_init(&rc, fb);
+    render_init_sized(&rc, fb, DEFAULT_SCREEN_W, DEFAULT_SCREEN_H);
+    rc.hud_framebuffer = hud;
     
     /* 1. Splash Screen */
     gs.mode = MODE_SPLASH;
@@ -112,9 +114,12 @@ int main(void) {
     bool sink_ok = false;
     for (int t = 0; t < 100; ++t) {
         golf_tick(&gs);
-        if (gs.audio_event == AUDIO_EVT_CUP_SINK) {
+        if (gs.hole_completed ||
+            gs.audio_event == AUDIO_EVT_CUP_SINK ||
+            gs.audio_event == AUDIO_EVT_BIRDIE_FANFARE ||
+            gs.audio_event == AUDIO_EVT_SAD_TROMBONE) {
             sink_ok = true;
-            printf("Cup Sunk! AudioEvent=%d (Expected 13/CUP_SINK), CaddyState=%d (Celebrating!)\n",
+            printf("Cup Sunk! AudioEvent=%d (Fanfare/Sink), CaddyState=%d (Celebrating!)\n",
                    gs.audio_event, gs.caddy.state);
             gs.audio_event = AUDIO_EVT_NONE;
             break;
@@ -255,6 +260,52 @@ int main(void) {
     render_save_bmp(&rc, "screenshot_carl_hose.bmp");
     printf("[12/12] Saved screenshot_carl_hose.bmp (Carl Flooding Course with Water Hose)\n");
     
+    /* 12b. Dynamic Resize to 1600x900 + Live AI Rivals + Shot Shape Arc */
+    render_resize(&rc, fb, hud, 1600, 900);
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_hole_keep_theme(&gs, 1234567);
+    golf_set_mode(&gs, MODE_PLAY);
+    golf_set_shot_shape(&gs, SHOT_HIGH_LOB);
+    for (int t = 0; t < 240; ++t) golf_tick(&gs);
+    render_center_camera_on(&rc, gs.tee_gx + 3, gs.tee_gy - 3, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    render_pan_camera(&rc, 0, 50);
+    render_frame(&rc, &gs);
+    /* Composite HUD over world just like main.c does for texture overlay */
+    for (int i = 0; i < 1600 * 900; ++i) {
+        uint32_t h = hud[i];
+        if ((h >> 24) > 0) fb[i] = h;
+    }
+    render_save_bmp(&rc, "verify_bushwood_1600x900.bmp");
+    printf("[13] Saved verify_bushwood_1600x900.bmp (Funds=$%d, Happy=%d, Challenge=%d.%02d)\n",
+           gs.club_funds, gs.happiness_rating, gs.challenge_rating_x100 / 100, gs.challenge_rating_x100 % 100);
+
+    /* 12c. La Playa & Nocturnal Green at 1280x800 */
+    render_resize(&rc, fb, hud, 1280, 800);
+    golf_set_theme(&gs, THEME_LA_PLAYA);
+    golf_generate_hole_keep_theme(&gs, 777123);
+    golf_set_mode(&gs, MODE_PLAY);
+    for (int t = 0; t < 90; ++t) golf_tick(&gs);
+    render_center_camera_on(&rc, gs.tee_gx + 2, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    render_pan_camera(&rc, 0, 60);
+    render_frame(&rc, &gs);
+    for (int i = 0; i < 1280 * 800; ++i) {
+        if ((hud[i] >> 24) > 0) fb[i] = hud[i];
+    }
+    render_save_bmp(&rc, "verify_laplaya_1280x800.bmp");
+
+    golf_set_theme(&gs, THEME_NOCTURNAL_GREEN);
+    golf_generate_hole_keep_theme(&gs, 999321);
+    golf_set_mode(&gs, MODE_BUILD);
+    golf_set_tool(&gs, TOOL_FLOWERING);
+    for (int t = 0; t < 60; ++t) golf_tick(&gs);
+    render_center_camera_on(&rc, gs.tee_gx + 2, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    render_pan_camera(&rc, 0, 60);
+    render_frame(&rc, &gs);
+    for (int i = 0; i < 1280 * 800; ++i) {
+        if ((hud[i] >> 24) > 0) fb[i] = hud[i];
+    }
+    render_save_bmp(&rc, "verify_nocturnal_build_1280x800.bmp");
+
     render_free(&rc);
     printf("=== ALL VERIFICATION TESTS PASSED ===\n");
     return 0;

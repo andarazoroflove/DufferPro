@@ -156,180 +156,435 @@ def synth_crash(dur_sec=1.6):
     return out
 
 
-def generate_intro_theme():
-    """High-energy 128 BPM 80s rock groove inspired by classic country-club montage feel."""
-    bpm = 128.0
-    step_sec = 60.0 / bpm / 4.0  # 16th note = 0.1171875s
-    total_steps = 128            # 8 bars loop (~15.0s)
-    n_total = int(total_steps * step_sec * SAMPLE_RATE)
-    left = [0.0] * n_total
-    right = [0.0] * n_total
+class MidiBuilder:
+    """Pure-Python Standard MIDI File (Type 1) builder for FluidSynth studio rendering."""
 
-    # Chord progression: Em, D, Em, C, D, Em, C, D
-    chords = [
-        [164.81, 246.94, 329.63, 392.00, 493.88],  # Em
-        [146.83, 220.00, 293.66, 369.99, 440.00],  # D
-        [164.81, 246.94, 329.63, 392.00, 493.88],  # Em
-        [130.81, 196.00, 261.63, 329.63, 392.00],  # C
-        [146.83, 220.00, 293.66, 369.99, 440.00],  # D
-        [164.81, 246.94, 329.63, 392.00, 493.88],  # Em
-        [130.81, 196.00, 261.63, 329.63, 392.00],  # C
-        [146.83, 220.00, 293.66, 369.99, 440.00],  # D
+    def __init__(self, bpm=120, ppq=480):
+        self.bpm = bpm
+        self.ppq = ppq
+        self.tracks = []
+
+    def add_track(self):
+        events = []
+        self.tracks.append(events)
+        return events
+
+    def _varlen(self, val):
+        out = [val & 0x7F]
+        val >>= 7
+        while val > 0:
+            out.append((val & 0x7F) | 0x80)
+            val >>= 7
+        out.reverse()
+        return bytes(out)
+
+    def _sec_to_tick(self, beat):
+        return max(0, int(round(beat * self.ppq)))
+
+    def program_change(self, trk, ch, prog, beat=0.0):
+        trk.append((self._sec_to_tick(beat), bytes([0xC0 | (ch & 0xF), prog & 0x7F])))
+
+    def cc(self, trk, ch, ctrl, val, beat=0.0):
+        trk.append((self._sec_to_tick(beat), bytes([0xB0 | (ch & 0xF), ctrl & 0x7F, max(0, min(127, int(val)))])))
+
+    def note(self, trk, ch, pitch, vel, beat_start, beat_dur):
+        t0 = self._sec_to_tick(beat_start)
+        t1 = max(t0 + 12, self._sec_to_tick(beat_start + beat_dur))
+        p = max(12, min(120, int(pitch)))
+        v = max(8, min(127, int(vel)))
+        trk.append((t0, bytes([0x90 | (ch & 0xF), p, v])))
+        trk.append((t1, bytes([0x80 | (ch & 0xF), p, 0])))
+
+    def chord(self, trk, ch, pitches, vel, beat_start, beat_dur, strum_beats=0.0):
+        for i, p in enumerate(pitches):
+            self.note(trk, ch, p, vel, beat_start + i * strum_beats, beat_dur)
+
+    def save(self, path):
+        all_tracks = []
+        # Track 0: tempo meta
+        us_per_quarter = int(round(60000000.0 / self.bpm))
+        t0_bytes = bytearray()
+        t0_bytes += b"\x00\xFF\x51\x03" + struct.pack(">I", us_per_quarter)[1:]
+        t0_bytes += b"\x00\xFF\x2F\x00"
+        all_tracks.append(bytes(t0_bytes))
+
+        for trk in self.tracks:
+            trk_sorted = sorted(trk, key=lambda e: e[0])
+            buf = bytearray()
+            last_t = 0
+            for t, msg in trk_sorted:
+                dt = max(0, t - last_t)
+                last_t = t
+                buf += self._varlen(dt) + msg
+            buf += b"\x00\xFF\x2F\x00"
+            all_tracks.append(bytes(buf))
+
+        with open(path, "wb") as f:
+            f.write(b"MThd" + struct.pack(">IHHH", 6, 1, len(all_tracks), self.ppq))
+            for tb in all_tracks:
+                f.write(b"MTrk" + struct.pack(">I", len(tb)) + tb)
+
+
+def render_midi_to_loop_wav(midi_builder, out_wav_path, loop_beats, tmp_dir, tag,
+                            af_extra="", lead_trim_sec=0.0):
+    """Render SMF via FluidSynth FluidR3_GM.sf2 and master into seamless 44.1kHz stereo loop."""
+    mid_win = os.path.join(tmp_dir, f"{tag}.mid")
+    raw_win = os.path.join(tmp_dir, f"{tag}_raw.wav")
+    midi_builder.save(mid_win)
+
+    def to_wsl(win_p):
+        p = os.path.abspath(win_p).replace("\\", "/")
+        return f"/mnt/{p[0].lower()}{p[2:]}"
+
+    mid_wsl = to_wsl(mid_win)
+    raw_wsl = to_wsl(raw_win)
+    cmd = (
+        f"fluidsynth -ni -q -g 0.82 -R 1 -C 1 -r {SAMPLE_RATE} "
+        f"-F '{raw_wsl}' /usr/share/sounds/sf2/FluidR3_GM.sf2 '{mid_wsl}'"
+    )
+    subprocess.run(["wsl", "-d", "Debian", "--", "bash", "-c", cmd], check=True)
+
+    loop_sec = loop_beats * (60.0 / midi_builder.bpm)
+    start_sec = max(0.0, lead_trim_sec)
+    # Crossfade loop tail back over start for click-free seamless looping, warm EQ + comp + loudnorm
+    # Trim exact loop_sec first, then apply warm studio chain & tail overlap crossfade via atrim
+    tail_sec = 0.65
+    filt = (
+        f"[0:a]atrim=start={start_sec:.4f}:duration={loop_sec + tail_sec:.4f},asetpts=PTS-STARTPTS,"
+        f"asplit=2[main][tail];"
+        f"[main]atrim=start=0:duration={loop_sec:.4f},asetpts=PTS-STARTPTS[m0];"
+        f"[tail]atrim=start={loop_sec:.4f}:duration={tail_sec:.4f},asetpts=PTS-STARTPTS,"
+        f"afade=t=out:st=0:d={tail_sec:.4f}[t0];"
+        f"[m0]afade=t=in:st=0:d=0.04[m1];"
+        f"[m1][t0]amix=inputs=2:duration=first:weights=1 1:normalize=0,"
+        f"highpass=f=32,equalizer=f=120:t=q:w=1.2:g=1.8,equalizer=f=3400:t=q:w=1.4:g=-1.2,"
+        f"acompressor=threshold=-16dB:ratio=2.4:attack=12:release=140"
+        f"{(',' + af_extra) if af_extra else ''},"
+        f"loudnorm=I=-15:TP=-1.5:LRA=9[out]"
+    )
+    subprocess.run([
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", raw_win,
+        "-filter_complex", filt, "-map", "[out]",
+        "-ar", str(SAMPLE_RATE), "-ac", "2", "-c:a", "pcm_s16le",
+        out_wav_path
+    ], check=True)
+
+
+def _human_vel(base, j=7):
+    return max(20, min(124, int(base + random.randint(-j, j))))
+
+
+def generate_intro_theme(tmp_dir):
+    """Full-band 122 BPM 1980s country-club rock/pop anthem rendered with FluidR3_GM."""
+    random.seed(1980)
+    mb = MidiBuilder(bpm=122, ppq=480)
+    # Channels: 0 Piano, 1 Finger/Slap Bass, 2 Overdrive Guitar, 3 Clean Strat, 4 Brass, 5 Rock Organ, 9 Drums
+    t_piano = mb.add_track()
+    t_bass = mb.add_track()
+    t_lead = mb.add_track()
+    t_clean = mb.add_track()
+    t_brass = mb.add_track()
+    t_organ = mb.add_track()
+    t_drums = mb.add_track()
+
+    mb.program_change(t_piano, 0, 1)    # Bright Acoustic Piano
+    mb.cc(t_piano, 0, 10, 48)
+    mb.cc(t_piano, 0, 91, 42)
+    mb.program_change(t_bass, 1, 33)    # Electric Bass Finger
+    mb.cc(t_bass, 1, 10, 64)
+    mb.program_change(t_lead, 2, 29)    # Overdriven Guitar
+    mb.cc(t_lead, 2, 10, 78)
+    mb.cc(t_lead, 2, 91, 55)
+    mb.program_change(t_clean, 3, 27)   # Electric Guitar Clean
+    mb.cc(t_clean, 3, 10, 40)
+    mb.cc(t_clean, 3, 93, 45)
+    mb.program_change(t_brass, 4, 61)   # Brass Section
+    mb.cc(t_brass, 4, 10, 86)
+    mb.cc(t_brass, 4, 91, 48)
+    mb.program_change(t_organ, 5, 18)   # Rock Organ
+    mb.cc(t_organ, 5, 10, 56)
+    mb.program_change(t_drums, 9, 16)   # Power Drum Kit
+
+    # 8 bars * 4 beats = 32 beats (2 chorus/verse phrases)
+    # G - D - Em - C | G - D - C - D (bright uplifting 80s rock anthem!)
+    prog = [
+        ("G",  43, [55, 59, 62, 67]),
+        ("D",  38, [54, 57, 62, 66]),
+        ("Em", 40, [52, 55, 59, 64]),
+        ("C",  36, [52, 55, 60, 64]),
+        ("G",  43, [55, 59, 62, 67]),
+        ("D",  38, [54, 57, 62, 66]),
+        ("C",  36, [52, 55, 60, 64]),
+        ("D",  38, [54, 57, 62, 66]),
     ]
 
-    bass_line = [
-        82.41, 0, 82.41, 0, 82.41, 0, 146.83, 0, 82.41, 0, 98.00, 0, 110.00, 0, 82.41, 146.83,
-        73.42, 0, 73.42, 0, 73.42, 0, 110.00, 0, 146.83, 0, 110.00, 0, 98.00, 0, 73.42, 0,
-        82.41, 0, 82.41, 0, 82.41, 0, 146.83, 0, 82.41, 0, 98.00, 0, 110.00, 0, 123.47, 146.83,
-        65.41, 0, 65.41, 0, 130.81, 0, 65.41, 0, 98.00, 0, 110.00, 0, 130.81, 0, 73.42, 0,
-        73.42, 0, 73.42, 0, 146.83, 0, 73.42, 0, 110.00, 0, 98.00, 0, 73.42, 0, 98.00, 110.00,
-        82.41, 0, 82.41, 0, 164.81, 0, 146.83, 0, 123.47, 0, 110.00, 0, 98.00, 0, 82.41, 0,
-        65.41, 0, 65.41, 0, 130.81, 0, 65.41, 0, 98.00, 0, 130.81, 0, 146.83, 0, 98.00, 0,
-        73.42, 0, 73.42, 0, 146.83, 0, 110.00, 0, 146.83, 0, 130.81, 0, 110.00, 98.00, 92.50, 73.42,
+    for bar, (_, bass_root, ch_notes) in enumerate(prog):
+        b0 = bar * 4.0
+        # Drums: driving rock groove with ghost snares & bar 4/8 tom fills
+        for bt in range(4):
+            # Kick
+            mb.note(t_drums, 9, 36, _human_vel(104), b0 + bt, 0.25) if bt in (0, 2) else None
+            if bt == 1:
+                mb.note(t_drums, 9, 36, _human_vel(78), b0 + 1.5, 0.20)
+            if bt == 3 and bar % 2 == 1:
+                mb.note(t_drums, 9, 36, _human_vel(88), b0 + 3.5, 0.20)
+            # Snare on 2 & 4
+            if bt in (1, 3):
+                mb.note(t_drums, 9, 38, _human_vel(102), b0 + bt, 0.25)
+            # 8th hats (open on 4&)
+            mb.note(t_drums, 9, 42, _human_vel(76), b0 + bt, 0.18)
+            mb.note(t_drums, 9, 46 if bt == 3 and bar % 2 == 1 else 42, _human_vel(66), b0 + bt + 0.5, 0.22)
+        if bar in (0, 4):
+            mb.note(t_drums, 9, 49, 100, b0, 1.5)
+        if bar in (3, 7):
+            mb.note(t_drums, 9, 47, 90, b0 + 3.25, 0.2)
+            mb.note(t_drums, 9, 45, 94, b0 + 3.50, 0.2)
+            mb.note(t_drums, 9, 43, 98, b0 + 3.75, 0.2)
+
+        # Driving 8th bass with octave kicks
+        bass_pattern = [(0.0, 0, 0.7), (0.75, 12, 0.4), (1.0, 0, 0.6), (1.5, 7, 0.45),
+                        (2.0, 0, 0.7), (2.5, 7, 0.45), (3.0, 0, 0.6), (3.5, 12, 0.45)]
+        for off, semi, dur in bass_pattern:
+            mb.note(t_bass, 1, bass_root + semi, _human_vel(96), b0 + off, dur)
+
+        # Piano comping & warm organ pad
+        mb.chord(t_organ, 5, [n - 12 for n in ch_notes], 62, b0, 3.85)
+        mb.chord(t_piano, 0, ch_notes, _human_vel(84), b0, 1.4, strum_beats=0.02)
+        mb.chord(t_piano, 0, ch_notes, _human_vel(80), b0 + 1.5, 1.4, strum_beats=0.02)
+        mb.chord(t_piano, 0, ch_notes, _human_vel(84), b0 + 3.0, 0.85, strum_beats=0.02)
+
+        # Crisp clean Strat syncopated rhythm chops
+        for chop in (0.0, 0.75, 1.5, 2.5, 3.0):
+            mb.chord(t_clean, 3, [n + 12 for n in ch_notes[:3]], _human_vel(74), b0 + chop, 0.28, strum_beats=0.015)
+
+        # Brass stabs on bar accents
+        mb.chord(t_brass, 4, ch_notes, _human_vel(86), b0, 0.45)
+        if bar % 2 == 1:
+            mb.chord(t_brass, 4, ch_notes, _human_vel(90), b0 + 2.5, 0.55)
+
+    # Catchy soaring lead guitar / brass hook over the 32 beats (repeats cleanly with loop tail)
+    hook = [
+        (0.0, 74, 0.45), (0.5, 76, 0.45), (1.0, 79, 1.2), (2.5, 78, 0.45), (3.0, 74, 0.9),
+        (4.0, 76, 0.7), (4.75, 74, 0.7), (5.5, 71, 1.2), (7.0, 67, 0.9),
+        (8.0, 71, 0.45), (8.5, 74, 0.45), (9.0, 76, 1.2), (10.5, 79, 0.9), (11.5, 76, 0.45),
+        (12.0, 79, 1.4), (13.5, 76, 0.45), (14.0, 74, 1.6),
+        (16.0, 79, 0.45), (16.5, 81, 0.45), (17.0, 83, 1.2), (18.5, 81, 0.45), (19.0, 79, 0.9),
+        (20.0, 78, 0.7), (20.75, 79, 0.7), (21.5, 74, 1.3), (23.0, 71, 0.9),
+        (24.0, 72, 0.45), (24.5, 74, 0.45), (25.0, 76, 1.2), (26.5, 79, 0.85), (27.5, 76, 0.45),
+        (28.0, 78, 1.4), (29.5, 81, 0.5), (30.0, 79, 1.9),
+    ]
+    # Add an extra bar tail so ringout overlaps cleanly on loop crossfade
+    for b_off in (0.0, 32.0):
+        if b_off == 0.0:
+            for st, p, dur in hook:
+                mb.note(t_lead, 2, p, _human_vel(94), st, dur)
+        else:
+            mb.chord(t_piano, 0, [55, 59, 62, 67], 78, 32.0, 2.0)
+            mb.note(t_bass, 1, 43, 88, 32.0, 1.5)
+            mb.note(t_drums, 9, 49, 95, 32.0, 1.5)
+
+    render_midi_to_loop_wav(mb, os.path.join(OUT_DIR, "intro_theme.wav"), loop_beats=32.0, tmp_dir=tmp_dir, tag="intro")
+
+
+def generate_lounge_bushwood(tmp_dir):
+    """96 BPM SimGolf-inspired smooth country-club jazz quartet (Upright Bass, Rhodes, Jazz Guitar, Muted Trumpet, Brushes)."""
+    random.seed(2002)
+    mb = MidiBuilder(bpm=96, ppq=480)
+    t_ep = mb.add_track()
+    t_bass = mb.add_track()
+    t_gtr = mb.add_track()
+    t_horn = mb.add_track()
+    t_drums = mb.add_track()
+
+    mb.program_change(t_ep, 0, 4)       # Electric Piano 1 (Rhodes)
+    mb.cc(t_ep, 0, 10, 44)
+    mb.cc(t_ep, 0, 91, 52)
+    mb.program_change(t_bass, 1, 32)    # Acoustic Upright Bass
+    mb.cc(t_bass, 1, 10, 64)
+    mb.program_change(t_gtr, 2, 26)     # Jazz Hollowbody Guitar
+    mb.cc(t_gtr, 2, 10, 86)
+    mb.cc(t_gtr, 2, 91, 46)
+    mb.program_change(t_horn, 3, 59)    # Muted Trumpet
+    mb.cc(t_horn, 3, 10, 58)
+    mb.cc(t_horn, 3, 91, 58)
+    mb.program_change(t_drums, 9, 40)   # Brush Kit
+
+    # 8-bar Fmaj7 - G13 - Em7 - A7b9 - Dm9 - G13 - Cmaj9 - C9 jazz progression
+    jazz_bars = [
+        ([53, 57, 60, 64], [41, 45, 48, 46]),   # Fmaj7
+        ([55, 59, 62, 65], [43, 47, 50, 48]),   # G7
+        ([52, 55, 59, 62], [40, 43, 47, 45]),   # Em7
+        ([55, 58, 61, 64], [45, 49, 52, 50]),   # A7b9
+        ([50, 53, 57, 60, 64], [38, 41, 45, 43]), # Dm9
+        ([53, 59, 62, 65], [43, 47, 50, 41]),   # G13
+        ([48, 52, 55, 59, 62], [36, 40, 43, 47]), # Cmaj9
+        ([48, 52, 55, 58, 62], [36, 40, 43, 41]), # C9
     ]
 
-    # Bright electric guitar / synth hook melody
-    lead_seq = [
-        (0, 659.25, 2), (3, 783.99, 2), (6, 739.99, 2), (8, 659.25, 3), (12, 587.33, 2), (14, 659.25, 2),
-        (16, 739.99, 3), (20, 659.25, 2), (24, 587.33, 3), (28, 493.88, 4),
-        (32, 659.25, 2), (35, 783.99, 2), (38, 880.00, 2), (40, 783.99, 3), (44, 659.25, 2), (46, 587.33, 2),
-        (48, 523.25, 3), (52, 587.33, 2), (56, 659.25, 3), (60, 783.99, 4),
-        (64, 880.00, 2), (67, 880.00, 2), (70, 783.99, 2), (72, 739.99, 3), (76, 659.25, 2), (78, 587.33, 2),
-        (80, 659.25, 3), (84, 783.99, 2), (88, 659.25, 3), (92, 493.88, 4),
-        (96, 523.25, 2), (99, 659.25, 2), (102, 783.99, 2), (104, 880.00, 3), (108, 783.99, 2), (110, 659.25, 2),
-        (112, 739.99, 4), (118, 587.33, 2), (120, 659.25, 2), (122, 739.99, 2), (124, 880.00, 4),
+    swing = 0.66  # Lazy swing triplet ratio
+    for bar, (ch, walk) in enumerate(jazz_bars):
+        b0 = bar * 4.0
+        for bt in range(4):
+            # Walking acoustic upright bass
+            mb.note(t_bass, 1, walk[bt], _human_vel(88), b0 + bt, 0.92)
+            # Swing ride cymbal + brushed snare & pedal hi-hat on 2 & 4
+            mb.note(t_drums, 9, 51, _human_vel(68), b0 + bt, 0.4)
+            if bt in (0, 2):
+                mb.note(t_drums, 9, 51, _human_vel(52), b0 + bt + swing, 0.3)
+            if bt in (1, 3):
+                mb.note(t_drums, 9, 44, _human_vel(64), b0 + bt, 0.2)
+                mb.note(t_drums, 9, 38, _human_vel(48), b0 + bt + swing, 0.25)
+
+        # Warm Rhodes chords & jazz guitar Charleston comping
+        mb.chord(t_ep, 0, ch, _human_vel(68), b0, 1.75, strum_beats=0.025)
+        mb.chord(t_ep, 0, ch, _human_vel(62), b0 + 2.0 + swing, 1.25, strum_beats=0.025)
+        mb.chord(t_gtr, 2, [n + 12 for n in ch[:4]], _human_vel(60), b0 + 1.0 + swing, 0.45, strum_beats=0.02)
+
+    # Relaxed country-club muted trumpet & jazz guitar solo phrases
+    mel = [
+        (0.0, 69, 1.4), (1.66, 72, 0.6), (2.33, 76, 1.2),
+        (4.0, 74, 1.8), (6.0, 71, 0.8), (7.0, 69, 0.7),
+        (8.0, 67, 1.6), (10.0, 71, 0.9), (11.0, 74, 0.8),
+        (12.0, 73, 1.5), (14.0, 69, 1.4),
+        (16.0, 72, 0.7), (16.66, 74, 0.6), (17.33, 76, 1.5), (19.0, 72, 0.8),
+        (20.0, 71, 1.8), (22.0, 69, 0.7), (23.0, 67, 0.8),
+        (24.0, 64, 2.2), (26.66, 67, 0.7), (27.33, 71, 1.4),
+        (29.0, 70, 2.2),
     ]
+    for st, p, dur in mel:
+        mb.note(t_horn, 3, p, _human_vel(82), st, dur)
 
-    kick = synth_kick()
-    snare = synth_snare()
-    hat_c = synth_hihat(False)
-    hat_o = synth_hihat(True)
-    crash = synth_crash()
+    # Tail ring for loop blend
+    mb.chord(t_ep, 0, [53, 57, 60, 64], 64, 32.0, 2.0)
+    mb.note(t_bass, 1, 41, 82, 32.0, 1.5)
 
-    strum_mask = [1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0]
-
-    for step in range(total_steps):
-        s_idx = int(step * step_sec * SAMPLE_RATE)
-        bar = step // 16
-        beat_step = step % 16
-
-        # Drums
-        if beat_step in (0, 6, 8, 14 if bar % 2 == 0 else 10):
-            mix_into(left, right, s_idx, kick, 0.85, 0.0)
-        if beat_step in (4, 12) or (step == 127):
-            mix_into(left, right, s_idx, snare, 0.72, -0.05)
-        if beat_step in (2, 10):
-            mix_into(left, right, s_idx, hat_o, 0.34, 0.25)
-        elif beat_step % 2 == 0:
-            mix_into(left, right, s_idx, hat_c, 0.30, 0.25)
-        if step in (0, 64):
-            mix_into(left, right, s_idx, crash, 0.38, -0.3)
-
-        # Strummed 6-string bright acoustic/electric guitar chords
-        if strum_mask[beat_step]:
-            ch = chords[bar]
-            for s_i, cf in enumerate(ch):
-                pluck = karplus_strong(cf, 0.42, brightness=0.62, decay=0.994)
-                mix_into(left, right, s_idx + s_i * 380, pluck, 0.22, -0.35 if (s_i % 2 == 0) else 0.35)
-
-        # Punchy electric slap bass
-        bf = bass_line[step]
-        if bf > 0:
-            bass_dur = step_sec * 1.85
-            nb = int(bass_dur * SAMPLE_RATE)
-            b_buf = [0.0] * nb
-            for j in range(nb):
-                t = j / SAMPLE_RATE
-                env = (1.0 - math.exp(-t * 140.0)) * math.exp(-t * 5.2)
-                w = (math.sin(2.0 * math.pi * bf * t) * 0.72 +
-                     math.sin(2.0 * math.pi * bf * 2.0 * t) * 0.36 * math.exp(-t * 16.0) +
-                     math.sin(2.0 * math.pi * bf * 3.0 * t) * 0.14 * math.exp(-t * 28.0))
-                b_buf[j] = math.tanh(w * 1.5) * env
-            mix_into(left, right, s_idx, b_buf, 0.62, 0.0)
-
-    # Analog brass / bright guitar lead hook
-    for step, lf, dur_steps in lead_seq:
-        s_idx = int(step * step_sec * SAMPLE_RATE)
-        dur = dur_steps * step_sec * 1.15
-        nl = int(dur * SAMPLE_RATE)
-        l_buf = [0.0] * nl
-        r_buf = [0.0] * nl
-        ks = karplus_strong(lf, dur, brightness=0.68, decay=0.997)
-        for j in range(nl):
-            t = j / SAMPLE_RATE
-            vib = 1.0 + 0.0035 * math.sin(2.0 * math.pi * 5.5 * t) * min(1.0, t * 4.0)
-            env = (1.0 - math.exp(-t * 90.0)) * math.exp(-t * 2.6)
-            saw1 = 2.0 * ((lf * vib * t) % 1.0) - 1.0
-            saw2 = 2.0 * ((lf * 1.004 * vib * t) % 1.0) - 1.0
-            synth = (saw1 + saw2) * 0.25 + math.sin(2.0 * math.pi * lf * vib * t) * 0.35
-            ks_v = ks[j] if j < len(ks) else 0.0
-            l_buf[j] = (synth * 0.45 + ks_v * 0.65) * env
-            r_buf[j] = (synth * 0.45 + ks_v * 0.65) * env
-        mix_into(left, right, s_idx, l_buf, 0.42, -0.18)
-        mix_into(left, right, s_idx, r_buf, 0.42, 0.18)
-
-    write_wav_stereo(os.path.join(OUT_DIR, "intro_theme.wav"), left, right, 0.90)
+    render_midi_to_loop_wav(mb, os.path.join(OUT_DIR, "lounge_bushwood.wav"), loop_beats=32.0, tmp_dir=tmp_dir, tag="lounge_bush")
 
 
-def generate_rave_laplaya():
-    """134 BPM Desert Psy-Rave Track for La Playa Burning Man festival."""
-    bpm = 134.0
-    step_sec = 60.0 / bpm / 4.0
-    total_steps = 128
-    n_total = int(total_steps * step_sec * SAMPLE_RATE)
-    left = [0.0] * n_total
-    right = [0.0] * n_total
+def generate_rave_laplaya(tmp_dir):
+    """130 BPM Burning Man Desert Electronic Festival loop rendered with FluidR3_GM + club mastering."""
+    random.seed(777)
+    mb = MidiBuilder(bpm=130, ppq=480)
+    t_bass = mb.add_track()
+    t_pad = mb.add_track()
+    t_synth = mb.add_track()
+    t_arp = mb.add_track()
+    t_drums = mb.add_track()
 
-    kick = synth_kick(0.28, 165.0, 50.0)
-    hat_o = synth_hihat(True)
-    snare = synth_snare(0.20)
+    mb.program_change(t_bass, 0, 39)    # Synth Bass 2
+    mb.cc(t_bass, 0, 10, 64)
+    mb.program_change(t_pad, 1, 89)     # Warm Pad
+    mb.cc(t_pad, 1, 10, 52)
+    mb.cc(t_pad, 1, 91, 70)
+    mb.program_change(t_synth, 2, 90)   # Polysynth
+    mb.cc(t_synth, 2, 10, 80)
+    mb.cc(t_synth, 2, 91, 64)
+    mb.program_change(t_arp, 3, 52)     # Choir Aahs ambient desert texture
+    mb.cc(t_arp, 3, 10, 44)
+    mb.cc(t_arp, 3, 91, 80)
+    mb.program_change(t_drums, 9, 25)   # TR-808 Electronic Drum Kit
 
-    # E Phrygian dominant rave arpeggio frequencies
-    scale = [329.63, 349.23, 415.30, 440.00, 493.88, 523.25, 587.33, 659.25]
-    arp_idx = [0, 2, 4, 7, 4, 2, 1, 2, 0, 3, 5, 7, 5, 3, 2, 1]
+    # Em - C - Am - B7/D desert house progression (8 bars = 32 beats)
+    bars = [
+        (40, [52, 59, 64, 67]),
+        (36, [48, 55, 60, 64]),
+        (33, [45, 52, 57, 60]),
+        (38, [50, 57, 62, 66]),
+    ]
+    for bar in range(8):
+        root, ch = bars[bar % 4]
+        b0 = bar * 4.0
+        mb.chord(t_pad, 1, ch, 68, b0, 3.9)
+        if bar % 2 == 0:
+            mb.chord(t_arp, 3, [n + 12 for n in ch[:3]], 54, b0, 3.8)
+        for bt in range(4):
+            # 4-on-the-floor electronic kick + offbeat open hats + clap on 2 & 4
+            mb.note(t_drums, 9, 36, 114, b0 + bt, 0.25)
+            mb.note(t_drums, 9, 46, 78, b0 + bt + 0.5, 0.25)
+            mb.note(t_drums, 9, 70, 62, b0 + bt + 0.25, 0.12)
+            mb.note(t_drums, 9, 70, 62, b0 + bt + 0.75, 0.12)
+            if bt in (1, 3):
+                mb.note(t_drums, 9, 39, 98, b0 + bt, 0.22)  # Hand clap
+            # Pumping offbeat synth bass
+            mb.note(t_bass, 0, root, 108, b0 + bt + 0.5, 0.36)
+            mb.note(t_bass, 0, root + 12, 86, b0 + bt + 0.75, 0.2)
+            # Hypnotic melodic house synth stabs
+            stabs = [0.0, 0.75, 1.5, 2.25, 3.0, 3.5]
+            for st in stabs:
+                note_p = ch[int(st * 2) % len(ch)] + 12
+                mb.note(t_synth, 2, note_p, _human_vel(78), b0 + st, 0.28) if bt == 0 else None
 
-    for step in range(total_steps):
-        s_idx = int(step * step_sec * SAMPLE_RATE)
-        b_step = step % 16
+    mb.note(t_bass, 0, 40, 96, 32.0, 0.5)
+    mb.note(t_drums, 9, 49, 88, 32.0, 1.5)
 
-        # 4-on-the-floor punch kick
-        if step % 4 == 0:
-            mix_into(left, right, s_idx, kick, 0.88, 0.0)
-        # Offbeat open hat + snare clap on beats 2 & 4
-        if step % 4 == 2:
-            mix_into(left, right, s_idx, hat_o, 0.36, 0.22)
-        if step % 8 == 4:
-            mix_into(left, right, s_idx, snare, 0.45, -0.15)
+    render_midi_to_loop_wav(mb, os.path.join(OUT_DIR, "rave_laplaya.wav"), loop_beats=32.0, tmp_dir=tmp_dir, tag="rave_laplaya",
+                            af_extra="aecho=0.7:0.55:110|220:0.16|0.09")
 
-        # Rolling 16th 303 acid bassline on off-16ths
-        if step % 4 != 0:
-            bf = 82.41 if (step // 32) % 2 == 0 else (87.31 if (step // 16) % 2 == 1 else 73.42)
-            cutoff = 0.22 + 0.45 * (0.5 + 0.5 * math.sin(step * 0.14))
-            nb = int(step_sec * 0.92 * SAMPLE_RATE)
-            bb = [0.0] * nb
-            lp = 0.0
-            for j in range(nb):
-                t = j / SAMPLE_RATE
-                saw = 2.0 * ((bf * t) % 1.0) - 1.0
-                lp = lp + cutoff * (saw - lp)
-                env = math.exp(-t * 16.0)
-                bb[j] = math.tanh(lp * 2.2) * env
-            mix_into(left, right, s_idx, bb, 0.46, 0.0)
 
-        # Euphoric supersaw rave arp
-        af = scale[arp_idx[(step + (step // 32)) % len(arp_idx)]]
-        na = int(step_sec * 1.15 * SAMPLE_RATE)
-        al = [0.0] * na
-        for j in range(na):
-            t = j / SAMPLE_RATE
-            s1 = 2.0 * ((af * t) % 1.0) - 1.0
-            s2 = 2.0 * ((af * 1.007 * t) % 1.0) - 1.0
-            s3 = 2.0 * ((af * 0.993 * t) % 1.0) - 1.0
-            env = (1.0 - math.exp(-t * 120.0)) * math.exp(-t * 8.5)
-            al[j] = (s1 + s2 + s3) * 0.22 * env
-        mix_into(left, right, s_idx, al, 0.34, -0.35 if (step % 2 == 0) else 0.35)
+def generate_lounge_valkenvania(tmp_dir):
+    """112 BPM 3/4 Gothic Manor Waltz for Valkenvania (Harpsichord, Cello, Pizzicato Strings, Church Organ)."""
+    random.seed(666)
+    mb = MidiBuilder(bpm=112, ppq=480)
+    t_harp = mb.add_track()
+    t_cello = mb.add_track()
+    t_pizz = mb.add_track()
+    t_organ = mb.add_track()
+    t_timp = mb.add_track()
 
-    write_wav_stereo(os.path.join(OUT_DIR, "rave_laplaya.wav"), left, right, 0.84)
+    mb.program_change(t_harp, 0, 6)     # Harpsichord
+    mb.cc(t_harp, 0, 10, 45)
+    mb.cc(t_harp, 0, 91, 68)
+    mb.program_change(t_cello, 1, 42)   # Cello
+    mb.cc(t_cello, 1, 10, 74)
+    mb.cc(t_cello, 1, 91, 64)
+    mb.program_change(t_pizz, 2, 45)    # Pizzicato Strings
+    mb.cc(t_pizz, 2, 10, 82)
+    mb.program_change(t_organ, 3, 19)   # Church Organ
+    mb.cc(t_organ, 3, 10, 64)
+    mb.cc(t_organ, 3, 91, 72)
+    mb.program_change(t_timp, 4, 47)    # Timpani
+
+    # 8 bars in 3/4 (24 beats): Dm - Bb - Gm - A7 | Dm - F - E7 - A7
+    waltz_bars = [
+        (38, [50, 57, 62, 65]),
+        (46, [46, 53, 58, 62]),
+        (43, [43, 50, 55, 58]),
+        (45, [45, 52, 55, 61]),
+        (38, [50, 57, 62, 65]),
+        (41, [41, 48, 53, 57]),
+        (40, [44, 52, 56, 59]),
+        (45, [45, 52, 55, 61]),
+    ]
+    for bar, (root, ch) in enumerate(waltz_bars):
+        b0 = bar * 3.0
+        # 3/4 Oom-pah-pah gothic waltz accompaniment
+        mb.note(t_timp, 4, root, 76, b0, 0.8) if bar % 2 == 0 else None
+        mb.chord(t_organ, 3, [root, root + 12], 58, b0, 2.8)
+        mb.note(t_pizz, 2, root + 12, 82, b0, 0.4)
+        mb.chord(t_pizz, 2, ch, 68, b0 + 1.0, 0.35)
+        mb.chord(t_pizz, 2, ch, 66, b0 + 2.0, 0.35)
+        # Harpsichord arpeggios
+        for sub in range(6):
+            mb.note(t_harp, 0, ch[sub % len(ch)] + (12 if sub >= 3 else 0), _human_vel(72), b0 + sub * 0.5, 0.48)
+
+    cello_mel = [
+        (0.0, 62, 2.2), (2.5, 65, 0.5),
+        (3.0, 64, 1.4), (4.5, 62, 1.4),
+        (6.0, 58, 2.2), (8.5, 62, 0.5),
+        (9.0, 61, 2.8),
+        (12.0, 69, 1.8), (14.0, 67, 0.9),
+        (15.0, 65, 1.8), (17.0, 64, 0.9),
+        (18.0, 62, 1.4), (19.5, 61, 1.4),
+        (21.0, 64, 1.5), (22.5, 61, 1.4),
+    ]
+    for st, p, dur in cello_mel:
+        mb.note(t_cello, 1, p, _human_vel(84), st, dur)
+
+    mb.note(t_pizz, 2, 50, 74, 24.0, 1.0)
+    mb.chord(t_organ, 3, [38, 50], 54, 24.0, 1.5)
+
+    render_midi_to_loop_wav(mb, os.path.join(OUT_DIR, "lounge_valkenvania.wav"), loop_beats=24.0, tmp_dir=tmp_dir, tag="lounge_valk")
 
 
 def generate_sfx_assets():
@@ -736,90 +991,111 @@ def generate_sfx_assets():
 
 
 def generate_voice_quotes():
-    """Render distinct character Caddyshack-inspired spoken WAV clips via SAPI + ffmpeg DSP."""
+    """Render realistic expressive human neural voices via Microsoft Edge TTS + ffmpeg studio mastering."""
     quotes = [
         # Clickable Caddy Shack quotes
-        ("quote_coke_1.wav", "Microsoft David Desktop", -1, "pitch=1.08,eq=low=4:mid=3",
+        ("quote_coke_1.wav", "en-US-RogerNeural", "+6%", "-4Hz",
          "Well, then you ain't gettin' no Coke!"),
-        ("quote_coke_2.wav", "Microsoft David Desktop", 1, "pitch=1.18,eq=low=-2:mid=4",
+        ("quote_coke_2.wav", "en-US-GuyNeural", "+8%", "+5Hz",
          "I ain't paying fifty cents for no Coke!"),
-        ("quote_coke_3.wav", "Microsoft David Desktop", -2, "pitch=0.88,eq=low=5:mid=-2",
+        ("quote_coke_3.wav", "en-US-EricNeural", "+5%", "+3Hz",
          "Hey! Pick up that blood!"),
-        ("quote_coke_4.wav", "Microsoft David Desktop", -1, "pitch=0.84,eq=low=4:mid=4",
-         "You'll get nothing and like it!"),
-        ("quote_coke_5.wav", "Microsoft David Desktop", 0, "pitch=0.90,eq=low=3:mid=5",
-         "How about a Fresca? Hmm? Hmm?"),
-        ("quote_coke_6.wav", "Microsoft David Desktop", 0, "pitch=1.03,eq=low=2:mid=2",
+        ("quote_coke_4.wav", "en-US-ChristopherNeural", "-4%", "-8Hz",
+         "You'll get nothing, and like it!"),
+        ("quote_coke_5.wav", "en-US-AndrewNeural", "+2%", "+2Hz",
+         "How about a Fresca?"),
+        ("quote_coke_6.wav", "en-US-BrianNeural", "-5%", "-3Hz",
          "A flute with no holes is not a flute!"),
-        ("quote_coke_7.wav", "Microsoft David Desktop", 1, "pitch=1.05,eq=low=2:mid=4",
-         "Miss it Noonan! Miss it!"),
-        ("quote_coke_8.wav", "Microsoft David Desktop", -1, "pitch=0.95,eq=low=3:mid=3",
-         "Don't sell yourself short Judge, you're a tremendous slouch!"),
+        ("quote_coke_7.wav", "en-US-SteffanNeural", "+4%", "-2Hz",
+         "Miss it, Noonan! Miss it!"),
+        ("quote_coke_8.wav", "en-US-AndrewMultilingualNeural", "-3%", "+0Hz",
+         "Don't sell yourself short, Judge. You're a tremendous slouch."),
         # Carl Spackler / Drinks / Golfer quotes
-        ("quote_carl_1.wav", "Microsoft David Desktop", -1, "pitch=0.91,eq=low=4:mid=2",
+        ("quote_carl_1.wav", "en-US-GuyNeural", "+3%", "-9Hz",
          "Cinderella story! Outta nowhere! Tears in his eyes!"),
-        ("quote_carl_2.wav", "Microsoft David Desktop", -1, "pitch=0.92,eq=low=3:mid=2",
-         "So I got that goin' for me, which is nice!"),
-        ("quote_carl_3.wav", "Microsoft David Desktop", -2, "pitch=0.89,eq=low=4:mid=2",
+        ("quote_carl_2.wav", "en-US-ChristopherNeural", "-5%", "-7Hz",
+         "So I got that goin' for me, which is nice."),
+        ("quote_carl_3.wav", "en-US-RogerNeural", "-2%", "-6Hz",
          "In the immortal words of Jean Paul Sartre, au revoir, gopher!"),
-        ("quote_bev_1.wav", "Microsoft Zira Desktop", 1, "pitch=1.06,eq=low=0:mid=3",
+        ("quote_bev_1.wav", "en-US-JennyNeural", "+6%", "+4Hz",
          "Cold drinks! Ice cold beer, Frescas, and sodas!"),
-        ("quote_golfer_1.wav", "Microsoft David Desktop", -1, "pitch=0.98,eq=low=2:mid=2",
-         "Be the ball, Danny. Be the ball!"),
-        ("quote_golfer_2.wav", "Microsoft David Desktop", 0, "pitch=0.94,eq=low=2:mid=5",
+        ("quote_golfer_1.wav", "en-US-BrianNeural", "-5%", "-2Hz",
+         "Be the ball, Danny. Be the ball."),
+        ("quote_golfer_2.wav", "en-US-SteffanNeural", "+5%", "+4Hz",
          "Oh, this is the worst looking hat I ever saw!"),
     ]
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        ps_lines = ["Add-Type -AssemblyName System.Speech"]
-        ps_lines.append("$s = New-Object System.Speech.Synthesis.SpeechSynthesizer")
-        raw_files = []
-        for fname, voice, rate, _, text in quotes:
-            raw_wav = os.path.join(tmpdir, "raw_" + fname)
-            raw_files.append((raw_wav, fname))
-            safe_txt = text.replace("'", "''")
-            ps_lines.append(f"try {{ $s.SelectVoice('{voice}') }} catch {{}}")
-            ps_lines.append(f"$s.Rate = {rate}")
-            ps_lines.append(f"$s.SetOutputToWaveFile('{raw_wav}')")
-            ps_lines.append(f"$s.Speak('{safe_txt}')")
-        ps_lines.append("$s.SetOutputToNull(); $s.Dispose()")
-
-        ps_path = os.path.join(tmpdir, "gen_quotes.ps1")
-        with open(ps_path, "w", encoding="utf-8") as fp:
-            fp.write("\n".join(ps_lines))
-
-        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
-                       check=True)
-
-        for idx, (raw_wav, fname) in enumerate(raw_files):
-            _, _, _, pitch_cfg, _ = quotes[idx]
-            pitch_val = float(pitch_cfg.split("pitch=")[1].split(",")[0])
+        for fname, voice, rate, pitch, text in quotes:
+            raw_mp3 = os.path.join(tmpdir, fname + ".mp3")
             out_wav = os.path.join(OUT_DIR, fname)
-            # Outdoor country-club projection: pitch shift via asetrate+aresample, slight warmth + reverb
-            new_rate = int(44100 * pitch_val)
-            af = (f"aresample=44100,asetrate={new_rate},aresample=44100,"
-                  f"highpass=f=110,lowpass=f=5200,aecho=0.8:0.5:35:0.18,volume=1.6")
+            used_edge = False
+            for attempt in range(2):
+                try:
+                    subprocess.run([
+                        "python", "-m", "edge_tts",
+                        "--voice", voice,
+                        f"--rate={rate}",
+                        f"--pitch={pitch}",
+                        "--text", text,
+                        "--write-media", raw_mp3
+                    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    used_edge = os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 512
+                    if used_edge:
+                        break
+                except Exception as ex:
+                    if attempt == 1:
+                        print(f"    [WARN] edge-tts fallback for {fname}: {ex}")
+
+            src_file = raw_mp3
+            if not used_edge:
+                raw_wav = os.path.join(tmpdir, "sapi_" + fname)
+                ps_script = (
+                    "Add-Type -AssemblyName System.Speech;"
+                    "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+                    f"$s.SetOutputToWaveFile('{raw_wav}');"
+                    f"$s.Speak('{text.replace(chr(39), chr(39)*2)}');"
+                    "$s.SetOutputToNull();$s.Dispose()"
+                )
+                subprocess.run(["powershell", "-NoProfile", "-Command", ps_script], check=True)
+                src_file = raw_wav
+
+            af = (
+                "silenceremove=start_periods=1:start_threshold=-45dB,"
+                "highpass=f=90,equalizer=f=240:t=q:w=1.2:g=1.5,"
+                "equalizer=f=3200:t=q:w=1.4:g=2.2,lowpass=f=7800,"
+                "acompressor=threshold=-18dB:ratio=2.5:attack=8:release=110,"
+                "aecho=0.85:0.45:24:0.10,loudnorm=I=-14:TP=-1.5:LRA=7"
+            )
+            tmp_out = os.path.join(tmpdir, "norm_" + fname)
             subprocess.run([
                 "ffmpeg", "-y", "-loglevel", "error",
-                "-i", raw_wav,
+                "-i", src_file,
                 "-af", af,
-                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-                out_wav
+                "-ar", str(SAMPLE_RATE), "-ac", "2", "-c:a", "pcm_s16le",
+                tmp_out
             ], check=True)
+            os.replace(tmp_out, out_wav)
 
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
+    tmp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "audio_tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
     print(f"Generating studio 44.1 kHz WAV assets in {OUT_DIR}...")
-    generate_intro_theme()
-    print("  [1/4] Generated intro_theme.wav")
-    generate_rave_laplaya()
-    print("  [2/4] Generated rave_laplaya.wav")
+    generate_intro_theme(tmp_dir)
+    print("  [1/6] Generated intro_theme.wav (FluidR3_GM 80s rock band)")
+    generate_lounge_bushwood(tmp_dir)
+    print("  [2/6] Generated lounge_bushwood.wav (FluidR3_GM country-club jazz quartet)")
+    generate_rave_laplaya(tmp_dir)
+    print("  [3/6] Generated rave_laplaya.wav (FluidR3_GM Burning Man electronic set)")
+    generate_lounge_valkenvania(tmp_dir)
+    print("  [4/6] Generated lounge_valkenvania.wav (FluidR3_GM gothic manor waltz)")
     generate_sfx_assets()
-    print("  [3/4] Generated golf/action/environmental SFX WAVs")
+    print("  [5/6] Generated golf/action/environmental SFX WAVs")
     generate_voice_quotes()
-    print("  [4/4] Generated 14 Caddyshack voice-acted quote WAVs")
-    print("All audio assets generated cleanly!")
+    print("  [6/6] Generated 14 neural-voice Caddyshack quote WAVs (edge-tts + studio DSP)")
+    print("All studio audio assets generated cleanly!")
 
 
 if __name__ == "__main__":

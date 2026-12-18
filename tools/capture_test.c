@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "golf_core.h"
 #include "golf_render.h"
 
@@ -260,7 +261,7 @@ int main(void) {
     render_save_bmp(&rc, "screenshot_carl_hose.bmp");
     printf("[12/12] Saved screenshot_carl_hose.bmp (Carl Flooding Course with Water Hose)\n");
     
-    /* 12b. Dynamic Resize to 1600x900 + Clubhouse + Caddy Shack Fight/Knocked Gumball */
+    /* 12b. Benchmark 1600x900 FPS + Browse Mode vs Shooting Mode + 4x Variety */
     render_resize(&rc, fb, hud, 1600, 900);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_hole_keep_theme(&gs, 1234567);
@@ -275,14 +276,38 @@ int main(void) {
     int cam_by = gs.has_caddy_shack ? (gs.clubhouse_gy + gs.caddy_shack_gy) / 2 : gs.tee_gy - 3;
     render_center_camera_on(&rc, cam_bx, cam_by, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
     render_pan_camera(&rc, 0, 50);
+
+    clock_t t0 = clock();
+    for (int f = 0; f < 30; ++f) {
+        if (f > 0) render_pan_camera(&rc, -6, 3);
+        render_frame(&rc, &gs);
+    }
+    clock_t t1 = clock();
+    double avg_ms = ((double)(t1 - t0) * 1000.0 / (double)CLOCKS_PER_SEC) / 30.0;
+    double est_fps = (avg_ms > 0.01) ? (1000.0 / avg_ms) : 999.0;
+    printf("[PERF] 1600x900 30-frame SCROLL render avg: %.2f ms/frame (%.1f FPS)\n", avg_ms, est_fps);
+    /* Restore centered framing for screenshot */
+    render_center_camera_on(&rc, cam_bx, cam_by, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    render_pan_camera(&rc, 0, 50);
     render_frame(&rc, &gs);
+
     /* Composite HUD over world just like main.c does for texture overlay */
     for (int i = 0; i < 1600 * 900; ++i) {
         uint32_t h = hud[i];
         if ((h >> 24) > 0) fb[i] = h;
     }
-    render_save_bmp(&rc, "verify_bushwood_1600x900.bmp");
-    printf("[13] Saved verify_bushwood_1600x900.bmp (Funds=$%d, Happy=%d, Challenge=%d.%02d)\n",
+    render_save_bmp(&rc, "verify_bushwood_browse_1600x900.bmp");
+
+    /* Shooting Mode after clicking fairway target */
+    gs.shooting_mode = true;
+    gs.aim_planted = true;
+    render_frame(&rc, &gs);
+    for (int i = 0; i < 1600 * 900; ++i) {
+        uint32_t h = hud[i];
+        if ((h >> 24) > 0) fb[i] = h;
+    }
+    render_save_bmp(&rc, "verify_bushwood_shoot_1600x900.bmp");
+    printf("[13] Saved Browse & Shoot 1600x900 BMPs (Funds=$%d, Happy=%d, Challenge=%d.%02d)\n",
            gs.club_funds, gs.happiness_rating, gs.challenge_rating_x100 / 100, gs.challenge_rating_x100 % 100);
 
     /* 12c. La Playa (Burning Man Festival + Palms/Joshua) & Valkenvania at 1280x800 */

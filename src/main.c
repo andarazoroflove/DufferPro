@@ -31,12 +31,26 @@ static int s_zoom_level = 0;
 static bool s_l2_pressed = false;
 static bool s_r2_pressed = false;
 
-/* Camera panning state */
+/* Camera panning & smooth edge-scroll state */
 static bool s_rbutton_down = false;
+static int s_rmb_down_x = 0;
+static int s_rmb_down_y = 0;
 static int s_prev_mouse_x = 0;
 static int s_prev_mouse_y = 0;
 static bool s_lbutton_down = false;
-static bool s_free_cam = false;
+static bool s_free_cam = true;
+static bool s_mouse_has_moved = false;
+static float s_cam_fx = 0.0f;
+static float s_cam_fy = 0.0f;
+static float s_cam_vx = 0.0f;
+static float s_cam_vy = 0.0f;
+static bool s_cam_synced = false;
+
+static inline void sync_cam_float(void) {
+    s_cam_fx = (float)s_render_ctx.camera_x;
+    s_cam_fy = (float)s_render_ctx.camera_y;
+    s_cam_synced = true;
+}
 
 /* Dispatch procedural audio events immediately & keep theme ambience synced */
 static void dispatch_audio_events(void) {
@@ -97,7 +111,8 @@ static bool handle_common_hud_click(GolfState *gs, int mx, int my) {
             if (gs->has_tee) {
                 render_center_camera_on(&s_render_ctx, gs->tee_gx, gs->tee_gy, gs->grid[gs->tee_gx][gs->tee_gy].elevation);
                 render_pan_camera(&s_render_ctx, 0, 70);
-                s_free_cam = false;
+                sync_cam_float();
+                s_free_cam = true;
             }
             golf_audio_play_sfx(SFX_UI_CLICK);
             return true;
@@ -108,7 +123,8 @@ static bool handle_common_hud_click(GolfState *gs, int mx, int my) {
             if (gs->has_tee) {
                 render_center_camera_on(&s_render_ctx, gs->tee_gx, gs->tee_gy, gs->grid[gs->tee_gx][gs->tee_gy].elevation);
                 render_pan_camera(&s_render_ctx, 0, 70);
-                s_free_cam = false;
+                sync_cam_float();
+                s_free_cam = true;
             }
             golf_audio_play_sfx(AUDIO_EVT_GOPHER_CHUCKLE);
             return true;
@@ -116,6 +132,7 @@ static bool handle_common_hud_click(GolfState *gs, int mx, int my) {
         int btn_mode_x = s_fb_w - 274;
         if (mx >= btn_mode_x && mx <= btn_mode_x + 88) {
             golf_set_mode(gs, (gs->mode == MODE_PLAY) ? MODE_BUILD : MODE_PLAY);
+            s_free_cam = true;
             golf_audio_play_sfx(SFX_UI_CLICK);
             return true;
         }
@@ -218,6 +235,19 @@ static bool handle_build_ui_click(GolfState *gs, int mx, int my) {
 
 /* Handle bottom tool click & shot-shaping tabs in Play Mode */
 static bool handle_play_ui_click(GolfState *gs, int mx, int my) {
+    /* Browse Mode bottom panel when waiting for user to choose shot placement */
+    if (!gs->shooting_mode && gs->ball.state == BALL_IDLE) {
+        int btm_y = s_fb_h - 88;
+        if (my < btm_y || mx < 230) return false;
+        if (mx >= s_fb_w - 190 && mx <= s_fb_w - 14) {
+            gs->shooting_mode = true;
+            gs->aim_planted = true;
+            s_free_cam = false;
+            golf_audio_play_sfx(SFX_UI_CLICK);
+        }
+        return true;
+    }
+
     /* 5 Oval Shot-Shaping Tabs above Bottom Card */
     int tab_y = s_fb_h - 118;
     if (my >= tab_y && my <= tab_y + 26) {
@@ -242,8 +272,18 @@ static bool handle_play_ui_click(GolfState *gs, int mx, int my) {
         return true;
     }
 
+    /* Compact BROWSE cancel pill */
+    if (mx >= s_fb_w - 94 && mx <= s_fb_w - 10) {
+        gs->shooting_mode = false;
+        gs->aim_planted = false;
+        gs->swing.state = SWING_STATE_READY;
+        s_free_cam = true;
+        golf_audio_play_sfx(SFX_UI_CLICK);
+        return true;
+    }
+
     /* Giant Swing Gauge click */
-    if (mx >= 456 && mx <= s_fb_w - 10) {
+    if (mx >= 456 && mx < s_fb_w - 98) {
         s_free_cam = false;
         do_play_action();
         return true;
@@ -307,7 +347,8 @@ static void do_splash_confirm(void) {
         if (s_game_state.has_tee) {
             render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
             render_pan_camera(&s_render_ctx, 0, 70);
-            s_free_cam = false;
+            sync_cam_float();
+            s_free_cam = true;
         }
     } else {
         s_game_state.mode = MODE_SETUP;
@@ -323,7 +364,8 @@ static void do_setup_confirm(void) {
     if (s_game_state.has_tee) {
         render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
         render_pan_camera(&s_render_ctx, 0, 70);
-        s_free_cam = false;
+        sync_cam_float();
+        s_free_cam = true;
     }
 }
 
@@ -360,17 +402,25 @@ static void do_play_action(void) {
     }
     if (s_game_state.ball.state != BALL_IDLE) return;
 
+    if (!s_game_state.shooting_mode) {
+        s_game_state.shooting_mode = true;
+        s_game_state.aim_planted = false;
+        s_free_cam = false;
+        golf_audio_play_sfx(SFX_UI_CLICK);
+        return;
+    }
+
     if (!s_game_state.aim_planted) {
-        /* Game Boy Aim Flow 1: Plant flag to lock aim target */
+        /* Lock aim target & return camera to golfer */
         s_game_state.aim_planted = true;
-        golf_audio_play_sfx(AUDIO_EVT_BUILD_PLACE); /* Confirmation chime */
+        golf_audio_play_sfx(AUDIO_EVT_BUILD_PLACE);
         golf_set_banner(&s_game_state, "AIM LOCKED! PRESS [A] TO SWING", 90);
 
-        /* Pop camera back to golfer / ball for shot */
         s_free_cam = false;
         render_center_camera_on(&s_render_ctx, FROM_FIXED(s_game_state.ball.x), FROM_FIXED(s_game_state.ball.y), FROM_FIXED(s_game_state.ball.ground_z));
+        sync_cam_float();
     } else {
-        /* Game Boy Aim Flow 2: 3-Click Swing Gauge */
+        /* 3-Click Swing Gauge */
         s_free_cam = false;
         golf_swing_click(&s_game_state);
         dispatch_audio_events();
@@ -381,15 +431,18 @@ static void do_play_cancel(void) {
     if (s_game_state.swing.state != SWING_STATE_READY) {
         s_game_state.swing.state = SWING_STATE_READY;
     } else if (s_game_state.aim_planted) {
-        /* Unplant flag and return camera to reticle to adjust aim */
         s_game_state.aim_planted = false;
-        golf_audio_play_sfx(AUDIO_EVT_BALL_BOUNCE);
-        s_free_cam = false;
-        fixed gz_aim = golf_get_ground_z_fixed(&s_game_state, s_game_state.aim_target_x, s_game_state.aim_target_y);
-        render_center_camera_on(&s_render_ctx, FROM_FIXED(s_game_state.aim_target_x), FROM_FIXED(s_game_state.aim_target_y), FROM_FIXED(gz_aim));
+        s_game_state.shooting_mode = false;
+        golf_audio_play_sfx(SFX_UI_CLICK);
+        s_free_cam = true;
+    } else if (s_game_state.shooting_mode) {
+        s_game_state.shooting_mode = false;
+        s_free_cam = true;
+        golf_audio_play_sfx(SFX_UI_CLICK);
     } else {
         s_free_cam = false;
         render_center_camera_on(&s_render_ctx, FROM_FIXED(s_game_state.ball.x), FROM_FIXED(s_game_state.ball.y), FROM_FIXED(s_game_state.ball.ground_z));
+        sync_cam_float();
     }
 }
 
@@ -743,12 +796,14 @@ int main(int argc, char *argv[]) {
         SDL_SetWindowMinimumSize(window, 800, 600);
     }
 
+    bool vsync_ok = true;
     SDL_Renderer *renderer = SDL_CreateRenderer(
         window,
         -1,
         SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
     );
     if (!renderer) {
+        vsync_ok = false;
         renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     }
 
@@ -792,10 +847,12 @@ int main(int argc, char *argv[]) {
         render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
         render_pan_camera(&s_render_ctx, 0, 70);
     }
+    sync_cam_float();
 
     bool running = true;
     SDL_Event event;
-    uint32_t last_time = SDL_GetTicks();
+    uint64_t perf_freq = SDL_GetPerformanceFrequency();
+    uint64_t prev_perf = SDL_GetPerformanceCounter();
 
     while (running) {
         while (SDL_PollEvent(&event)) {
@@ -1122,7 +1179,15 @@ int main(int argc, char *argv[]) {
                     }
                     switch (event.key.keysym.sym) {
                         case SDLK_ESCAPE:
-                            running = false;
+                            if (s_game_state.mode == MODE_PLAY && s_game_state.shooting_mode) {
+                                s_game_state.shooting_mode = false;
+                                s_game_state.aim_planted = false;
+                                s_game_state.swing.state = SWING_STATE_READY;
+                                s_free_cam = true;
+                                golf_audio_play_sfx(SFX_UI_CLICK);
+                            } else {
+                                running = false;
+                            }
                             break;
 
                         case SDLK_TAB:
@@ -1317,15 +1382,17 @@ int main(int argc, char *argv[]) {
                     {
                         int mx = event.motion.x;
                         int my = event.motion.y;
+                        if (mx > 0 || my > 0) s_mouse_has_moved = true;
 
                         s_render_ctx.mouse_sx = mx;
                         s_render_ctx.mouse_sy = my;
 
-                        /* Right button drag pans camera */
+                        /* Right button drag pans camera smoothly */
                         if (s_rbutton_down) {
                             int dx = mx - s_prev_mouse_x;
                             int dy = my - s_prev_mouse_y;
                             render_pan_camera(&s_render_ctx, dx, dy);
+                            sync_cam_float();
                             s_free_cam = true;
                         }
 
@@ -1338,8 +1405,8 @@ int main(int argc, char *argv[]) {
                             int src_w = (s_zoom_level == 1) ? (s_fb_w * 74) / 100 : (s_fb_w * 57) / 100;
                             int src_h = (s_zoom_level == 1) ? (s_fb_h * 74) / 100 : (s_fb_h * 57) / 100;
                             int focus_sx = s_fb_w / 2, focus_sy = s_fb_h / 2;
-                            if (s_game_state.mode == MODE_PLAY) {
-                                if (!s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
+                            if (s_game_state.mode == MODE_PLAY && !s_free_cam) {
+                                if (s_game_state.shooting_mode && !s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
                                     fixed gz_aim = golf_get_ground_z_fixed(&s_game_state, s_game_state.aim_target_x, s_game_state.aim_target_y);
                                     world_to_screen_fixed(s_game_state.aim_target_x, s_game_state.aim_target_y, gz_aim, s_render_ctx.camera_x, s_render_ctx.camera_y, &focus_sx, &focus_sy);
                                 } else {
@@ -1471,10 +1538,13 @@ int main(int argc, char *argv[]) {
                     }
                     if (event.button.button == SDL_BUTTON_RIGHT) {
                         s_rbutton_down = true;
+                        s_rmb_down_x = event.button.x;
+                        s_rmb_down_y = event.button.y;
                         s_prev_mouse_x = event.button.x;
                         s_prev_mouse_y = event.button.y;
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         s_lbutton_down = true;
+                        s_mouse_has_moved = true;
                         int mx = event.button.x;
                         int my = event.button.y;
 
@@ -1494,8 +1564,8 @@ int main(int argc, char *argv[]) {
                                 int src_w = (s_zoom_level == 1) ? (s_fb_w * 74) / 100 : (s_fb_w * 57) / 100;
                                 int src_h = (s_zoom_level == 1) ? (s_fb_h * 74) / 100 : (s_fb_h * 57) / 100;
                                 int focus_sx = s_fb_w / 2, focus_sy = s_fb_h / 2;
-                                if (s_game_state.mode == MODE_PLAY) {
-                                    if (!s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
+                                if (s_game_state.mode == MODE_PLAY && !s_free_cam) {
+                                    if (s_game_state.shooting_mode && !s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
                                         fixed gz_aim = golf_get_ground_z_fixed(&s_game_state, s_game_state.aim_target_x, s_game_state.aim_target_y);
                                         world_to_screen_fixed(s_game_state.aim_target_x, s_game_state.aim_target_y, gz_aim, s_render_ctx.camera_x, s_render_ctx.camera_y, &focus_sx, &focus_sy);
                                     } else {
@@ -1543,13 +1613,20 @@ int main(int argc, char *argv[]) {
                                 } else if (s_game_state.golfer.state == GOLFER_STATE_WALKING || s_game_state.golfer.state == GOLFER_STATE_JUMPING) {
                                     s_free_cam = false;
                                     golf_golfer_arrive_at_ball(&s_game_state);
+                                    s_free_cam = true;
                                     dispatch_audio_events();
-                                } else if (s_game_state.swing.state == SWING_STATE_READY) {
+                                } else if (s_game_state.ball.state == BALL_IDLE && s_game_state.swing.state == SWING_STATE_READY) {
                                     fixed target_fx, target_fy;
                                     if (screen_to_world_fixed(&s_game_state, wmx, wmy, s_render_ctx.camera_x, s_render_ctx.camera_y, &target_fx, &target_fy)) {
-                                        s_game_state.aim_planted = false;
+                                        bool entering = !s_game_state.shooting_mode;
+                                        s_game_state.shooting_mode = true;
+                                        s_game_state.aim_planted = true;
+                                        s_free_cam = false;
                                         golf_set_aim_target(&s_game_state, target_fx, target_fy);
-                                        golf_audio_play_sfx(AUDIO_EVT_BALL_BOUNCE);
+                                        golf_audio_play_sfx(entering ? AUDIO_EVT_BUILD_PLACE : AUDIO_EVT_BALL_BOUNCE);
+                                        if (entering) {
+                                            golf_set_banner(&s_game_state, "SHOT TARGETED - CLICK SWING BAR TO HIT OR RIGHT-CLICK TO BROWSE", 95);
+                                        }
                                     }
                                 } else {
                                     s_free_cam = false;
@@ -1564,6 +1641,15 @@ int main(int argc, char *argv[]) {
                 case SDL_MOUSEBUTTONUP:
                     if (event.button.button == SDL_BUTTON_RIGHT) {
                         s_rbutton_down = false;
+                        if (s_game_state.mode == MODE_PLAY && s_game_state.shooting_mode &&
+                            s_game_state.swing.state == SWING_STATE_READY &&
+                            abs(event.button.x - s_rmb_down_x) < 5 &&
+                            abs(event.button.y - s_rmb_down_y) < 5) {
+                            s_game_state.shooting_mode = false;
+                            s_game_state.aim_planted = false;
+                            s_free_cam = true;
+                            golf_audio_play_sfx(SFX_UI_CLICK);
+                        }
                     } else if (event.button.button == SDL_BUTTON_LEFT) {
                         s_lbutton_down = false;
                     }
@@ -1571,18 +1657,31 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* (Edge scrolling removed to prevent phantom camera drift on handhelds & platforms without physical mouse) */
+        /* High-precision delta time for silky smooth 60+ FPS scrolling */
+        uint64_t now_perf = SDL_GetPerformanceCounter();
+        float dt = (perf_freq > 0) ? (float)(now_perf - prev_perf) / (float)perf_freq : (1.0f / 60.0f);
+        prev_perf = now_perf;
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.05f) dt = 0.05f;
+        if (!s_cam_synced) sync_cam_float();
 
-        /* Per-frame 60 FPS analog stick update (smooth 360-degree aiming / building) */
+        /* Per-frame analog stick update (smooth 360-degree aiming / building) */
         update_analog_sticks();
 
         /* Simulation Tick */
+        bool was_in_action = (s_game_state.ball.state != BALL_IDLE ||
+                              s_game_state.golfer.state == GOLFER_STATE_WALKING ||
+                              s_game_state.golfer.state == GOLFER_STATE_JUMPING);
         golf_tick(&s_game_state);
+        if (was_in_action && s_game_state.ball.state == BALL_IDLE &&
+            s_game_state.golfer.state == GOLFER_STATE_READY && !s_game_state.shooting_mode) {
+            s_free_cam = true;
+        }
 
         /* Audio SFX Dispatch */
         dispatch_audio_events();
 
-        /* Audio Ambient Soundscape (Wind + Water + Clubhouse Proximity) */
+        /* Audio Ambient Soundscape (Wind + Water + Clubhouse + Festival Proximity) */
         if (s_game_state.mode == MODE_PLAY || s_game_state.mode == MODE_BUILD) {
             fixed ear_x = (s_game_state.golfer.state == GOLFER_STATE_WALKING) ? s_game_state.golfer.x : s_game_state.ball.x;
             fixed ear_y = (s_game_state.golfer.state == GOLFER_STATE_WALKING) ? s_game_state.golfer.y : s_game_state.ball.y;
@@ -1595,7 +1694,8 @@ int main(int argc, char *argv[]) {
             golf_audio_update_ambient_pro(0, 0, 0);
         }
 
-        /* Camera Tracking in Play Mode */
+        /* Camera Tracking in Play Mode (only locks during active shot / ball flight / walking / aiming focus) */
+        bool tracking_locked = false;
         if (s_game_state.mode == MODE_PLAY) {
             bool in_action = (s_game_state.ball.state == BALL_IN_FLIGHT ||
                               s_game_state.ball.state == BALL_ROLLING ||
@@ -1607,13 +1707,14 @@ int main(int argc, char *argv[]) {
             }
 
             if (!s_free_cam) {
+                tracking_locked = true;
                 fixed focus_x, focus_y, focus_gz;
                 if (s_game_state.golfer.state == GOLFER_STATE_WALKING || s_game_state.golfer.state == GOLFER_STATE_JUMPING) {
                     focus_x = s_game_state.golfer.x;
                     focus_y = s_game_state.golfer.y;
                     focus_gz = (s_game_state.golfer.current_z > 0) ? s_game_state.golfer.current_z : golf_get_ground_z_fixed(&s_game_state, focus_x, focus_y);
                     if (focus_gz < TO_FIXED(HEIGHT_STEP_PX)) focus_gz = TO_FIXED(HEIGHT_STEP_PX);
-                } else if (!s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
+                } else if (s_game_state.shooting_mode && !s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
                     focus_x = s_game_state.aim_target_x;
                     focus_y = s_game_state.aim_target_y;
                     focus_gz = golf_get_ground_z_fixed(&s_game_state, focus_x, focus_y);
@@ -1629,17 +1730,76 @@ int main(int argc, char *argv[]) {
                 int32_t desired_cam_x = s_fb_w / 2 - target_sx;
                 int32_t desired_cam_y = s_fb_h / 2 - target_sy;
 
-                int smooth_factor = in_action ? 4 : 6;
-                s_render_ctx.camera_x += (desired_cam_x - s_render_ctx.camera_x) / smooth_factor;
-                s_render_ctx.camera_y += (desired_cam_y - s_render_ctx.camera_y) / smooth_factor;
+                float track_rate = in_action ? 13.0f : 9.0f;
+                float lerp_k = 1.0f - expf(-track_rate * dt);
+                s_cam_fx += ((float)desired_cam_x - s_cam_fx) * lerp_k;
+                s_cam_fy += ((float)desired_cam_y - s_cam_fy) * lerp_k;
+                s_render_ctx.camera_x = (int32_t)lroundf(s_cam_fx);
+                s_render_ctx.camera_y = (int32_t)lroundf(s_cam_fy);
+                s_cam_vx = 0.0f;
+                s_cam_vy = 0.0f;
+            }
+        }
+
+        /* SimGolf Smooth Desktop Mouse Edge-Scrolling + Held WASD Browse Pan */
+        if (!tracking_locked && (s_game_state.mode == MODE_PLAY || s_game_state.mode == MODE_BUILD)) {
+            float target_vx = 0.0f;
+            float target_vy = 0.0f;
+            float zoom_scale = (s_zoom_level == 1) ? 0.78f : ((s_zoom_level == 2) ? 0.60f : 1.0f);
+            float max_spd = 820.0f * zoom_scale;
+
+            if (!s_is_handheld && s_mouse_has_moved && !s_rbutton_down &&
+                (SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_FOCUS)) {
+                int mx_now = 0, my_now = 0;
+                SDL_GetMouseState(&mx_now, &my_now);
+                const int EDGE_PX = 34;
+                if (mx_now >= 0 && mx_now < s_fb_w && my_now >= 0 && my_now < s_fb_h) {
+                    if (mx_now < EDGE_PX) {
+                        float t = (float)(EDGE_PX - mx_now) / (float)EDGE_PX;
+                        target_vx += max_spd * (0.25f + 0.75f * t * t);
+                    } else if (mx_now > s_fb_w - 1 - EDGE_PX) {
+                        float t = (float)(mx_now - (s_fb_w - 1 - EDGE_PX)) / (float)EDGE_PX;
+                        target_vx -= max_spd * (0.25f + 0.75f * t * t);
+                    }
+                    if (my_now < EDGE_PX) {
+                        float t = (float)(EDGE_PX - my_now) / (float)EDGE_PX;
+                        target_vy += max_spd * (0.25f + 0.75f * t * t);
+                    } else if (my_now > s_fb_h - 1 - EDGE_PX) {
+                        float t = (float)(my_now - (s_fb_h - 1 - EDGE_PX)) / (float)EDGE_PX;
+                        target_vy -= max_spd * (0.25f + 0.75f * t * t);
+                    }
+                }
+            }
+
+            if (!s_is_handheld) {
+                const Uint8 *kst = SDL_GetKeyboardState(NULL);
+                if (kst[SDL_SCANCODE_A]) target_vx += max_spd * 0.85f;
+                if (kst[SDL_SCANCODE_D]) target_vx -= max_spd * 0.85f;
+                if (kst[SDL_SCANCODE_W]) target_vy += max_spd * 0.85f;
+                if (kst[SDL_SCANCODE_S]) target_vy -= max_spd * 0.85f;
+            }
+
+            float accel = 1.0f - expf(-16.0f * dt);
+            s_cam_vx += (target_vx - s_cam_vx) * accel;
+            s_cam_vy += (target_vy - s_cam_vy) * accel;
+            if (fabsf(s_cam_vx) > 2.5f || fabsf(s_cam_vy) > 2.5f) {
+                s_cam_fx += s_cam_vx * dt;
+                s_cam_fy += s_cam_vy * dt;
+                if (s_cam_fx < -2200.0f) s_cam_fx = -2200.0f;
+                if (s_cam_fx > 2600.0f)  s_cam_fx = 2600.0f;
+                if (s_cam_fy < -1800.0f) s_cam_fy = -1800.0f;
+                if (s_cam_fy > 900.0f)   s_cam_fy = 900.0f;
+                s_render_ctx.camera_x = (int32_t)lroundf(s_cam_fx);
+                s_render_ctx.camera_y = (int32_t)lroundf(s_cam_fy);
+                s_free_cam = true;
             }
         }
 
         /* Clamp camera to keep course bounded */
-        if (s_render_ctx.camera_x < -2200) s_render_ctx.camera_x = -2200;
-        if (s_render_ctx.camera_x > 2600)  s_render_ctx.camera_x = 2600;
-        if (s_render_ctx.camera_y < -1800) s_render_ctx.camera_y = -1800;
-        if (s_render_ctx.camera_y > 900)   s_render_ctx.camera_y = 900;
+        if (s_render_ctx.camera_x < -2200) { s_render_ctx.camera_x = -2200; s_cam_fx = -2200.0f; }
+        if (s_render_ctx.camera_x > 2600)  { s_render_ctx.camera_x = 2600;  s_cam_fx = 2600.0f; }
+        if (s_render_ctx.camera_y < -1800) { s_render_ctx.camera_y = -1800; s_cam_fy = -1800.0f; }
+        if (s_render_ctx.camera_y > 900)   { s_render_ctx.camera_y = 900;   s_cam_fy = 900.0f; }
 
         /* Render Frame */
         render_frame(&s_render_ctx, &s_game_state);
@@ -1689,8 +1849,8 @@ int main(int argc, char *argv[]) {
             int src_w = (s_zoom_level == 1) ? (s_fb_w * 74) / 100 : (s_fb_w * 57) / 100;
             int src_h = (s_zoom_level == 1) ? (s_fb_h * 74) / 100 : (s_fb_h * 57) / 100;
             int focus_sx = s_fb_w / 2, focus_sy = s_fb_h / 2;
-            if (s_game_state.mode == MODE_PLAY) {
-                if (!s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
+            if (s_game_state.mode == MODE_PLAY && !s_free_cam) {
+                if (s_game_state.shooting_mode && !s_game_state.aim_planted && s_game_state.ball.state == BALL_IDLE) {
                     fixed gz_aim = golf_get_ground_z_fixed(&s_game_state, s_game_state.aim_target_x, s_game_state.aim_target_y);
                     world_to_screen_fixed(s_game_state.aim_target_x, s_game_state.aim_target_y, gz_aim, s_render_ctx.camera_x, s_render_ctx.camera_y, &focus_sx, &focus_sy);
                 } else {
@@ -1720,13 +1880,14 @@ int main(int argc, char *argv[]) {
         SDL_RenderCopy(renderer, hud_texture, NULL, NULL);
         SDL_RenderPresent(renderer);
 
-        /* Frame Rate Limiting */
-        uint32_t current_time = SDL_GetTicks();
-        uint32_t elapsed = current_time - last_time;
-        if (elapsed < 12) {
-            SDL_Delay(1);
+        /* Present VSync drives frame cadence on hardware; only fallback software renderer sleeps */
+        if (!vsync_ok) {
+            uint64_t end_perf = SDL_GetPerformanceCounter();
+            double ms = (perf_freq > 0) ? ((double)(end_perf - now_perf) * 1000.0 / (double)perf_freq) : 0.0;
+            if (ms < 15.0) {
+                SDL_Delay((Uint32)(15.5 - ms));
+            }
         }
-        last_time = current_time;
     }
 
     /* Cleanup */

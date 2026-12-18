@@ -5,37 +5,157 @@ from PIL import Image, ImageDraw
 ARTIFACT_DIR = r"C:\Users\adam\.gemini\antigravity\brain\1c635384-03d5-4087-b256-c838f707f215"
 OUT_PNG_DIR = r"c:\Users\adam\code\Duffer\assets\sprites"
 OUT_HEADER = r"c:\Users\adam\code\Duffer\src\sim_sprites.h"
+OUT_SOURCE = r"c:\Users\adam\code\Duffer\src\sim_sprites.c"
 
 SPRITE_SPECS = [
-    ("SIM_SPR_CLUBHOUSE",  "clubhouse_bushwood_1797521844196.jpg", "clubhouse_bushwood.png", 148, 140, 0.50, 0.86),
-    ("SIM_SPR_SNACK_SHACK","snack_shack_1797521843386.jpg",        "snack_shack.png",        82,  76,  0.52, 0.82),
-    ("SIM_SPR_LIGHTHOUSE", "lighthouse_sprite_1797521851770.jpg",  "lighthouse.png",         104, 118, 0.48, 0.82),
-    ("SIM_SPR_TV_TOWER",   "tv_tower_1797521849352.jpg",           "tv_tower.png",           72,  118, 0.50, 0.91),
-    ("SIM_SPR_PINE",       "tree_pine_iso_1797521878467.jpg",      "tree_pine.png",          60,  86,  0.50, 0.94),
-    ("SIM_SPR_OAK",        "tree_oak_1797521860364.jpg",           "tree_oak.png",           74,  78,  0.50, 0.92),
-    ("SIM_SPR_FLOWERING",  "tree_flowering_1797521860664.jpg",     "tree_flowering.png",     68,  74,  0.50, 0.92),
-    ("SIM_SPR_BRIDGE",     "bridge_wood_1797521863699.jpg",        "bridge_wood.png",        78,  52,  0.50, 0.65),
-    ("SIM_SPR_CASTLE",         "castle_nocturnal_1797521858678.jpg",                  "castle_nocturnal.png",   156, 146, 0.50, 0.86),
-    ("SIM_SPR_CACTUS",         "cactus_saguaro_1797521861883.jpg",                    "cactus_saguaro.png",     48,  72,  0.50, 0.95),
-    ("SIM_SPR_DESERT_PALM",    "desert_fan_palm_sprite_iso_1797613355025.jpg",        "desert_palm.png",        74,  94,  0.50, 0.94),
-    ("SIM_SPR_JOSHUA_TREE",    "joshua_tree_isometric_sprite_v2_1797613458844.jpg",   "joshua_tree.png",        62,  82,  0.50, 0.94),
-    ("SIM_SPR_DESERT_ROCK",    "desert_sandstone_boulder_sprite_1797613442368.jpg",   "desert_rock.png",        54,  44,  0.50, 0.82),
-    ("SIM_SPR_DESERT_BUSH",    "desert_agave_sagebrush_sprite_1797613463487.jpg",     "desert_bush.png",        42,  32,  0.50, 0.85),
-    ("SIM_SPR_BURNING_MAN",    "burning_man_effigy_sprite_hex_1797613387182.jpg",     "burning_man.png",        136, 154, 0.50, 0.88),
-    ("SIM_SPR_FESTIVAL_TENT",  "burning_man_dj_dome_sprite_1797613340775.jpg",        "festival_tent.png",      102, 86,  0.50, 0.84),
-    ("SIM_SPR_VALK_DEAD_TREE", "spooky_gnarled_dead_oak_simgolf_v3_1797613487593.jpg","valk_dead_tree.png",     72,  88,  0.50, 0.93),
-    ("SIM_SPR_VALK_AUTUMN",    "haunted_autumn_maple_tree_v3_1797613497792.jpg",      "valk_autumn_tree.png",   76,  86,  0.50, 0.92),
-    ("SIM_SPR_VALK_TOMBSTONE", "valkenvania_graveyard_cluster_sprite_1797613453494.jpg","valk_tombstone.png",   52,  46,  0.50, 0.84),
-    ("SIM_SPR_VALK_BUSH",      "valkenvania_thorn_bramble_bush_iso_1797613365344.jpg","valk_bush.png",          42,  32,  0.50, 0.85),
-    ("SIM_SPR_CADDY_SHACK",    "caddy_shack_iso_1797613340428.jpg",                   "caddy_shack.png",        104, 94,  0.50, 0.84),
-    ("SIM_SPR_GUMBALL_UP",     "gumball_machine_isometric_sprite_1797613344119.jpg",  "gumball_up.png",         24,  34,  0.50, 0.92),
-    ("SIM_SPR_GUMBALL_DOWN",   "knocked_over_gumball_machine_sprite_1797613339020.jpg","gumball_down.png",      34,  24,  0.50, 0.85),
-    ("SIM_SPR_GOLF_CART",      "golf_cart_sprite_3d_1797613361071.jpg",               "golf_cart.png",          58,  48,  0.50, 0.82),
-    ("SIM_SPR_FOUNTAIN",       "simgolf_fountain_basin_1797613341588.jpg",            "fountain.png",           72,  54,  0.50, 0.78),
-    ("SIM_SPR_BUSH_LUSH",      "azalea_shrub_cluster_sprite_1797613454708.jpg",       "bush_lush.png",          40,  30,  0.50, 0.85),
-    ("SIM_SPR_FLOWERS",        "simgolf_wildflower_garden_bed_1797613342716.jpg",     "flowers_bed.png",        46,  30,  0.50, 0.82),
-    ("SIM_SPR_ROCK_GRANITE",   "mossy_granite_boulder_cluster_1797613348057.jpg",     "rock_granite.png",       48,  38,  0.50, 0.82),
-    ("SIM_SPR_BENCH",          "park_bench_sprite_1797613451678.jpg",                 "park_bench.png",         42,  32,  0.50, 0.82),
+    # 10 Hero Landmarks & Unique Structures
+    ("SIM_SPR_CLUBHOUSE",   "clubhouse_bushwood_1797521844196.jpg",                "clubhouse_bushwood.png", 148, 140, 0.50, 0.86),
+    ("SIM_SPR_SNACK_SHACK", "snack_shack_1797521843386.jpg",                       "snack_shack.png",        82,  76,  0.52, 0.82),
+    ("SIM_SPR_LIGHTHOUSE",  "lighthouse_sprite_1797521851770.jpg",                 "lighthouse.png",         104, 118, 0.48, 0.82),
+    ("SIM_SPR_TV_TOWER",    "tv_tower_1797521849352.jpg",                          "tv_tower.png",           72,  118, 0.50, 0.91),
+    ("SIM_SPR_BRIDGE",      "bridge_wood_1797521863699.jpg",                       "bridge_wood.png",        78,  52,  0.50, 0.65),
+    ("SIM_SPR_CASTLE",      "castle_nocturnal_1797521858678.jpg",                  "castle_nocturnal.png",   156, 146, 0.50, 0.86),
+    ("SIM_SPR_BURNING_MAN", "burning_man_effigy_sprite_hex_1797613387182.jpg",     "burning_man.png",        136, 154, 0.50, 0.88),
+    ("SIM_SPR_CADDY_SHACK", "caddy_shack_iso_1797613340428.jpg",                   "caddy_shack.png",        104, 94,  0.50, 0.84),
+    ("SIM_SPR_GUMBALL_UP",  "gumball_machine_isometric_sprite_1797613344119.jpg",  "gumball_up.png",         24,  34,  0.50, 0.92),
+    ("SIM_SPR_GUMBALL_DOWN","knocked_over_gumball_machine_sprite_1797613339020.jpg","gumball_down.png",      34,  24,  0.50, 0.85),
+
+    # 19 Repeatable Scenery / Prop Families x 4 Distinct Variants (0..3) = 76 Sprites
+    # Bushwood Evergreens
+    ("SIM_SPR_PINE_0",      "tree_pine_iso_1797521878467.jpg",                     "tree_pine.png",          60,  86,  0.50, 0.94),
+    ("SIM_SPR_PINE_1",      "douglas_fir_sprite_iso_1797621496987.jpg",            "tree_pine_1.png",        62,  88,  0.50, 0.94),
+    ("SIM_SPR_PINE_2",      "scotch_pine_twin_isometric_sprite_1797621518206.jpg", "tree_pine_2.png",        64,  86,  0.50, 0.94),
+    ("SIM_SPR_PINE_3",      "simgolf_coastal_pine_sprite_1797621529574.jpg",       "tree_pine_3.png",        62,  88,  0.50, 0.94),
+
+    # Bushwood Hardwoods
+    ("SIM_SPR_OAK_0",       "tree_oak_1797521860364.jpg",                          "tree_oak.png",           74,  78,  0.50, 0.92),
+    ("SIM_SPR_OAK_1",       "simgolf_sugar_maple_sprite_1797621475988.jpg",        "tree_oak_1.png",         74,  80,  0.50, 0.92),
+    ("SIM_SPR_OAK_2",       "weeping_willow_sprite_1797621530577.jpg",             "tree_oak_2.png",         76,  80,  0.50, 0.92),
+    ("SIM_SPR_OAK_3",       "paper_birch_cluster_sprite_1797621487845.jpg",        "tree_oak_3.png",         72,  82,  0.50, 0.92),
+
+    # Flowering Specimen Trees
+    ("SIM_SPR_FLOWERING_0", "tree_flowering_1797521860664.jpg",                    "tree_flowering.png",     68,  74,  0.50, 0.92),
+    ("SIM_SPR_FLOWERING_1", "southern_white_magnolia_sprite_1797621494259.jpg",    "tree_flowering_1.png",   70,  76,  0.50, 0.92),
+    ("SIM_SPR_FLOWERING_2", "laburnum_tree_sprite_iso_1797621562322.jpg",          "tree_flowering_2.png",   70,  76,  0.50, 0.92),
+    ("SIM_SPR_FLOWERING_3", "simgolf_redbud_crabapple_sprite_v2_1797621505267.jpg","tree_flowering_3.png",   70,  76,  0.50, 0.92),
+
+    # Lush Bushes
+    ("SIM_SPR_BUSH_LUSH_0", "azalea_shrub_cluster_sprite_1797613454708.jpg",       "bush_lush.png",          40,  30,  0.50, 0.85),
+    ("SIM_SPR_BUSH_LUSH_1", "simgolf_boxwood_topiary_sprite_1797621529348.jpg",    "bush_lush_1.png",        42,  32,  0.50, 0.85),
+    ("SIM_SPR_BUSH_LUSH_2", "hydrangea_shrub_sprite_v2_1797621572121.jpg",         "bush_lush_2.png",        42,  32,  0.50, 0.85),
+    ("SIM_SPR_BUSH_LUSH_3", "simgolf_fern_holly_thicket_1797621491009.jpg",        "bush_lush_3.png",        42,  32,  0.50, 0.85),
+
+    # Granite / Woodland Rocks
+    ("SIM_SPR_ROCK_GRANITE_0","mossy_granite_boulder_cluster_1797613348057.jpg",   "rock_granite.png",       48,  38,  0.50, 0.82),
+    ("SIM_SPR_ROCK_GRANITE_1","simgolf_granite_rock_outcrop_1797621545329.jpg",    "rock_granite_1.png",     50,  40,  0.50, 0.82),
+    ("SIM_SPR_ROCK_GRANITE_2","mossy_creek_cobblestones_simgolf_v2_1797621571202.jpg","rock_granite_2.png",  48,  36,  0.50, 0.82),
+    ("SIM_SPR_ROCK_GRANITE_3","alpine_boulder_fern_sprite_1797621491975.jpg",      "rock_granite_3.png",     50,  40,  0.50, 0.82),
+
+    # Ornamental Flower Beds
+    ("SIM_SPR_FLOWERS_0",   "simgolf_wildflower_garden_bed_1797613342716.jpg",     "flowers_bed.png",        46,  30,  0.50, 0.82),
+    ("SIM_SPR_FLOWERS_1",   "tulip_garden_bed_sprite_1797621548104.jpg",           "flowers_bed_1.png",      46,  30,  0.50, 0.82),
+    ("SIM_SPR_FLOWERS_2",   "simgolf_lavender_marigold_sprite_1797621567759.jpg",  "flowers_bed_2.png",      46,  30,  0.50, 0.82),
+    ("SIM_SPR_FLOWERS_3",   "simgolf_wildflower_clump_v2_1797621593337.jpg",       "flowers_bed_3.png",      46,  32,  0.50, 0.82),
+
+    # Park Benches
+    ("SIM_SPR_BENCH_0",     "park_bench_sprite_1797613451678.jpg",                 "park_bench.png",         42,  32,  0.50, 0.82),
+    ("SIM_SPR_BENCH_1",     "simgolf_stone_bench_se_1797621568410.jpg",            "park_bench_1.png",       44,  34,  0.50, 0.82),
+    ("SIM_SPR_BENCH_2",     "simgolf_bench_sprite_1797621573001.jpg",              "park_bench_2.png",       44,  34,  0.50, 0.82),
+    ("SIM_SPR_BENCH_3",     "park_bench_sprite_sw_1797621633792.jpg",              "park_bench_3.png",       44,  34,  0.50, 0.82),
+
+    # Luxury Golf Carts
+    ("SIM_SPR_GOLF_CART_0", "golf_cart_sprite_3d_1797613361071.jpg",               "golf_cart.png",          58,  48,  0.50, 0.82),
+    ("SIM_SPR_GOLF_CART_1", "golf_cart_sprite_sw_1797621636265.jpg",               "golf_cart_1.png",        58,  48,  0.50, 0.82),
+    ("SIM_SPR_GOLF_CART_2", "vip_golf_cart_se_sprite_1797621635236.jpg",           "golf_cart_2.png",        60,  50,  0.50, 0.82),
+    ("SIM_SPR_GOLF_CART_3", "desert_resort_golf_cart_sprite_1797621632434.jpg",    "golf_cart_3.png",        60,  50,  0.50, 0.82),
+
+    # Fountains
+    ("SIM_SPR_FOUNTAIN_0",  "simgolf_fountain_basin_1797613341588.jpg",            "fountain.png",           72,  54,  0.50, 0.78),
+    ("SIM_SPR_FOUNTAIN_1",  "simgolf_lion_fountain_sprite_1797621635168.jpg",      "fountain_1.png",         74,  58,  0.50, 0.80),
+    ("SIM_SPR_FOUNTAIN_2",  "simgolf_boulder_waterfall_pond_sprite_1797621671209.jpg","fountain_2.png",      76,  60,  0.50, 0.80),
+    ("SIM_SPR_FOUNTAIN_3",  "simgolf_victorian_fountain_sprite_1797621671787.jpg", "fountain_3.png",         74,  66,  0.50, 0.82),
+
+    # La Playa Desert Cacti
+    ("SIM_SPR_CACTUS_0",    "cactus_saguaro_1797521861883.jpg",                    "cactus_saguaro.png",     48,  72,  0.50, 0.95),
+    ("SIM_SPR_CACTUS_1",    "saguaro_cactus_sprite_1797621674360.jpg",             "cactus_1.png",           52,  76,  0.50, 0.95),
+    ("SIM_SPR_CACTUS_2",    "simgolf_cactus_cluster_1797621680190.jpg",            "cactus_2.png",           50,  56,  0.50, 0.90),
+    ("SIM_SPR_CACTUS_3",    "organ_pipe_ocotillo_sprite_1797621675240.jpg",        "cactus_3.png",           54,  74,  0.50, 0.94),
+
+    # Desert / Oasis Fan Palms
+    ("SIM_SPR_DESERT_PALM_0","desert_fan_palm_sprite_iso_1797613355025.jpg",       "desert_palm.png",        74,  94,  0.50, 0.94),
+    ("SIM_SPR_DESERT_PALM_1","oasis_palm_trees_sprite_1797621726538.jpg",          "desert_palm_1.png",      78,  96,  0.50, 0.94),
+    ("SIM_SPR_DESERT_PALM_2","date_palm_simgolf_sprite_1797621734519.jpg",         "desert_palm_2.png",      74,  94,  0.50, 0.94),
+    ("SIM_SPR_DESERT_PALM_3","simgolf_mexican_fan_palm_cluster_1797621738417.jpg", "desert_palm_3.png",      78,  96,  0.50, 0.94),
+
+    # Mojave Joshua Trees
+    ("SIM_SPR_JOSHUA_TREE_0","joshua_tree_isometric_sprite_v2_1797613458844.jpg",  "joshua_tree.png",        62,  82,  0.50, 0.94),
+    ("SIM_SPR_JOSHUA_TREE_1","simgolf_joshua_tree_sprite_1797621729385.jpg",       "joshua_tree_1.png",      66,  84,  0.50, 0.94),
+    ("SIM_SPR_JOSHUA_TREE_2","simgolf_yucca_joshua_trees_1797621729334.jpg",       "joshua_tree_2.png",      64,  82,  0.50, 0.94),
+    ("SIM_SPR_JOSHUA_TREE_3","joshua_tree_simgolf_sprite_1797621736656.jpg",       "joshua_tree_3.png",      66,  86,  0.50, 0.94),
+
+    # Desert Sandstone Boulders
+    ("SIM_SPR_DESERT_ROCK_0","desert_sandstone_boulder_sprite_1797613442368.jpg",  "desert_rock.png",        54,  44,  0.50, 0.82),
+    ("SIM_SPR_DESERT_ROCK_1","red_sandstone_arch_sprite_1797621749724.jpg",        "desert_rock_1.png",      58,  48,  0.50, 0.84),
+    ("SIM_SPR_DESERT_ROCK_2","desert_sandstone_cluster_1797621783833.jpg",         "desert_rock_2.png",      56,  44,  0.50, 0.82),
+    ("SIM_SPR_DESERT_ROCK_3","desert_mesa_boulder_sprite_1797621739303.jpg",       "desert_rock_3.png",      56,  46,  0.50, 0.82),
+
+    # Desert Scrub / Agave / Yucca
+    ("SIM_SPR_DESERT_BUSH_0","desert_agave_sagebrush_sprite_1797613463487.jpg",    "desert_bush.png",        42,  32,  0.50, 0.85),
+    ("SIM_SPR_DESERT_BUSH_1","desert_shrub_sprite_1797621750246.jpg",              "desert_bush_1.png",      44,  34,  0.50, 0.85),
+    ("SIM_SPR_DESERT_BUSH_2","banana_yucca_sprite_1797621790483.jpg",              "desert_bush_2.png",      44,  36,  0.50, 0.86),
+    ("SIM_SPR_DESERT_BUSH_3","desert_sagebrush_bunchgrass_sprite_1797621784033.jpg","desert_bush_3.png",     44,  34,  0.50, 0.85),
+
+    # Burning Man Festival Tents / Canopies
+    ("SIM_SPR_FESTIVAL_TENT_0","burning_man_dj_dome_sprite_1797613340775.jpg",     "festival_tent.png",      102, 86,  0.50, 0.84),
+    ("SIM_SPR_FESTIVAL_TENT_1","desert_festival_stage_canopy_sprite_v2_1797621810551.jpg","festival_tent_1.png",104,88,0.50,0.84),
+    ("SIM_SPR_FESTIVAL_TENT_2","bedouin_lounge_tent_sprite_1797621786871.jpg",     "festival_tent_2.png",    102, 86,  0.50, 0.84),
+    ("SIM_SPR_FESTIVAL_TENT_3","simgolf_festival_pavilion_sprite_1797621833567.jpg","festival_tent_3.png",   104, 88,  0.50, 0.84),
+
+    # Valkenvania Haunted Dead Trees
+    ("SIM_SPR_VALK_DEAD_TREE_0","spooky_gnarled_dead_oak_simgolf_v3_1797613487593.jpg","valk_dead_tree.png", 72,  88,  0.50, 0.93),
+    ("SIM_SPR_VALK_DEAD_TREE_1","simgolf_dead_elm_tree_sprite_v2_1797621854117.jpg","valk_dead_tree_1.png",  74,  90,  0.50, 0.93),
+    ("SIM_SPR_VALK_DEAD_TREE_2","simgolf_dead_swamp_tree_sprite_1797621833365.jpg","valk_dead_tree_2.png",   74,  90,  0.50, 0.93),
+    ("SIM_SPR_VALK_DEAD_TREE_3","dead_willow_birch_crows_sprite_1797621831776.jpg","valk_dead_tree_3.png",   74,  90,  0.50, 0.93),
+
+    # Valkenvania Haunted Autumn Foliage
+    ("SIM_SPR_VALK_AUTUMN_0","haunted_autumn_maple_tree_v3_1797613497792.jpg",     "valk_autumn_tree.png",   76,  86,  0.50, 0.92),
+    ("SIM_SPR_VALK_AUTUMN_1","haunted_autumn_oak_isometric_sprite_1797621930006.jpg","valk_autumn_1.png",    76,  86,  0.50, 0.92),
+    ("SIM_SPR_VALK_AUTUMN_2","haunted_birch_cluster_sprite_v2_1797621930030.jpg",  "valk_autumn_2.png",      74,  86,  0.50, 0.92),
+    ("SIM_SPR_VALK_AUTUMN_3","aspen_tree_cluster_sprite_1797621902891.jpg",        "valk_autumn_3.png",      74,  88,  0.50, 0.92),
+
+    # Valkenvania Cemetery Tombstones & Crypts
+    ("SIM_SPR_VALK_TOMBSTONE_0","valkenvania_graveyard_cluster_sprite_1797613453494.jpg","valk_tombstone.png",52,  46,  0.50, 0.84),
+    ("SIM_SPR_VALK_TOMBSTONE_1","gothic_angel_statue_sprite_1797621903115.jpg",    "valk_tombstone_1.png",   52,  56,  0.50, 0.86),
+    ("SIM_SPR_VALK_TOMBSTONE_2","simgolf_gothic_crypt_sprite_v2_1797621940685.jpg","valk_tombstone_2.png",   58,  52,  0.50, 0.84),
+    ("SIM_SPR_VALK_TOMBSTONE_3","simgolf_celtic_cross_lantern_sprite_1797621968375.jpg","valk_tombstone_3.png",52, 52,  0.50, 0.85),
+
+    # Valkenvania Thorn Brambles & Haunted Undergrowth
+    ("SIM_SPR_VALK_BUSH_0", "valkenvania_thorn_bramble_bush_iso_1797613365344.jpg","valk_bush.png",          42,  32,  0.50, 0.85),
+    ("SIM_SPR_VALK_BUSH_1", "thorny_ivy_mushroom_bush_sprite_1797621968756.jpg",   "valk_bush_1.png",        42,  34,  0.50, 0.85),
+    ("SIM_SPR_VALK_BUSH_2", "simgolf_spooky_pumpkin_patch_1797621969891.jpg",      "valk_bush_2.png",        44,  34,  0.50, 0.84),
+    ("SIM_SPR_VALK_BUSH_3", "briar_thicket_sprite_1797621969838.jpg",              "valk_bush_3.png",        42,  34,  0.50, 0.85),
+]
+
+BASE_ALIASES = [
+    ("SIM_SPR_PINE", "SIM_SPR_PINE_0"),
+    ("SIM_SPR_OAK", "SIM_SPR_OAK_0"),
+    ("SIM_SPR_FLOWERING", "SIM_SPR_FLOWERING_0"),
+    ("SIM_SPR_BUSH_LUSH", "SIM_SPR_BUSH_LUSH_0"),
+    ("SIM_SPR_ROCK_GRANITE", "SIM_SPR_ROCK_GRANITE_0"),
+    ("SIM_SPR_FLOWERS", "SIM_SPR_FLOWERS_0"),
+    ("SIM_SPR_BENCH", "SIM_SPR_BENCH_0"),
+    ("SIM_SPR_GOLF_CART", "SIM_SPR_GOLF_CART_0"),
+    ("SIM_SPR_FOUNTAIN", "SIM_SPR_FOUNTAIN_0"),
+    ("SIM_SPR_CACTUS", "SIM_SPR_CACTUS_0"),
+    ("SIM_SPR_DESERT_PALM", "SIM_SPR_DESERT_PALM_0"),
+    ("SIM_SPR_JOSHUA_TREE", "SIM_SPR_JOSHUA_TREE_0"),
+    ("SIM_SPR_DESERT_ROCK", "SIM_SPR_DESERT_ROCK_0"),
+    ("SIM_SPR_DESERT_BUSH", "SIM_SPR_DESERT_BUSH_0"),
+    ("SIM_SPR_FESTIVAL_TENT", "SIM_SPR_FESTIVAL_TENT_0"),
+    ("SIM_SPR_VALK_DEAD_TREE", "SIM_SPR_VALK_DEAD_TREE_0"),
+    ("SIM_SPR_VALK_AUTUMN", "SIM_SPR_VALK_AUTUMN_0"),
+    ("SIM_SPR_VALK_TOMBSTONE", "SIM_SPR_VALK_TOMBSTONE_0"),
+    ("SIM_SPR_VALK_BUSH", "SIM_SPR_VALK_BUSH_0"),
 ]
 
 
@@ -264,11 +384,11 @@ def main():
         sheet.paste(img, (ox, oy), img)
         draw.text((x0 + 6, y0 + cell_h + 5), f"{sp['sym'][8:]} {sp['w']}x{sp['h']}", fill=(240, 240, 240, 255))
 
-    sheet_path = os.path.join(OUT_PNG_DIR, "preview_sheet.png")
+    sheet_path = os.path.join(OUT_PNG_DIR, "preview_sheet_all.png")
     sheet.save(sheet_path)
     print(f"Saved preview sheet: {sheet_path}")
 
-    # Write C header src/sim_sprites.h
+    # Write lightweight C header src/sim_sprites.h + compiled arrays src/sim_sprites.c
     total_bytes = 0
     with open(OUT_HEADER, "w", encoding="utf-8", newline="\n") as fp:
         fp.write("#ifndef SIM_SPRITES_H\n")
@@ -279,7 +399,9 @@ def main():
             fp.write(f"    {sp['sym']} = {i},\n")
         fp.write(f"    SIM_SPR_COUNT = {len(sprites)}\n")
         fp.write("} SimSpriteId;\n\n")
-        fp.write("typedef struct {\n")
+        for alias, target in BASE_ALIASES:
+            fp.write(f"#define {alias} {target}\n")
+        fp.write("\ntypedef struct {\n")
         fp.write("    int32_t w;\n")
         fp.write("    int32_t h;\n")
         fp.write("    int32_t anchor_x;\n")
@@ -288,7 +410,11 @@ def main():
         fp.write("    const uint8_t *pixels;\n")
         fp.write("    const uint8_t *alphas;\n")
         fp.write("} SimSprite;\n\n")
+        fp.write("const SimSprite *sim_get_sprite(SimSpriteId id);\n\n")
+        fp.write("#endif /* SIM_SPRITES_H */\n")
 
+    with open(OUT_SOURCE, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write('#include "sim_sprites.h"\n\n')
         for sp in sprites:
             tag = sp["sym"].lower()
             fp.write(f"static const uint32_t {tag}_pal[256] = {{\n")
@@ -318,13 +444,12 @@ def main():
             comma = "," if i + 1 < len(sprites) else ""
             fp.write(f"    {{ {sp['w']}, {sp['h']}, {sp['anchor_x']}, {sp['anchor_y']}, {tag}_pal, {tag}_px, {tag}_al }}{comma}\n")
         fp.write("};\n\n")
-        fp.write("static inline const SimSprite *sim_get_sprite(SimSpriteId id) {\n")
+        fp.write("const SimSprite *sim_get_sprite(SimSpriteId id) {\n")
         fp.write("    if (id < 0 || id >= SIM_SPR_COUNT) return &g_sim_sprites[0];\n")
         fp.write("    return &g_sim_sprites[id];\n")
-        fp.write("}\n\n")
-        fp.write("#endif /* SIM_SPRITES_H */\n")
+        fp.write("}\n")
 
-    print(f"Generated {OUT_HEADER} ({total_bytes / 1024.0:.1f} KB data across {len(sprites)} sprites)")
+    print(f"Generated {OUT_HEADER} + {OUT_SOURCE} ({total_bytes / 1024.0:.1f} KB data across {len(sprites)} sprites)")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ SRCS=(
     "src/main.c"
     "src/golf_core.c"
     "src/golf_render.c"
+    "src/sim_sprites.c"
     "src/golf_audio.c"
 )
 

@@ -53,6 +53,8 @@ static WavClip s_caddy_quotes[8];
 static WavClip s_voice_quotes[VOICE_QUOTE_COUNT];
 static WavClip s_wav_intro_theme;
 static WavClip s_wav_rave;
+static WavClip s_wav_lounge_bushwood;
+static WavClip s_wav_lounge_valk;
 static WavClip s_wav_birds[3];
 static WavClip s_wav_werewolf[2];
 static WavClip s_wav_breeze;
@@ -1317,13 +1319,20 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
                 s_rave_clock++;
             }
             if (s_lounge_music_on || s_lounge_vol > 0.001f) {
-                float l_target = s_lounge_music_on ? 0.18f : 0.0f;
-                s_lounge_vol += (l_target - s_lounge_vol) * 0.0003f;
+                float l_target = (s_lounge_music_on && s_current_theme != 1) ? 0.34f : 0.0f;
+                s_lounge_vol += (l_target - s_lounge_vol) * 0.00035f;
                 if (s_lounge_vol > 0.001f) {
-                    float ll = 0.0f, lr = 0.0f;
-                    synthesize_lounge_sample(s_lounge_clock, s_lounge_vol, &ll, &lr);
-                    music_left += ll;
-                    music_right += lr;
+                    const WavClip *lclip = (s_current_theme == 2) ? &s_wav_lounge_valk : &s_wav_lounge_bushwood;
+                    if (lclip->samples != NULL && lclip->frame_count > 0) {
+                        uint32_t f_idx = s_lounge_clock % lclip->frame_count;
+                        music_left  += ((float)lclip->samples[f_idx * 2 + 0] / 32768.0f) * s_lounge_vol;
+                        music_right += ((float)lclip->samples[f_idx * 2 + 1] / 32768.0f) * s_lounge_vol;
+                    } else {
+                        float ll = 0.0f, lr = 0.0f;
+                        synthesize_lounge_sample(s_lounge_clock, s_lounge_vol * 0.55f, &ll, &lr);
+                        music_left += ll;
+                        music_right += lr;
+                    }
                     s_lounge_clock++;
                 }
             }
@@ -1422,6 +1431,8 @@ static void load_all_wav_assets(void) {
         load_wav_clip("intro_theme.wav", &s_wav_intro_theme);
     }
     load_wav_clip("rave_laplaya.wav", &s_wav_rave);
+    load_wav_clip("lounge_bushwood.wav", &s_wav_lounge_bushwood);
+    load_wav_clip("lounge_valkenvania.wav", &s_wav_lounge_valk);
 
     load_wav_clip("env_bird_1.wav", &s_wav_birds[0]);
     load_wav_clip("env_bird_2.wav", &s_wav_birds[1]);
@@ -1517,6 +1528,8 @@ void golf_audio_shutdown(void) {
     s_active_quote = NULL;
     free_wav_clip(&s_wav_intro_theme);
     free_wav_clip(&s_wav_rave);
+    free_wav_clip(&s_wav_lounge_bushwood);
+    free_wav_clip(&s_wav_lounge_valk);
     for (int i = 0; i < 3; ++i) free_wav_clip(&s_wav_birds[i]);
     for (int i = 0; i < 2; ++i) free_wav_clip(&s_wav_werewolf[i]);
     free_wav_clip(&s_wav_breeze);

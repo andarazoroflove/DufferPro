@@ -1538,12 +1538,30 @@ void render_resize(RenderContext *rc, uint32_t *world_buf, uint32_t *hud_buf, in
     rc->owns_depth_buffer = true;
 }
 
+#define TERRAIN_CACHE_W   3200
+#define TERRAIN_CACHE_H   1760
+#define TERRAIN_CACHE_OX  2080
+#define TERRAIN_CACHE_OY  128
+
+static uint32_t *s_tcache_fb = NULL;
+static int32_t  *s_tcache_db = NULL;
+static int32_t   s_tcache_row_x0[TERRAIN_CACHE_H];
+static int32_t   s_tcache_row_x1[TERRAIN_CACHE_H];
+static uint64_t  s_tcache_hash = 0;
+static bool      s_tcache_valid = false;
+
+static uint32_t    s_bg_tile[256 * 512];
+static CourseTheme s_bg_tile_theme = (CourseTheme)-1;
+
 void render_free(RenderContext *rc) {
     if (rc->owns_depth_buffer && rc->depth_buffer) {
         free(rc->depth_buffer);
         rc->depth_buffer = NULL;
         rc->owns_depth_buffer = false;
     }
+    if (s_tcache_fb) { free(s_tcache_fb); s_tcache_fb = NULL; }
+    if (s_tcache_db) { free(s_tcache_db); s_tcache_db = NULL; }
+    s_tcache_valid = false;
 }
 
 /* Coordinate conversions */
@@ -1842,44 +1860,50 @@ static void draw_mood_badge(RenderContext *rc, int32_t cx, int32_t cy, int32_t m
     }
 }
 
-/* Hybrid High-Detail SimSprite Blitter with Angled SE Ground Shadow & Depth Test */
+/* Hybrid High-Detail SimSprite Blitter with Pre-Clipped Viewport Bounds & Angled SE Shadow */
 static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
                             int32_t item_depth, bool cast_shadow) {
     const SimSprite *sp = sim_get_sprite(id);
     if (!sp) return;
+    int32_t sx0 = foot_sx - sp->anchor_x;
+    int32_t sy0 = foot_sy - sp->anchor_y;
+    if (sx0 >= rc->width || sy0 >= rc->height || sx0 + sp->w <= 0 || sy0 + sp->h <= 0) return;
+
     if (cast_shadow) {
         draw_drop_shadow(rc, foot_sx + sp->w / 7, foot_sy - 2, sp->w / 2 - 4, sp->w / 6 + 3, 115);
     }
-    int32_t sx0 = foot_sx - sp->anchor_x;
-    int32_t sy0 = foot_sy - sp->anchor_y;
-    for (int32_t py = 0; py < sp->h; ++py) {
-        int32_t f_py = sy0 + py;
-        if (f_py < 0 || f_py >= rc->height) continue;
+
+    int32_t py_start = (sy0 < 0) ? -sy0 : 0;
+    int32_t py_end   = (sy0 + sp->h > rc->height) ? (rc->height - sy0) : sp->h;
+    int32_t px_start = (sx0 < 0) ? -sx0 : 0;
+    int32_t px_end   = (sx0 + sp->w > rc->width) ? (rc->width - sx0) : sp->w;
+
+    for (int32_t py = py_start; py < py_end; ++py) {
+        int32_t row_off = (sy0 + py) * rc->width + sx0;
+        uint32_t *fb_row = &rc->framebuffer[row_off];
+        int32_t  *db_row = &rc->depth_buffer[row_off];
         const uint8_t *px_row = &sp->pixels[py * sp->w];
         const uint8_t *al_row = &sp->alphas[py * sp->w];
-        for (int32_t px = 0; px < sp->w; ++px) {
+        for (int32_t px = px_start; px < px_end; ++px) {
             uint8_t a = al_row[px];
             if (a == 0) continue;
             uint8_t idx = px_row[px];
             if (idx == 0) continue;
-            int32_t f_px = sx0 + px;
-            if (f_px < 0 || f_px >= rc->width) continue;
-            int32_t fb_idx = f_py * rc->width + f_px;
-            if (item_depth + 48 >= rc->depth_buffer[fb_idx]) {
+            if (item_depth + 48 >= db_row[px]) {
                 uint32_t col = sp->palette[idx];
                 if (a >= 245) {
-                    rc->framebuffer[fb_idx] = col;
+                    fb_row[px] = col;
                 } else {
-                    rc->framebuffer[fb_idx] = alpha_blend_pixel(rc->framebuffer[fb_idx], col, a);
+                    fb_row[px] = alpha_blend_pixel(fb_row[px], col, a);
                 }
             }
         }
     }
 }
 
-/* Sparkling Animated Lake Water Fountain (SimSprite Base + Live Plume) */
-static void render_fountain(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick, int32_t depth) {
-    blit_sim_sprite(rc, SIM_SPR_FOUNTAIN, sx, sy + 2, depth, true);
+/* Sparkling Animated Lake Water Fountain (4-Variant SimSprite Base + Live Plume) */
+static void render_fountain(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick, int32_t depth, int variant) {
+    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FOUNTAIN_0 + (variant & 3)), sx, sy + 2, depth, true);
 
     /* Animated central spire plume rising from upper basin */
     int32_t top_y = sy - 20;
@@ -2639,57 +2663,6 @@ static inline uint32_t shade_color_256(uint32_t c, int32_t s256) {
     return COLOR_RGB(r, g, b);
 }
 
-static void fill_world_backdrop(RenderContext *rc, const GolfState *gs) {
-    int32_t w = rc->width;
-    int32_t h = rc->height;
-    int32_t cam_x = rc->camera_x;
-    int32_t cam_y = rc->camera_y;
-    int32_t anim = (int32_t)(rc->tick_count / 4);
-
-    for (int32_t y = 0; y < h; ++y) {
-        int32_t wy = y - cam_y;
-        uint32_t base_row;
-        if (gs->theme == THEME_LA_PLAYA) {
-            int32_t r = 136 - (y * 20) / h;
-            int32_t g = 108 - (y * 18) / h;
-            int32_t b = 74  - (y * 14) / h;
-            base_row = COLOR_RGB(r, g, b);
-        } else if (gs->theme == THEME_VALKENVANIA) {
-            int32_t r = 16 + (y * 10) / h;
-            int32_t g = 22 + (y * 12) / h;
-            int32_t b = 44 + (y * 18) / h;
-            base_row = COLOR_RGB(r, g, b);
-        } else {
-            /* Bushwood deep shimmering SimGolf lake/ocean */
-            int32_t r = 30 + (y * 12) / h;
-            int32_t g = 80 + (y * 22) / h;
-            int32_t b = 128 + (y * 24) / h;
-            base_row = COLOR_RGB(r, g, b);
-        }
-
-        uint32_t *fb_row = &rc->framebuffer[y * w];
-        int32_t *db_row = &rc->depth_buffer[y * w];
-        for (int32_t x = 0; x < w; ++x) {
-            db_row[x] = -999999;
-            int32_t wx = x - cam_x;
-            uint32_t hsh = fast_hash2d(wx >> 2, wy >> 2);
-            if (gs->theme == THEME_LA_PLAYA) {
-                int32_t ripple = ((wx + wy * 2) >> 4) & 3;
-                int32_t delta = (ripple == 0) ? 5 : ((int32_t)(hsh & 7) - 3);
-                fb_row[x] = shade_color_256(base_row, 256 + delta);
-            } else {
-                int32_t wave = ((wx + anim * 2 + (wy * 3)) >> 4) & 7;
-                if (wave == 0 && (hsh & 15) == 0) {
-                    fb_row[x] = (gs->theme == THEME_VALKENVANIA) ? COLOR_RGB(60, 74, 118) : COLOR_RGB(78, 148, 198);
-                } else {
-                    int32_t s = 250 + (int32_t)((wave == 1) ? 10 : ((hsh & 7) - 3));
-                    fb_row[x] = shade_color_256(base_row, s);
-                }
-            }
-        }
-    }
-}
-
 static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
                                          int32_t gx, int32_t gy, int32_t u256, int32_t v256,
                                          uint32_t hsh, uint32_t tick) {
@@ -2849,7 +2822,7 @@ static void rasterize_iso_tri(RenderContext *rc, const GolfState *gs, int32_t gx
     if (area == 0) return;
 
     int32_t sign = (area > 0) ? 1 : -1;
-    int32_t abs_area = area * sign;
+    int64_t abs_area = (int64_t)(area * sign);
 
     int32_t a12 = (v1.sy - v2.sy) * sign, b12 = (v2.sx - v1.sx) * sign;
     int32_t a20 = (v2.sy - v0.sy) * sign, b20 = (v0.sx - v2.sx) * sign;
@@ -2859,60 +2832,112 @@ static void rasterize_iso_tri(RenderContext *rc, const GolfState *gs, int32_t gx
     int32_t w1_row = ((v0.sx - v2.sx) * (min_y - v2.sy) - (v0.sy - v2.sy) * (min_x - v2.sx)) * sign;
     int32_t w2_row = ((v1.sx - v0.sx) * (min_y - v0.sy) - (v1.sy - v0.sy) * (min_x - v0.sx)) * sign;
 
+    /* Precompute 16.16 fixed-point affine gradients once per triangle (zero inner-loop divides!) */
+    int64_t u_row = (((int64_t)w0_row * v0.u256 + (int64_t)w1_row * v1.u256 + (int64_t)w2_row * v2.u256) << 16) / abs_area;
+    int64_t v_row = (((int64_t)w0_row * v0.v256 + (int64_t)w1_row * v1.v256 + (int64_t)w2_row * v2.v256) << 16) / abs_area;
+    int64_t s_row = (((int64_t)w0_row * v0.shade256 + (int64_t)w1_row * v1.shade256 + (int64_t)w2_row * v2.shade256) << 16) / abs_area;
+
+    int32_t du_dx = (int32_t)((((int64_t)a12 * v0.u256 + (int64_t)a20 * v1.u256 + (int64_t)a01 * v2.u256) << 16) / abs_area);
+    int32_t dv_dx = (int32_t)((((int64_t)a12 * v0.v256 + (int64_t)a20 * v1.v256 + (int64_t)a01 * v2.v256) << 16) / abs_area);
+    int32_t ds_dx = (int32_t)((((int64_t)a12 * v0.shade256 + (int64_t)a20 * v1.shade256 + (int64_t)a01 * v2.shade256) << 16) / abs_area);
+
+    int32_t du_dy = (int32_t)((((int64_t)b12 * v0.u256 + (int64_t)b20 * v1.u256 + (int64_t)b01 * v2.u256) << 16) / abs_area);
+    int32_t dv_dy = (int32_t)((((int64_t)b12 * v0.v256 + (int64_t)b20 * v1.v256 + (int64_t)b01 * v2.v256) << 16) / abs_area);
+    int32_t ds_dy = (int32_t)((((int64_t)b12 * v0.shade256 + (int64_t)b20 * v1.shade256 + (int64_t)b01 * v2.shade256) << 16) / abs_area);
+
     for (int32_t py = min_y; py <= max_y; ++py) {
         int32_t w0 = w0_row, w1 = w1_row, w2 = w2_row;
+        int32_t u16 = (int32_t)u_row, v16 = (int32_t)v_row, s16 = (int32_t)s_row;
         uint32_t *fb_row = &rc->framebuffer[py * rc->width];
         int32_t *db_row = &rc->depth_buffer[py * rc->width];
+        bool entered = false;
         for (int32_t px = min_x; px <= max_x; ++px) {
             if ((w0 | w1 | w2) >= 0) {
-                int32_t u256 = (w0 * v0.u256 + w1 * v1.u256 + w2 * v2.u256) / abs_area;
-                int32_t v256 = (w0 * v0.v256 + w1 * v1.v256 + w2 * v2.v256) / abs_area;
-                int32_t s256 = (w0 * v0.shade256 + w1 * v1.shade256 + w2 * v2.shade256) / abs_area;
+                entered = true;
+                int32_t u256 = u16 >> 16; if (u256 < 0) u256 = 0; else if (u256 > 255) u256 = 255;
+                int32_t v256 = v16 >> 16; if (v256 < 0) v256 = 0; else if (v256 > 255) v256 = 255;
+                int32_t s256 = s16 >> 16;
                 int32_t p_depth = tile_depth + ((u256 + v256) >> 4);
                 if (p_depth >= db_row[px]) {
                     fb_row[px] = shade_organic_tile_pixel(gs, gx, gy, surf, nN, nE, nS, nW, u256, v256, s256, rc->tick_count);
                     db_row[px] = p_depth;
                 }
+            } else if (entered) {
+                break; /* Convex triangle scanline exited */
             }
             w0 += a12; w1 += a20; w2 += a01;
+            u16 += du_dx; v16 += dv_dx; s16 += ds_dx;
         }
         w0_row += b12; w1_row += b20; w2_row += b01;
+        u_row += du_dy; v_row += dv_dy; s_row += ds_dy;
     }
 }
 
-void render_world(RenderContext *rc, const GolfState *gs) {
-    static CourseTheme s_last_rendered_theme = (CourseTheme)-1;
-    if (gs->theme != s_last_rendered_theme) {
-        generate_procedural_graphics_themed(gs->theme);
-        s_last_rendered_theme = gs->theme;
+static uint64_t compute_terrain_hash(const GolfState *gs) {
+    uint64_t h = 14695981039346656037ULL;
+    h = (h ^ (uint64_t)gs->theme) * 1099511628211ULL;
+    h = (h ^ (uint64_t)(gs->tee_gx + 1) ^ ((uint64_t)(gs->tee_gy + 1) << 8)) * 1099511628211ULL;
+    h = (h ^ (uint64_t)(gs->pin_gx + 1) ^ ((uint64_t)(gs->pin_gy + 1) << 8) ^ ((uint64_t)gs->has_pin << 16)) * 1099511628211ULL;
+    for (int x = 0; x < GRID_W; ++x) {
+        for (int y = 0; y < GRID_H; ++y) {
+            uint64_t v = (uint64_t)gs->grid[x][y].surface | ((uint64_t)gs->grid[x][y].elevation << 8);
+            h = (h ^ v) * 1099511628211ULL;
+        }
     }
-    
-    /* 1. Continuous Sparkling Water / Horizon Backdrop + Clear Depth Buffer */
-    fill_world_backdrop(rc, gs);
-    
-    /* ===================================================================== */
-    /* PASS 1: SMOOTH VERTEX-SLOPED GOURAUD TERRAIN MESH                     */
-    /* ===================================================================== */
+    return h;
+}
+
+static void rebuild_backdrop_tile(CourseTheme theme) {
+    for (int32_t y = 0; y < 256; ++y) {
+        uint32_t base_row;
+        if (theme == THEME_LA_PLAYA) {
+            base_row = COLOR_RGB(128, 101, 68);
+        } else if (theme == THEME_VALKENVANIA) {
+            base_row = COLOR_RGB(20, 27, 52);
+        } else {
+            base_row = COLOR_RGB(35, 89, 138);
+        }
+        uint32_t *row = &s_bg_tile[y * 512];
+        for (int32_t x = 0; x < 512; ++x) {
+            uint32_t hsh = fast_hash2d(x >> 2, y >> 2);
+            if (theme == THEME_LA_PLAYA) {
+                int32_t ripple = ((x + y * 2) >> 4) & 3;
+                int32_t delta = (ripple == 0) ? 5 : ((int32_t)(hsh & 7) - 3);
+                row[x] = shade_color_256(base_row, 256 + delta);
+            } else {
+                int32_t wave = ((x + (y * 3)) >> 4) & 7;
+                if (wave == 0 && (hsh & 15) == 0) {
+                    row[x] = (theme == THEME_VALKENVANIA) ? COLOR_RGB(60, 74, 118) : COLOR_RGB(78, 148, 198);
+                } else {
+                    int32_t s = 250 + (int32_t)((wave == 1) ? 10 : ((hsh & 7) - 3));
+                    row[x] = shade_color_256(base_row, s);
+                }
+            }
+        }
+    }
+    s_bg_tile_theme = theme;
+}
+
+static void render_terrain_mesh_pass(RenderContext *rc, const GolfState *gs) {
+    /* Pass 1: Smooth Vertex-Sloped Gouraud Terrain Mesh (into rc target or terrain cache) */
     for (int d = 0; d < GRID_W + GRID_H - 1; ++d) {
         for (int x = 0; x <= d; ++x) {
             int y = d - x;
             if (x >= GRID_W || y >= GRID_H) continue;
-            
+
             const GolfTile *tile = &gs->grid[x][y];
             int32_t base_sx = (x - y) * TILE_HALF_W + rc->camera_x;
             int32_t base_sy = (x + y) * TILE_HALF_H + rc->camera_y;
             int32_t t_elev = (tile->elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : tile->elevation;
             int32_t sx = base_sx;
             int32_t sy = base_sy - (t_elev * HEIGHT_STEP_PX);
-            
-            /* View frustum clipping */
+
             if (sx < -160 || sx > rc->width + 160 || sy < -160 || sy > rc->height + 160) {
                 continue;
             }
-            
+
             int32_t tile_base_depth = (x + y) * 32;
-            
-            /* Compute smooth watertight corner elevations (blends steps <= 1 tier; preserves steep >= 2 tier cliffs!) */
+
             int32_t corner_h[4];
             int32_t corner_s[4];
             static const int32_t c_dx[4] = { 0, 1, 1, 0 };
@@ -2941,7 +2966,6 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                         }
                     }
                     corner_h[c] = sum_h / cnt;
-                    /* Directional NW Sun Gouraud Lighting at vertex (vx, vy) */
                     int32_t e_nw = (vx > 0 && vy > 0) ? gs->grid[vx - 1][vy - 1].elevation : t_elev;
                     int32_t e_se = (vx < GRID_W && vy < GRID_H) ? gs->grid[vx][vy].elevation : t_elev;
                     int32_t e_ne = (vx < GRID_W && vy > 0) ? gs->grid[vx][vy - 1].elevation : t_elev;
@@ -2953,7 +2977,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 }
             }
 
-            /* Cliff Skirt Walls ONLY where elevation jumps sharply (>= 2 tiers, e.g. high columns or cliffs) */
+            /* Cliff Skirt Walls */
             int32_t sw_elev = (y < GRID_H - 1) ? ((gs->grid[x][y + 1].elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : gs->grid[x][y + 1].elevation) : 0;
             if (t_elev - sw_elev >= 2) {
                 int drop_h = (t_elev - sw_elev) * HEIGHT_STEP_PX;
@@ -2971,7 +2995,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                 }
             }
-            
+
             int32_t se_elev = (x < GRID_W - 1) ? ((gs->grid[x + 1][y].elevation > MAX_ELEVATION_TIER) ? MAX_ELEVATION_TIER : gs->grid[x + 1][y].elevation) : 0;
             if (t_elev - se_elev >= 2) {
                 int drop_h = (t_elev - se_elev) * HEIGHT_STEP_PX;
@@ -2989,8 +3013,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                 }
             }
-            
-            /* Rasterize Smooth Sloped Gouraud Triangles (N-E-S and N-S-W) */
+
             TerrainVert vN = { base_sx + TILE_HALF_W, base_sy - corner_h[0],              0,   0,   corner_s[0] };
             TerrainVert vE = { base_sx + TILE_W,      base_sy + TILE_HALF_H - corner_h[1], 255, 0,   corner_s[1] };
             TerrainVert vS = { base_sx + TILE_HALF_W, base_sy + TILE_H - corner_h[2],      255, 255, corner_s[2] };
@@ -3005,15 +3028,13 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             rasterize_iso_tri(rc, gs, x, y, surf, nN, nE, nS, nW, vN, vE, vS, tile_base_depth);
             rasterize_iso_tri(rc, gs, x, y, surf, nN, nE, nS, nW, vN, vS, vW, tile_base_depth);
 
-            /* Tee Box Crisp Wooden Markers */
             if (x == gs->tee_gx && y == gs->tee_gy) {
                 int32_t tsx = (vN.sx + vS.sx) / 2;
                 int32_t tsy = (vN.sy + vS.sy) / 2;
                 draw_rect(rc, tsx - 12, tsy - 3, 4, 4, COLOR_RGB(250, 250, 252));
                 draw_rect(rc, tsx + 9,  tsy - 3, 4, 4, COLOR_RGB(250, 250, 252));
             }
-            
-            /* Putting Cup Hole on Green (Flag Base) */
+
             if (gs->has_pin && x == gs->pin_gx && y == gs->pin_gy) {
                 int cup_x = (vN.sx + vS.sx) / 2;
                 int cup_y = (vN.sy + vS.sy) / 2;
@@ -3030,22 +3051,142 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                 }
             }
-            
-            /* Mouse Hover Cursor in Build Mode */
-            if (gs->mode == MODE_BUILD && rc->mouse_valid) {
-                int rad = (gs->brush_size == 2) ? 1 : 0;
-                if (abs(x - rc->mouse_gx) <= rad && abs(y - rc->mouse_gy) <= rad) {
-                    int mid_sy = (vN.sy + vS.sy) / 2 - TILE_HALF_H;
-                    for (int py = 0; py < TILE_H; ++py) {
-                        int f_py = mid_sy + py;
-                        if (f_py < 0 || f_py >= rc->height) continue;
-                        for (int px = 0; px < TILE_W; ++px) {
-                            int f_px = sx + px;
-                            if (f_px < 0 || f_px >= rc->width) continue;
-                            if (is_in_diamond(px, py, NULL)) {
-                                int idx = f_py * rc->width + f_px;
-                                rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(255, 235, 90), 95);
+        }
+    }
+}
+
+static bool rebuild_terrain_cache(const GolfState *gs, uint64_t hsh) {
+    size_t n = (size_t)TERRAIN_CACHE_W * (size_t)TERRAIN_CACHE_H;
+    if (!s_tcache_fb) s_tcache_fb = (uint32_t *)malloc(n * sizeof(uint32_t));
+    if (!s_tcache_db) s_tcache_db = (int32_t *)malloc(n * sizeof(int32_t));
+    if (!s_tcache_fb || !s_tcache_db) return false;
+
+    for (size_t i = 0; i < n; ++i) s_tcache_db[i] = -999999;
+
+    RenderContext trc;
+    memset(&trc, 0, sizeof(trc));
+    trc.framebuffer = s_tcache_fb;
+    trc.depth_buffer = s_tcache_db;
+    trc.width = TERRAIN_CACHE_W;
+    trc.height = TERRAIN_CACHE_H;
+    trc.camera_x = TERRAIN_CACHE_OX;
+    trc.camera_y = TERRAIN_CACHE_OY;
+    trc.tick_count = 0;
+
+    render_terrain_mesh_pass(&trc, gs);
+
+    for (int32_t y = 0; y < TERRAIN_CACHE_H; ++y) {
+        const int32_t *db = &s_tcache_db[y * TERRAIN_CACHE_W];
+        int32_t x0 = TERRAIN_CACHE_W;
+        int32_t x1 = -1;
+        for (int32_t x = 0; x < TERRAIN_CACHE_W; ++x) {
+            if (db[x] > -999999) { x0 = x; break; }
+        }
+        if (x0 <= TERRAIN_CACHE_W - 1) {
+            for (int32_t x = TERRAIN_CACHE_W - 1; x >= x0; --x) {
+                if (db[x] > -999999) { x1 = x; break; }
+            }
+        }
+        s_tcache_row_x0[y] = x0;
+        s_tcache_row_x1[y] = x1;
+    }
+
+    s_tcache_hash = hsh;
+    s_tcache_valid = true;
+    return true;
+}
+
+void render_world(RenderContext *rc, const GolfState *gs) {
+    static CourseTheme s_last_rendered_theme = (CourseTheme)-1;
+    if (gs->theme != s_last_rendered_theme) {
+        generate_procedural_graphics_themed(gs->theme);
+        s_last_rendered_theme = gs->theme;
+    }
+    if (s_bg_tile_theme != gs->theme) {
+        rebuild_backdrop_tile(gs->theme);
+    }
+
+    /* 1. Fast Seamless Tiled Backdrop Blit + Full-Map Cached Isometric Terrain Copy */
+    int32_t w = rc->width;
+    int32_t h = rc->height;
+    int32_t ripple_shift = (gs->theme == THEME_LA_PLAYA) ? 0 : (int32_t)(rc->tick_count / 4);
+    int32_t start_bx = (ripple_shift - rc->camera_x) & 511;
+
+    uint64_t thash = compute_terrain_hash(gs);
+    bool have_cache = (s_tcache_valid && thash == s_tcache_hash) || rebuild_terrain_cache(gs, thash);
+
+    int32_t dx_off = rc->camera_x - TERRAIN_CACHE_OX;
+    int32_t dy_off = rc->camera_y - TERRAIN_CACHE_OY;
+
+    for (int32_t y = 0; y < h; ++y) {
+        uint32_t *fb_row = &rc->framebuffer[y * w];
+        int32_t  *db_row = &rc->depth_buffer[y * w];
+
+        const uint32_t *bg_row = &s_bg_tile[((y - rc->camera_y) & 255) * 512];
+        int32_t rem = w;
+        int32_t dst_x = 0;
+        int32_t src_x = start_bx;
+        while (rem > 0) {
+            int32_t chunk = 512 - src_x;
+            if (chunk > rem) chunk = rem;
+            memcpy(&fb_row[dst_x], &bg_row[src_x], (size_t)chunk * sizeof(uint32_t));
+            dst_x += chunk;
+            rem -= chunk;
+            src_x = 0;
+        }
+        for (int32_t x = 0; x < w; ++x) db_row[x] = -999999;
+
+        if (have_cache) {
+            int32_t cy = y - dy_off;
+            if (cy >= 0 && cy < TERRAIN_CACHE_H) {
+                int32_t x0 = s_tcache_row_x0[cy];
+                int32_t x1 = s_tcache_row_x1[cy];
+                if (x0 <= x1) {
+                    int32_t sx0 = x0 + dx_off;
+                    int32_t sx1 = x1 + dx_off;
+                    if (sx0 < 0) sx0 = 0;
+                    if (sx1 >= w) sx1 = w - 1;
+                    if (sx0 <= sx1) {
+                        const uint32_t *cfb = &s_tcache_fb[cy * TERRAIN_CACHE_W - dx_off];
+                        const int32_t  *cdb = &s_tcache_db[cy * TERRAIN_CACHE_W - dx_off];
+                        for (int32_t sx = sx0; sx <= sx1; ++sx) {
+                            int32_t d = cdb[sx];
+                            if (d > -999999) {
+                                fb_row[sx] = cfb[sx];
+                                db_row[sx] = d;
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!have_cache) {
+        render_terrain_mesh_pass(rc, gs);
+    }
+
+    /* Build Mode Brush Highlight Overlay */
+    if (gs->mode == MODE_BUILD && rc->mouse_valid) {
+        int rad = (gs->brush_size == 2) ? 1 : 0;
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                int tx = rc->mouse_gx + dx;
+                int ty = rc->mouse_gy + dy;
+                if (tx < 0 || tx >= GRID_W || ty < 0 || ty >= GRID_H) continue;
+                int32_t t_elev = gs->grid[tx][ty].elevation;
+                if (t_elev > MAX_ELEVATION_TIER) t_elev = MAX_ELEVATION_TIER;
+                int32_t hsx = 0, hsy = 0;
+                grid_to_screen(tx, ty, t_elev, rc->camera_x, rc->camera_y, &hsx, &hsy);
+                for (int py = 0; py < TILE_H; ++py) {
+                    int f_py = hsy + py;
+                    if (f_py < 0 || f_py >= h) continue;
+                    for (int px = 0; px < TILE_W; ++px) {
+                        int f_px = hsx + px;
+                        if (f_px < 0 || f_px >= w) continue;
+                        if (is_in_diamond(px, py, NULL)) {
+                            int idx = f_py * w + f_px;
+                            rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(255, 235, 90), 95);
                         }
                     }
                 }
@@ -3058,50 +3199,61 @@ void render_world(RenderContext *rc, const GolfState *gs) {
     /* ===================================================================== */
     s_drawable_count = 0;
     
-    /* 1. Scenery Features, Buildings, Landmarks & Bridges */
+    /* 1. Scenery Features, Buildings, Landmarks & Bridges (with frustum culling) */
     bool clubhouse_added = false;
     for (int y = 0; y < GRID_H; ++y) {
         for (int x = 0; x < GRID_W; ++x) {
             const GolfTile *tile = &gs->grid[x][y];
+            int32_t fsx = 0, fsy = 0;
             if (tile->surface == SURF_BRIDGE && s_drawable_count < MAX_DRAWABLES) {
-                DrawableItem *bitem = &s_drawables[s_drawable_count++];
-                bitem->type = DRAWABLE_BRIDGE;
-                bitem->gx = x;
-                bitem->gy = y;
-                bitem->sort_key = (x + y) * 32 + 12;
-                grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &bitem->foot_sx, &bitem->foot_sy);
-                bitem->foot_sx += TILE_HALF_W;
-                bitem->foot_sy += TILE_HALF_H;
+                grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &fsx, &fsy);
+                fsx += TILE_HALF_W;
+                fsy += TILE_HALF_H;
+                if (fsx >= -140 && fsx <= rc->width + 140 && fsy >= -120 && fsy <= rc->height + 160) {
+                    DrawableItem *bitem = &s_drawables[s_drawable_count++];
+                    bitem->type = DRAWABLE_BRIDGE;
+                    bitem->gx = x;
+                    bitem->gy = y;
+                    bitem->sort_key = (x + y) * 32 + 12;
+                    bitem->foot_sx = fsx;
+                    bitem->foot_sy = fsy;
+                }
             }
             if (tile->feature == FEAT_NONE) continue;
             
             if (tile->feature == FEAT_CLUBHOUSE) {
                 if (!clubhouse_added && gs->has_clubhouse) {
                     if (s_drawable_count < MAX_DRAWABLES) {
-                        DrawableItem *item = &s_drawables[s_drawable_count++];
-                        item->type = DRAWABLE_CLUBHOUSE;
-                        item->gx = gs->clubhouse_gx;
-                        item->gy = gs->clubhouse_gy;
-                        item->sort_key = (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18;
                         grid_to_screen(gs->clubhouse_gx + 1, gs->clubhouse_gy + 1,
                                        gs->grid[gs->clubhouse_gx][gs->clubhouse_gy].elevation,
-                                       rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
-                        item->foot_sx += TILE_HALF_W;
-                        item->foot_sy += TILE_HALF_H + 8;
+                                       rc->camera_x, rc->camera_y, &fsx, &fsy);
+                        fsx += TILE_HALF_W;
+                        fsy += TILE_HALF_H + 8;
+                        if (fsx >= -220 && fsx <= rc->width + 220 && fsy >= -220 && fsy <= rc->height + 240) {
+                            DrawableItem *item = &s_drawables[s_drawable_count++];
+                            item->type = DRAWABLE_CLUBHOUSE;
+                            item->gx = gs->clubhouse_gx;
+                            item->gy = gs->clubhouse_gy;
+                            item->sort_key = (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18;
+                            item->foot_sx = fsx;
+                            item->foot_sy = fsy;
+                        }
                     }
                     clubhouse_added = true;
                 }
-            } else {
-                if (s_drawable_count < MAX_DRAWABLES) {
+            } else if (s_drawable_count < MAX_DRAWABLES) {
+                grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &fsx, &fsy);
+                fsx += TILE_HALF_W;
+                fsy += TILE_HALF_H;
+                if (fsx >= -180 && fsx <= rc->width + 180 && fsy >= -160 && fsy <= rc->height + 220) {
                     DrawableItem *item = &s_drawables[s_drawable_count++];
                     item->type = DRAWABLE_FEATURE;
                     item->gx = x;
                     item->gy = y;
                     item->data = tile->feature;
                     item->sort_key = (x + y) * 32 + 16;
-                    grid_to_screen(x, y, tile->elevation, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
-                    item->foot_sx += TILE_HALF_W;
-                    item->foot_sy += TILE_HALF_H;
+                    item->foot_sx = fsx;
+                    item->foot_sy = fsy;
                 }
             }
         }
@@ -3353,9 +3505,10 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 int feat = item->data;
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
+                int v = (int)((fast_hash2d(item->gx * 17 + 3, item->gy * 31 + 7) >> 4) & 3);
                 
                 if (feat == FEAT_FOUNTAIN) {
-                    render_fountain(rc, fx, fy, rc->tick_count + (uint32_t)(item->gx * 13), item->sort_key);
+                    render_fountain(rc, fx, fy, rc->tick_count + (uint32_t)(item->gx * 13), item->sort_key, v);
                     break;
                 } else if (feat == FEAT_SNACK_SHACK) {
                     blit_sim_sprite(rc, SIM_SPR_SNACK_SHACK, fx, fy, item->sort_key, true);
@@ -3376,69 +3529,93 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                     break;
                 } else if (feat == FEAT_FESTIVAL_TENT) {
-                    blit_sim_sprite(rc, SIM_SPR_FESTIVAL_TENT, fx, fy, item->sort_key, true);
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_TENT_0 + v), fx, fy, item->sort_key, true);
                     uint32_t strobe = ((rc->tick_count / 9 + item->gx) % 2 == 0) ? COLOR_RGB(255, 45, 190) : COLOR_RGB(40, 245, 225);
                     draw_circle_filled(rc, fx, fy - 34, 4, strobe, 175);
                     break;
                 } else if (feat == FEAT_JOSHUA_TREE) {
-                    blit_sim_sprite(rc, SIM_SPR_JOSHUA_TREE, fx, fy, item->sort_key, true);
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_CACTUS) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_CACTUS_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_DESERT_PALM) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_DESERT_ROCK) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_DESERT_BUSH) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_DEAD_TREE) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_AUTUMN_TREE) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_TOMBSTONE) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v), fx, fy, item->sort_key, true);
+                    break;
+                } else if (feat == FEAT_THORN_BUSH) {
+                    blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v), fx, fy, item->sort_key, true);
                     break;
                 }
 
                 if (gs->theme == THEME_LA_PLAYA) {
                     if (feat == FEAT_PINE) {
-                        blit_sim_sprite(rc, SIM_SPR_CACTUS, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_CACTUS_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_OAK) {
-                        blit_sim_sprite(rc, SIM_SPR_JOSHUA_TREE, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_PALM || feat == FEAT_FLOWERING) {
-                        blit_sim_sprite(rc, SIM_SPR_DESERT_PALM, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        blit_sim_sprite(rc, SIM_SPR_DESERT_BUSH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        blit_sim_sprite(rc, SIM_SPR_DESERT_ROCK, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FLOWERS_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_BENCH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v), fx, fy, item->sort_key, true);
                     }
                 } else if (gs->theme == THEME_VALKENVANIA) {
                     if (feat == FEAT_PINE) {
-                        blit_sim_sprite(rc, SIM_SPR_VALK_DEAD_TREE, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) {
-                        blit_sim_sprite(rc, SIM_SPR_VALK_AUTUMN, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        blit_sim_sprite(rc, SIM_SPR_VALK_BUSH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        blit_sim_sprite(rc, SIM_SPR_VALK_TOMBSTONE, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FLOWERS_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_BENCH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v), fx, fy, item->sort_key, true);
                     }
                 } else {
-                    /* Bushwood Theme - High-Detail SimSprite Foliage & Props */
+                    /* Bushwood Theme - 4-Variant High-Detail SimSprite Foliage & Props */
                     if (feat == FEAT_PINE) {
-                        blit_sim_sprite(rc, SIM_SPR_PINE, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_PINE_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_OAK) {
-                        blit_sim_sprite(rc, SIM_SPR_OAK, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_OAK_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_PALM) {
-                        blit_sim_sprite(rc, SIM_SPR_DESERT_PALM, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERING) {
-                        blit_sim_sprite(rc, SIM_SPR_FLOWERING, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FLOWERING_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        blit_sim_sprite(rc, SIM_SPR_BUSH_LUSH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_BUSH_LUSH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_FLOWERS_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        blit_sim_sprite(rc, SIM_SPR_ROCK_GRANITE, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_ROCK_GRANITE_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_BENCH_0 + v), fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
+                        blit_sim_sprite(rc, (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v), fx, fy, item->sort_key, true);
                     }
                 }
                 break;
@@ -3831,8 +4008,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         }
     }
     
-    /* 3. SimGolf 3D Parabolic Trajectory Ribbon + High-Visibility Aim Reticle & Flag */
-    if (gs->mode == MODE_PLAY && (gs->ball.state == BALL_IDLE || !gs->aim_planted)) {
+    /* 3. SimGolf 3D Parabolic Trajectory Ribbon + High-Visibility Aim Reticle & Flag (Shooting Mode only) */
+    if (gs->mode == MODE_PLAY && gs->shooting_mode && (gs->ball.state == BALL_IDLE || !gs->aim_planted)) {
         fixed gz_aim = golf_get_ground_z_fixed(gs, gs->aim_target_x, gs->aim_target_y);
         int asx, asy;
         world_to_screen_fixed(gs->aim_target_x, gs->aim_target_y, gz_aim, rc->camera_x, rc->camera_y, &asx, &asy);
@@ -4189,8 +4366,22 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
         draw_text(rc, brush_x + 16, btm_y + 10, "BRUSH SIZE", COLOR_RGB(185, 215, 245), true);
         draw_text_2x(rc, brush_x + 26, btm_y + 28, (gs->brush_size == 1) ? "1 x 1" : "3 x 3", COLOR_RGB(255, 235, 90), true);
         draw_text(rc, brush_x + 22, btm_y + 58, "[X] TOGGLE", COLOR_RGB(120, 205, 255), false);
+    } else if (!gs->shooting_mode && gs->ball.state == BALL_IDLE) {
+        /* PLAY BROWSE MODE HUD: Clean SimGolf Course Inspection Bar */
+        int btm_x = 232, btm_y = rc->height - 88, btm_w = rc->width - 242, btm_h = 80;
+        if (btm_w < 320) btm_w = 320;
+        draw_beveled_pill(rc, btm_x, btm_y, btm_w, btm_h,
+                          COLOR_RGB(28, 42, 68), COLOR_RGB(145, 165, 225), COLOR_RGB(14, 20, 34), 238);
+        draw_text_2x(rc, btm_x + 16, btm_y + 12, "BROWSE COURSE  |  CLICK FAIRWAY TO AIM SHOT", COLOR_RGB(255, 238, 120), true);
+        draw_text(rc, btm_x + 16, btm_y + 44,
+                  "SCROLL MOUSE TO SCREEN EDGES OR DRAG RIGHT-BUTTON TO PAN  |  WHEEL / Z+ ZOOM  |  [K] CADDY SHACK",
+                  COLOR_RGB(190, 220, 248), true);
+        int aim_x = rc->width - 188;
+        draw_beveled_pill(rc, aim_x, btm_y + 14, 170, 52,
+                          COLOR_RGB(48, 138, 72), COLOR_RGB(125, 240, 145), COLOR_RGB(18, 52, 28), 245);
+        draw_text_2x(rc, aim_x + 22, btm_y + 28, "AIM SHOT", COLOR_RGB(255, 255, 255), true);
     } else {
-        /* PLAY MODE HUD */
+        /* PLAY SHOOTING MODE HUD */
         /* 5 Oval Shot-Shaping Tabs above Bottom Card */
         int tab_y = rc->height - 118;
         const char *shape_lbl[SHOT_SHAPE_COUNT] = { "NORM", "LOB", "PNCH", "DRAW", "FADE" };
@@ -4240,9 +4431,10 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
         draw_text(rc, card_x + 10, card_y + 43, l3, COLOR_RGB(28, 36, 86), false);
         draw_text(rc, card_x + 10, card_y + 60, l4, COLOR_RGB(18, 24, 62), false);
 
-        /* Giant Clean Dynamic Swing Gauge (NO how-to text underneath!) */
-        int sg_x = 456, sg_y = rc->height - 88, sg_w = rc->width - 466, sg_h = 80;
-        if (sg_w < 180) sg_w = 180;
+        /* Giant Clean Dynamic Swing Gauge + BROWSE pill */
+        int br_w = 84;
+        int sg_x = 456, sg_y = rc->height - 88, sg_w = rc->width - 466 - br_w - 6, sg_h = 80;
+        if (sg_w < 160) sg_w = 160;
         draw_beveled_pill(rc, sg_x, sg_y, sg_w, sg_h,
                           COLOR_RGB(30, 42, 68), COLOR_RGB(145, 160, 220), COLOR_RGB(14, 20, 34), 240);
 
@@ -4267,6 +4459,12 @@ void render_hud(RenderContext *rc, const GolfState *gs) {
         int needle_x = trk_x + (trk_w * gs->swing.cursor_pos) / FIXED_ONE;
         draw_rect(rc, needle_x - 2, trk_y - 4, 5, trk_h + 8, COLOR_RGB(255, 255, 255));
         draw_rect_border(rc, needle_x - 3, trk_y - 5, 7, trk_h + 10, COLOR_RGB(20, 20, 20));
+
+        int br_x = rc->width - 94;
+        draw_beveled_pill(rc, br_x, sg_y, br_w, sg_h,
+                          COLOR_RGB(78, 52, 42), COLOR_RGB(215, 155, 115), COLOR_RGB(34, 20, 16), 240);
+        draw_text(rc, br_x + 16, sg_y + 24, "BROWSE", COLOR_RGB(255, 235, 180), true);
+        draw_text(rc, br_x + 18, sg_y + 44, "[RMB]", COLOR_RGB(205, 190, 160), true);
     }
 
     /* 8. Floating Notification Banner */

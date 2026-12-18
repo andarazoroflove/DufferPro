@@ -67,6 +67,14 @@ typedef enum {
     FEAT_CADDY_SHACK = 15,/* Standalone Caddy Shack Building */
     FEAT_FESTIVAL_TENT = 16, /* Burning Man Festival Rave Dome */
     FEAT_JOSHUA_TREE = 17,/* La Playa Mojave Joshua Tree */
+    FEAT_CACTUS = 18,     /* Explicit Desert Saguaro / Barrel Cactus */
+    FEAT_DESERT_PALM = 19,/* Explicit Oasis / Date / Fan Palm */
+    FEAT_DESERT_ROCK = 20,/* Explicit Desert Sandstone / Canyon Boulder */
+    FEAT_DESERT_BUSH = 21,/* Explicit Desert Agave / Sagebrush / Creosote */
+    FEAT_DEAD_TREE = 22,  /* Explicit Haunted Gnarled / Dead Tree */
+    FEAT_AUTUMN_TREE = 23,/* Explicit Crimson / Amber Autumn Maple/Oak */
+    FEAT_TOMBSTONE = 24,  /* Explicit Cemetery Tombstone / Crypt */
+    FEAT_THORN_BUSH = 25, /* Explicit Thorn Bramble / Briar Bush */
     FEAT_COUNT
 } FeatureType;
 
@@ -146,6 +154,14 @@ typedef enum {
     TOOL_CADDY_SHACK,
     TOOL_FESTIVAL_TENT,
     TOOL_JOSHUA_TREE,
+    TOOL_CACTUS,
+    TOOL_DESERT_PALM,
+    TOOL_DESERT_ROCK,
+    TOOL_DESERT_BUSH,
+    TOOL_DEAD_TREE,
+    TOOL_AUTUMN_TREE,
+    TOOL_TOMBSTONE,
+    TOOL_THORN_BUSH,
     
     TOOL_COUNT
 } BuildTool;
@@ -635,6 +651,7 @@ typedef struct {
     bool has_custom_aim;    /* True if player explicitly placed aim spot */
     bool has_custom_club;   /* True if player explicitly cycled/selected club */
     bool aim_planted;       /* True if player locked aim flag and camera returned to golfer */
+    bool shooting_mode;     /* True only after user clicks course / enters shot mode; false = free browse */
     int32_t shot_origin_gx; /* Launch tile coordinates to allow hitting out of obstacles */
     int32_t shot_origin_gy;
     fixed ball_trail_x[PLAYER_TRAIL_LEN];

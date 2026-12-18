@@ -462,18 +462,32 @@ void golf_generate_terrain_scaled(GolfState *gs, uint32_t seed, int trees, int b
             if (gs->grid[x][y].surface == SURF_ROUGH) {
                 uint32_t r = core_rand() % 100;
                 if ((int)r < tree_pct) {
-                    uint32_t tr = core_rand() % 5;
-                    if (tr == 0) gs->grid[x][y].feature = FEAT_PINE;
-                    else if (tr == 1) gs->grid[x][y].feature = FEAT_OAK;
-                    else if (tr == 2) gs->grid[x][y].feature = FEAT_PALM;
-                    else if (tr == 3) gs->grid[x][y].feature = FEAT_FLOWERING;
-                    else gs->grid[x][y].feature = (gs->theme == THEME_LA_PLAYA) ? FEAT_JOSHUA_TREE : FEAT_PINE;
+                    uint32_t tr = core_rand() % 10;
+                    if (tr <= 2) gs->grid[x][y].feature = FEAT_PINE;
+                    else if (tr <= 4) gs->grid[x][y].feature = FEAT_OAK;
+                    else if (tr <= 6) gs->grid[x][y].feature = FEAT_PALM;
+                    else if (tr <= 8) gs->grid[x][y].feature = FEAT_FLOWERING;
+                    else {
+                        /* Subtle seamless cross-board natural accents */
+                        if (gs->theme == THEME_LA_PLAYA) gs->grid[x][y].feature = FEAT_JOSHUA_TREE;
+                        else if (gs->theme == THEME_VALKENVANIA) gs->grid[x][y].feature = FEAT_FLOWERING;
+                        else gs->grid[x][y].feature = (core_rand() & 1) ? FEAT_AUTUMN_TREE : FEAT_JOSHUA_TREE;
+                    }
                     obstacle_count++;
                 } else if ((int)r < tree_pct + bush_pct) {
-                    gs->grid[x][y].feature = FEAT_BUSH;
+                    if ((core_rand() % 7) == 0) {
+                        gs->grid[x][y].feature = (gs->theme == THEME_BUSHWOOD) ? FEAT_THORN_BUSH :
+                                                 ((gs->theme == THEME_LA_PLAYA) ? FEAT_BUSH : FEAT_DESERT_BUSH);
+                    } else {
+                        gs->grid[x][y].feature = FEAT_BUSH;
+                    }
                     obstacle_count++;
                 } else if ((int)r < tree_pct + bush_pct + rock_pct) {
-                    gs->grid[x][y].feature = FEAT_ROCK;
+                    if ((core_rand() % 6) == 0 && gs->theme == THEME_BUSHWOOD) {
+                        gs->grid[x][y].feature = FEAT_DESERT_ROCK;
+                    } else {
+                        gs->grid[x][y].feature = FEAT_ROCK;
+                    }
                     obstacle_count++;
                 }
             }
@@ -1271,6 +1285,7 @@ void golf_replay_hole(GolfState *gs) {
     gs->score_rel_par = 0;
     gs->hole_completed = false;
     gs->aim_planted = false;
+    gs->shooting_mode = false;
     gs->caddy_eaten = false;
     gs->caddy_eaten_timer = 0;
     gs->raver_passed_out_timer = 0;
@@ -1338,6 +1353,7 @@ void golf_init(GolfState *gs) {
     gs->current_tool = TOOL_FAIRWAY;
     gs->edit_phase = EDIT_PHASE_CHOOSING;
     gs->aim_planted = false;
+    gs->shooting_mode = false;
     gs->brush_size = 1;
     gs->club_funds = 99300; /* Classic SimGolf starting treasury */
     gs->tournament_purse = 60000;
@@ -1490,6 +1506,7 @@ void golf_reset_ball_to_tee(GolfState *gs) {
     gs->swing.state = SWING_STATE_READY;
     gs->swing.cursor_pos = gs->swing.sweetspot_center;
     gs->aim_planted = false;
+    gs->shooting_mode = false;
     gs->strokes = 0;
     gs->score_rel_par = 0;
     gs->hole_completed = false;
@@ -1514,9 +1531,11 @@ void golf_set_mode(GolfState *gs, GameMode mode) {
     gs->mode = mode;
     if (mode == MODE_PLAY) {
         gs->aim_planted = false;
-        set_banner(gs, "PLAY MODE - AIM RETICLE & PRESS [A] TO LOCK", 120);
+        gs->shooting_mode = false;
+        set_banner(gs, "BROWSE COURSE - EDGE SCROLL OR CLICK TO AIM SHOT", 120);
     } else if (mode == MODE_BUILD) {
         gs->edit_phase = EDIT_PHASE_CHOOSING;
+        gs->shooting_mode = false;
         set_banner(gs, "COURSE ARCHITECT - [L1]/[R1] SELECT ITEM, [A] CONFIRM", 120);
     }
 }
@@ -1744,7 +1763,15 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
         case TOOL_TV_TOWER:
         case TOOL_CADDY_SHACK:
         case TOOL_FESTIVAL_TENT:
-        case TOOL_JOSHUA_TREE: {
+        case TOOL_JOSHUA_TREE:
+        case TOOL_CACTUS:
+        case TOOL_DESERT_PALM:
+        case TOOL_DESERT_ROCK:
+        case TOOL_DESERT_BUSH:
+        case TOOL_DEAD_TREE:
+        case TOOL_AUTUMN_TREE:
+        case TOOL_TOMBSTONE:
+        case TOOL_THORN_BUSH: {
             FeatureType ft = FEAT_PINE;
             if (gs->current_tool == TOOL_OAK) ft = FEAT_OAK;
             else if (gs->current_tool == TOOL_PALM) ft = FEAT_PALM;
@@ -1760,6 +1787,14 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
             else if (gs->current_tool == TOOL_CADDY_SHACK) ft = FEAT_CADDY_SHACK;
             else if (gs->current_tool == TOOL_FESTIVAL_TENT) ft = FEAT_FESTIVAL_TENT;
             else if (gs->current_tool == TOOL_JOSHUA_TREE) ft = FEAT_JOSHUA_TREE;
+            else if (gs->current_tool == TOOL_CACTUS) ft = FEAT_CACTUS;
+            else if (gs->current_tool == TOOL_DESERT_PALM) ft = FEAT_DESERT_PALM;
+            else if (gs->current_tool == TOOL_DESERT_ROCK) ft = FEAT_DESERT_ROCK;
+            else if (gs->current_tool == TOOL_DESERT_BUSH) ft = FEAT_DESERT_BUSH;
+            else if (gs->current_tool == TOOL_DEAD_TREE) ft = FEAT_DEAD_TREE;
+            else if (gs->current_tool == TOOL_AUTUMN_TREE) ft = FEAT_AUTUMN_TREE;
+            else if (gs->current_tool == TOOL_TOMBSTONE) ft = FEAT_TOMBSTONE;
+            else if (gs->current_tool == TOOL_THORN_BUSH) ft = FEAT_THORN_BUSH;
             
             if (gs->grid[gx][gy].surface != SURF_WATER && gs->grid[gx][gy].surface != SURF_TEE && gs->grid[gx][gy].surface != SURF_GREEN) {
                 int32_t cost = golf_get_tool_cost(gs->current_tool);
@@ -3854,7 +3889,9 @@ void golf_golfer_arrive_at_ball(GolfState *gs) {
     gs->golfer.state = GOLFER_STATE_READY;
     gs->golfer.walk_anim_frame = 0;
     gs->golfer.facing_angle = gs->aim_angle;
-    
+    gs->shooting_mode = false;
+    gs->aim_planted = false;
+
     gs->caddy.state = CADDY_STATE_READY;
     gs->caddy.facing_angle = gs->aim_angle;
 }
@@ -3948,7 +3985,9 @@ const char *golf_get_tool_name(BuildTool tool) {
         "PINE TREE", "OAK TREE", "PALM TREE", "CHERRY BLOSSOM",
         "FLOWERING BUSH", "WILDFLOWERS", "BOULDER ROCK", "FOUNTAIN",
         "SNACK SHACK", "LIGHTHOUSE", "WCKS TV TOWER", "CLUBHOUSE",
-        "CADDY SHACK", "FESTIVAL TENT", "JOSHUA TREE"
+        "CADDY SHACK", "FESTIVAL TENT", "JOSHUA TREE", "SAGUARO CACTUS",
+        "DESERT PALM", "RED SANDSTONE", "AGAVE SCRUB", "GNARLED OAK",
+        "AUTUMN MAPLE", "TOMBSTONE", "THORN BRAMBLE"
     };
     if (tool >= 0 && tool < TOOL_COUNT) return names[tool];
     return "UNKNOWN";

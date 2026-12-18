@@ -1,411 +1,360 @@
+#define SDL_MAIN_HANDLED
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include <SDL2/SDL.h>
 #include "golf_core.h"
-#include "golf_render.h"
+#include "golf_save.h"
+#include "sim_sprites.h"
+#include "gpu_render.h"
+
+static bool is_playing_surf(uint8_t s) {
+    return (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN ||
+            s == SURF_SAND || s == SURF_BRIDGE);
+}
+
+static bool check_caddy_shack(const GolfState *gs, const char *label, int seed_idx) {
+    int gw = (gs->grid_w > 0 && gs->grid_w <= GRID_W) ? gs->grid_w : 32;
+    int gh = (gs->grid_h > 0 && gs->grid_h <= GRID_H) ? gs->grid_h : 64;
+    if (!gs->has_caddy_shack) {
+        printf("[FAIL] %s #%d: has_caddy_shack is false\n", label, seed_idx);
+        return false;
+    }
+    int cs_count = 0;
+    int found_x = -1, found_y = -1;
+    for (int y = 0; y < gh; ++y) {
+        for (int x = 0; x < gw; ++x) {
+            if (gs->grid[x][y].feature == FEAT_CADDY_SHACK) {
+                cs_count++;
+                found_x = x;
+                found_y = y;
+            }
+        }
+    }
+    if (cs_count != 1) {
+        printf("[FAIL] %s #%d: expected 1 FEAT_CADDY_SHACK in %dx%d, got %d\n",
+               label, seed_idx, gw, gh, cs_count);
+        return false;
+    }
+    int cx = gs->caddy_shack_gx;
+    int cy = gs->caddy_shack_gy;
+    if (cx < 0 || cx >= gw || cy < 0 || cy >= gh) {
+        printf("[FAIL] %s #%d: CS(%d,%d) out of active bounds %dx%d\n",
+               label, seed_idx, cx, cy, gw, gh);
+        return false;
+    }
+    if (cx != found_x || cy != found_y) {
+        printf("[FAIL] %s #%d: CS coords(%d,%d) != grid tile(%d,%d)\n",
+               label, seed_idx, cx, cy, found_x, found_y);
+        return false;
+    }
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+            uint8_t s = gs->grid[nx][ny].surface;
+            if (is_playing_surf(s)) {
+                printf("[FAIL] %s #%d: CS(%d,%d) touches playing surf=%u at (%d,%d)\n",
+                       label, seed_idx, cx, cy, (unsigned)s, nx, ny);
+                return false;
+            }
+        }
+    }
+    int n_holes = (gs->hole_count > 1) ? gs->hole_count : 1;
+    for (int h = 0; h < n_holes; ++h) {
+        int32_t tx = (gs->hole_count > 1) ? gs->holes[h].tee_gx : gs->tee_gx;
+        int32_t ty = (gs->hole_count > 1) ? gs->holes[h].tee_gy : gs->tee_gy;
+        int32_t px_h = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
+        int32_t py_h = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
+        int32_t vx = px_h - tx;
+        int32_t vy = py_h - ty;
+        int32_t l2 = vx * vx + vy * vy;
+        if (l2 > 0) {
+            int32_t px = cx - tx;
+            int32_t py = cy - ty;
+            int32_t dot = px * vx + py * vy;
+            int32_t margin = l2 / 12;
+            if (dot >= -margin && dot <= l2 + margin) {
+                int32_t cross = px * vy - py * vx;
+                if ((int64_t)cross * (int64_t)cross < 36LL * (int64_t)l2) {
+                    printf("[FAIL] %s #%d: CS(%d,%d) inside hole %d corridor tee(%d,%d)->pin(%d,%d)\n",
+                           label, seed_idx, cx, cy, h + 1, tx, ty, px_h, py_h);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
 
 int main(void) {
     static GolfState gs;
-    static RenderContext rc;
-    static uint32_t fb[1920 * 1080];
-    static uint32_t hud[1920 * 1080];
+    static GolfState gs_loaded;
+    static GpuRenderContext rc;
 
-    printf("=== DUFFER-PRO VERIFICATION TEST (1920x1080 FULLSCREEN + PEOPLE + CADDY SHACK) ===\n");
-    golf_init(&gs);
-    render_init_sized(&rc, fb, DEFAULT_SCREEN_W, DEFAULT_SCREEN_H);
-    rc.hud_framebuffer = hud;
+    printf("=== DUFFER-PRO 2.0 VERIFICATION SUITE (1920x1080 GPU RENDER + 9-HOLE) ===\n");
 
-    /* 0. Automated Caddy Shack Off-Hole Assertion across default + 3 themes + 20 random seeds */
-    int cs_failures = 0;
-    for (int test_idx = 0; test_idx < 23; ++test_idx) {
-        if (test_idx == 0) {
-            golf_init(&gs);
-        } else if (test_idx == 1) {
-            golf_set_theme(&gs, THEME_LA_PLAYA);
-            golf_generate_hole_keep_theme(&gs, 777123);
-        } else if (test_idx == 2) {
-            golf_set_theme(&gs, THEME_VALKENVANIA);
-            golf_generate_hole_keep_theme(&gs, 999321);
+    /* 1. Automated Caddy Shack Off-Hole Check: 10 1-hole seeds + 10 9-hole seeds */
+    int cs_fail_1h = 0;
+    for (int i = 0; i < 10; ++i) {
+        golf_init(&gs);
+        golf_set_theme(&gs, (CourseTheme)(i % THEME_COUNT));
+        if (i == 0) {
+            /* Default Bushwood hole */
         } else {
-            golf_set_theme(&gs, (CourseTheme)(test_idx % 3));
-            golf_generate_hole_keep_theme(&gs, 100000u + (uint32_t)test_idx * 7919u);
+            golf_generate_hole_keep_theme(&gs, 100001u + (uint32_t)i * 7919u);
         }
-        bool ok = gs.has_caddy_shack;
-        int cs_count = 0;
-        for (int yy = 0; yy < GRID_H; ++yy) {
-            for (int xx = 0; xx < GRID_W; ++xx) {
-                if (gs.grid[xx][yy].feature == FEAT_CADDY_SHACK) cs_count++;
-            }
-        }
-        if (cs_count != 1) {
-            printf("[FAIL] test=%d expected exactly 1 FEAT_CADDY_SHACK, got %d\n", test_idx, cs_count);
-            ok = false;
-        }
-        int cx = gs.caddy_shack_gx, cy = gs.caddy_shack_gy;
-        if (ok) {
-            for (int dy = -2; dy <= 2 && ok; ++dy) {
-                for (int dx = -2; dx <= 2 && ok; ++dx) {
-                    int nx = cx + dx, ny = cy + dy;
-                    if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) continue;
-                    uint8_t s = gs.grid[nx][ny].surface;
-                    if (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN || s == SURF_SAND || s == SURF_BRIDGE) {
-                        printf("[FAIL] test=%d CS(%d,%d) touches playing surf=%d at (%d,%d)\n", test_idx, cx, cy, s, nx, ny);
-                        ok = false;
-                    }
-                }
-            }
-            int32_t vx = gs.pin_gx - gs.tee_gx;
-            int32_t vy = gs.pin_gy - gs.tee_gy;
-            int32_t l2 = vx * vx + vy * vy;
-            if (ok && l2 > 0) {
-                int32_t px = cx - gs.tee_gx;
-                int32_t py = cy - gs.tee_gy;
-                int32_t dot = px * vx + py * vy;
-                int32_t margin = l2 / 12;
-                if (dot >= -margin && dot <= l2 + margin) {
-                    int32_t cross = px * vy - py * vx;
-                    if (cross * cross < 36 * l2) {
-                        printf("[FAIL] test=%d CS(%d,%d) inside tee(%d,%d)->pin(%d,%d) corridor!\n",
-                               test_idx, cx, cy, gs.tee_gx, gs.tee_gy, gs.pin_gx, gs.pin_gy);
-                        ok = false;
-                    }
-                }
-            }
-        } else {
-            printf("[FAIL] test=%d missing caddy shack!\n", test_idx);
-        }
-        if (!ok) cs_failures++;
+        if (!check_caddy_shack(&gs, "1-HOLE", i)) cs_fail_1h++;
     }
-    printf("[ASSERT] Caddy Shack Off-Hole Check (23 maps): %d failures\n", cs_failures);
-    if (cs_failures > 0) return 1;
+    printf("[ASSERT] 1-Hole Caddy Shack Off-Hole (10 seeds, 3 themes): %d failures\n", cs_fail_1h);
+
+    int cs_fail_9h = 0;
+    for (int i = 0; i < 10; ++i) {
+        golf_init(&gs);
+        golf_set_theme(&gs, (CourseTheme)(i % THEME_COUNT));
+        golf_generate_9hole_course(&gs, 550001u + (uint32_t)i * 12347u);
+        if (!check_caddy_shack(&gs, "9-HOLE", i)) cs_fail_9h++;
+    }
+    printf("[ASSERT] 9-Hole Caddy Shack Off-Hole (10 seeds, 3 themes): %d failures\n", cs_fail_9h);
+    if (cs_fail_1h > 0 || cs_fail_9h > 0) return 1;
+
+    /* 2. Save / Load Binary Round-Trip Test (9-hole 96x96 course) */
+    const char *test_save = "saves/test_verify.duf";
     golf_init(&gs);
-    
-    /* 1. Splash Screen */
-    gs.mode = MODE_SPLASH;
-    rc.tick_count = 15;
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_splash_pro.bmp");
-    printf("[1/7] Saved screenshot_splash_pro.bmp (1024x768)\n");
-    
-    /* 2. Play Mode (Tee & Clubhouse view with Caddy and Spectators) */
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_9hole_course(&gs, 20261218u);
+    int edit_x = 12, edit_y = 14;
+    gs.grid[edit_x][edit_y].surface = SURF_ROUGH;
+    gs.grid[edit_x][edit_y].feature = FEAT_FLOWERING;
+    gs.grid[edit_x][edit_y].variant = 5;
+    if (!golf_save_course(&gs, test_save)) {
+        printf("[FAIL] golf_save_course failed to write %s\n", test_save);
+        return 1;
+    }
+    memset(&gs_loaded, 0, sizeof(gs_loaded));
+    if (!golf_load_course(&gs_loaded, test_save)) {
+        printf("[FAIL] golf_load_course failed to read %s\n", test_save);
+        return 1;
+    }
+    bool save_ok = (gs_loaded.grid_w == 96 &&
+                    gs_loaded.grid_h == 96 &&
+                    gs_loaded.hole_count == 9 &&
+                    gs_loaded.grid[edit_x][edit_y].feature == FEAT_FLOWERING &&
+                    gs_loaded.grid[edit_x][edit_y].variant == 5);
+    for (int h = 0; h < 9 && save_ok; ++h) {
+        if (gs_loaded.holes[h].tee_gx != gs.holes[h].tee_gx ||
+            gs_loaded.holes[h].tee_gy != gs.holes[h].tee_gy ||
+            gs_loaded.holes[h].pin_gx != gs.holes[h].pin_gx ||
+            gs_loaded.holes[h].pin_gy != gs.holes[h].pin_gy ||
+            gs_loaded.holes[h].par != gs.holes[h].par) {
+            save_ok = false;
+        }
+    }
+    remove(test_save);
+    if (!save_ok) {
+        printf("[FAIL] Save/Load round-trip mismatch! gw=%d gh=%d holes=%d feat=%u var=%u\n",
+               gs_loaded.grid_w, gs_loaded.grid_h, gs_loaded.hole_count,
+               (unsigned)gs_loaded.grid[edit_x][edit_y].feature,
+               (unsigned)gs_loaded.grid[edit_x][edit_y].variant);
+        return 1;
+    }
+    printf("[ASSERT] Save/Load Round-Trip (96x96, 9 holes + edited tile): PASS\n");
+
+    /* 3. Harmonious Build Mode Check (TOOL_LANDSCAPE_MIX across 6x2 rough strip) */
+    golf_init(&gs);
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_9hole_course(&gs, 90125u);
+    gs.mode = MODE_BUILD;
+    gs.harmonious_build = true;
+    gs.brush_size = 1;
+    golf_set_build_category(&gs, BUILD_CAT_SCENERY);
+    golf_set_tool(&gs, TOOL_LANDSCAPE_MIX);
+    int base_x = -1, base_y = -1;
+    for (int y = 4; y < 86 && base_x < 0; ++y) {
+        for (int x = 4; x < 86; ++x) {
+            bool all_rough = true;
+            for (int dy = 0; dy < 2 && all_rough; ++dy) {
+                for (int dx = 0; dx < 6; ++dx) {
+                    if (gs.grid[x + dx][y + dy].surface != SURF_ROUGH) {
+                        all_rough = false;
+                        break;
+                    }
+                }
+            }
+            if (all_rough) { base_x = x; base_y = y; break; }
+        }
+    }
+    if (base_x < 0) {
+        printf("[FAIL] Could not find 6x2 rough strip for harmonious build test\n");
+        return 1;
+    }
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 6; ++dx) {
+            gs.grid[base_x + dx][base_y + dy].feature = FEAT_NONE;
+            gs.grid[base_x + dx][base_y + dy].variant = 0;
+        }
+    }
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 6; ++dx) {
+            golf_build_apply_tool(&gs, base_x + dx, base_y + dy);
+        }
+    }
+    bool var_seen[8] = { false };
+    bool feat_seen[64] = { false };
+    int distinct_vars = 0, distinct_feats = 0, placed = 0;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 6; ++dx) {
+            uint8_t f = gs.grid[base_x + dx][base_y + dy].feature;
+            uint8_t v = gs.grid[base_x + dx][base_y + dy].variant & 7u;
+            if (f != FEAT_NONE) {
+                placed++;
+                if (f < 64 && !feat_seen[f]) { feat_seen[f] = true; distinct_feats++; }
+                if (!var_seen[v]) { var_seen[v] = true; distinct_vars++; }
+            }
+        }
+    }
+    printf("[ASSERT] Harmonious Build (TOOL_LANDSCAPE_MIX 6x2): placed=%d, distinct_variants=%d, distinct_features=%d\n",
+           placed, distinct_vars, distinct_feats);
+    if (distinct_vars < 3 && distinct_feats < 3) {
+        printf("[FAIL] Harmonious build lacked variety!\n");
+        return 1;
+    }
+
+    /* 4. Initialize SDL2 Software Renderer at 1920x1080 */
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        printf("[FAIL] SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    const int W = 1920, H = 1080;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) {
+        printf("[FAIL] SDL_CreateRGBSurfaceWithFormat failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_Renderer *ren = SDL_CreateSoftwareRenderer(surf);
+    if (!ren) {
+        printf("[FAIL] SDL_CreateSoftwareRenderer failed: %s\n", SDL_GetError());
+        SDL_FreeSurface(surf);
+        SDL_Quit();
+        return 1;
+    }
+    if (!gpu_render_init(&rc, ren, W, H)) {
+        printf("[FAIL] gpu_render_init failed!\n");
+        SDL_DestroyRenderer(ren);
+        SDL_FreeSurface(surf);
+        SDL_Quit();
+        return 1;
+    }
+    printf("[INIT] SDL2 Software Renderer ready (%dx%d), sprites=%d\n", W, H, SIM_SPR_COUNT);
+
+    /* 5. Scroll FPS Benchmark on 96x96 9-hole board (software renderer!) */
+    golf_init(&gs);
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_9hole_course(&gs, 1234567u);
     golf_set_mode(&gs, MODE_PLAY);
-    render_center_camera_on(&rc, gs.tee_gx - 1, gs.tee_gy - 1, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 90);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_play_pro.bmp");
-    printf("[2/7] Saved screenshot_play_pro.bmp (Tee: %d,%d, Clubhouse: %d,%d, Rating: %d%%, Fun Stars: %d)\n",
-           gs.tee_gx, gs.tee_gy, gs.clubhouse_gx, gs.clubhouse_gy, gs.fun_rating, (gs.fun_rating * 5) / 100);
-    
-    /* 3. Design Mode: Scenery Palette */
+    for (int t = 0; t < 180; ++t) golf_tick(&gs);
+    rc.zoom = 0.72f;
+    rc.zoom_idx = 2;
+    gpu_center_camera_on(&rc, gs.tee_gx, gs.tee_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    rc.tick_count = 1;
+    gpu_render_frame(&rc, &gs); /* warm-up chunk cache */
+
+    Uint32 t0 = SDL_GetTicks();
+    const int FRAMES = 30;
+    for (int f = 0; f < FRAMES; ++f) {
+        rc.camera_x -= 14.0f;
+        rc.camera_y += 7.0f;
+        rc.tick_count++;
+        gpu_render_frame(&rc, &gs);
+    }
+    Uint32 t1 = SDL_GetTicks();
+    double avg_ms = (double)(t1 - t0) / (double)FRAMES;
+    double est_fps = (avg_ms > 0.01) ? (1000.0 / avg_ms) : 999.0;
+    printf("[PERF] 1920x1080 96x96 9-Hole 30-frame SCROLL (SDL Software Renderer): %.2f ms/frame (%.1f FPS)\n",
+           avg_ms, est_fps);
+
+    /* 6. Capture all 6 1920x1080 screenshots */
+    /* 6a. Splash */
+    gs.mode = MODE_SPLASH;
+    rc.tick_count = 45;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_splash.bmp");
+    printf("[1/6] Saved verify_v2_splash.bmp\n");
+
+    /* 6b. Setup (9-hole selected) */
+    gs.mode = MODE_SETUP;
+    gs.setup_hole_count = 9;
+    rc.tick_count = 60;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_setup.bmp");
+    printf("[2/6] Saved verify_v2_setup.bmp\n");
+
+    /* 6c. 9-Hole Bushwood Play (Tee 1 / Clubhouse / Danny / Caddy / Rivals / HUD / Radar) */
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_9hole_course(&gs, 1234567u);
+    golf_set_mode(&gs, MODE_PLAY);
+    for (int t = 0; t < 90; ++t) golf_tick(&gs);
+    rc.zoom = 0.72f;
+    rc.zoom_idx = 2;
+    gpu_center_camera_on(&rc, gs.tee_gx, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    rc.tick_count = 120;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_9hole_bushwood.bmp");
+    printf("[3/6] Saved verify_v2_9hole_bushwood.bmp (Par=%d, Tee=%d,%d, CH=%d,%d, CS=%d,%d)\n",
+           gs.total_par, gs.tee_gx, gs.tee_gy, gs.clubhouse_gx, gs.clubhouse_gy, gs.caddy_shack_gx, gs.caddy_shack_gy);
+
+    /* 6d. 9-Hole Bushwood Build Mode (Scenery / Harmonious Mix dock + HD thumbnails) */
     golf_set_mode(&gs, MODE_BUILD);
     golf_set_build_category(&gs, BUILD_CAT_SCENERY);
-    golf_set_tool(&gs, TOOL_FLOWERING);
-    rc.mouse_gx = gs.tee_gx + 2;
-    rc.mouse_gy = gs.tee_gy - 3;
+    golf_set_tool(&gs, TOOL_LANDSCAPE_MIX);
+    gs.harmonious_build = true;
+    rc.mouse_gx = gs.tee_gx + 3;
+    rc.mouse_gy = gs.tee_gy - 4;
     rc.mouse_valid = true;
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_design_pro.bmp");
-    printf("[3/7] Saved screenshot_design_pro.bmp (Category: SCENERY, Tool: CHERRY BLOSSOM)\n");
-    
-    /* 4. Terrain Sculpting Test: Raise and Lower */
-    printf("\n--- Testing Terrain Raising & Lowering ---\n");
-    uint8_t old_elev = gs.grid[gs.tee_gx + 2][gs.tee_gy - 2].elevation;
-    golf_raise_terrain(&gs, gs.tee_gx + 2, gs.tee_gy - 2, 2);
-    printf("Raised terrain: %d -> %d, AudioEvent=%d (Expected 19/TERRAIN_SCULPT)\n",
-           old_elev, gs.grid[gs.tee_gx + 2][gs.tee_gy - 2].elevation, gs.audio_event);
-    gs.audio_event = AUDIO_EVT_NONE;
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_sculpt_pro.bmp");
-    printf("[4/7] Saved screenshot_sculpt_pro.bmp\n");
-    
-    /* 5. Aiming & Ball Flight */
-    golf_set_mode(&gs, MODE_PLAY);
-    render_center_camera_on(&rc, gs.tee_gx, gs.tee_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    
-    golf_swing_click(&gs); /* Click 1 */
-    for (int t = 0; t < 55; ++t) golf_tick(&gs);
-    golf_swing_click(&gs); /* Click 2 */
-    while (gs.swing.cursor_pos > gs.swing.sweetspot_center + 600) golf_tick(&gs);
-    golf_swing_click(&gs); /* Click 3 */
-    printf("Driver Strike: Ball state=%d, vz=%.2f, AudioEvent=%d (Expected 1/SWING_DRIVER)\n",
-           gs.ball.state, (float)FROM_FIXED(gs.ball.vz), gs.audio_event);
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    for (int t = 0; t < 30; ++t) golf_tick(&gs);
-    int32_t bgx = FROM_FIXED(gs.ball.x);
-    int32_t bgy = FROM_FIXED(gs.ball.y);
-    render_center_camera_on(&rc, bgx, bgy, FROM_FIXED(gs.ball.ground_z) / HEIGHT_STEP_PX);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_flight_pro.bmp");
-    printf("[5/7] Saved screenshot_flight_pro.bmp (Apex Height=%.1f px)\n", (float)FROM_FIXED(gs.ball.z - gs.ball.ground_z));
-    
-    /* Settle ball */
-    while (gs.ball.state != BALL_IDLE) golf_tick(&gs);
-    
-    /* 6. Golfer & Caddy Walking */
-    for (int t = 0; t < 25; ++t) golf_tick(&gs);
-    int32_t ggx = FROM_FIXED(gs.golfer.x);
-    int32_t ggy = FROM_FIXED(gs.golfer.y);
-    render_center_camera_on(&rc, ggx, ggy, gs.grid[ggx][ggy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_walking_pro.bmp");
-    printf("[6/7] Saved screenshot_walking_pro.bmp (Golfer at %d,%d, Caddy State=%d)\n", ggx, ggy, gs.caddy.state);
-    
-    /* 7. Putting & Cup Sink with Gallery Celebration */
-    gs.ball.x = TO_FIXED(gs.pin_gx) + FIXED_HALF + 16384;
-    gs.ball.y = TO_FIXED(gs.pin_gy) + FIXED_HALF;
-    gs.ball.ground_z = golf_get_ground_z_fixed(&gs, gs.ball.x, gs.ball.y);
-    gs.ball.z = gs.ball.ground_z;
-    gs.ball.state = BALL_IDLE;
-    gs.ball.current_surf = SURF_GREEN;
-    gs.current_club = CLUB_PT;
-    gs.aim_target_x = TO_FIXED(gs.pin_gx) + FIXED_HALF;
-    gs.aim_target_y = TO_FIXED(gs.pin_gy) + FIXED_HALF;
-    gs.aim_angle = 128;
-    gs.aim_distance_yds = 2;
-    gs.swing.state = SWING_STATE_READY;
-    gs.hole_completed = false;
-    
-    golf_swing_click(&gs);
-    gs.swing.locked_power = 14000;
-    gs.swing.state = SWING_STATE_ACCURACY;
-    gs.swing.cursor_pos = gs.swing.sweetspot_center;
-    golf_swing_click(&gs);
-    printf("Putt Strike: AudioEvent=%d (Expected 4/SWING_PUTTER)\n", gs.audio_event);
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    bool sink_ok = false;
-    for (int t = 0; t < 100; ++t) {
-        golf_tick(&gs);
-        if (gs.hole_completed ||
-            gs.audio_event == AUDIO_EVT_CUP_SINK ||
-            gs.audio_event == AUDIO_EVT_BIRDIE_FANFARE ||
-            gs.audio_event == AUDIO_EVT_SAD_TROMBONE) {
-            sink_ok = true;
-            printf("Cup Sunk! AudioEvent=%d (Fanfare/Sink), CaddyState=%d (Celebrating!)\n",
-                   gs.audio_event, gs.caddy.state);
-            gs.audio_event = AUDIO_EVT_NONE;
-            break;
-        }
-    }
-    render_center_camera_on(&rc, gs.pin_gx, gs.pin_gy, gs.grid[gs.pin_gx][gs.pin_gy].elevation);
-    render_pan_camera(&rc, 0, 60);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_holed_pro.bmp");
-    printf("[7/8] Saved screenshot_holed_pro.bmp (Cup Sink: %s)\n", sink_ok ? "SUCCESS" : "FAILED");
-    
-    /* 8. Beverage Cart Driving & Whistling */
-    gs.bev_cart.active = true;
-    gs.bev_cart.x = TO_FIXED(gs.tee_gx - 1) + FIXED_HALF;
-    gs.bev_cart.y = TO_FIXED(gs.tee_gy - 3) + FIXED_HALF;
-    gs.bev_cart.current_z = golf_get_ground_z_fixed(&gs, gs.bev_cart.x, gs.bev_cart.y);
-    gs.bev_cart.target_x = TO_FIXED(gs.tee_gx + 2) + FIXED_HALF;
-    gs.bev_cart.target_y = TO_FIXED(gs.tee_gy - 6) + FIXED_HALF;
-    gs.bev_cart.state = BEV_STATE_DRIVING;
-    gs.bev_cart.whistle_timer = 2; /* trigger whistle in 2 ticks */
-    golf_tick(&gs);
-    golf_tick(&gs);
-    printf("Beverage Cart: Active=%d, AudioEvent=%d (Expected 20/BEV_WHISTLE), SpeechTimer=%d\n",
-           gs.bev_cart.active, gs.audio_event, gs.bev_cart.speech_timer);
-    gs.audio_event = AUDIO_EVT_NONE;
-    int32_t bc_gx = FROM_FIXED(gs.bev_cart.x);
-    int32_t bc_gy = FROM_FIXED(gs.bev_cart.y);
-    render_center_camera_on(&rc, bc_gx, bc_gy, FROM_FIXED(gs.bev_cart.current_z) / HEIGHT_STEP_PX);
-    render_pan_camera(&rc, 0, 80);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_beverage_pro.bmp");
-    printf("[8/10] Saved screenshot_beverage_pro.bmp (Beverage Cart Whistling at %d,%d)\n", bc_gx, bc_gy);
-    
-    /* 9. Gopher Pop-Up & Dancing on Course */
-    gs.gopher.state = GOPHER_STATE_HIDDEN;
-    gs.gopher.pop_cooldown = 1;
-    golf_tick(&gs);
-    printf("Gopher Pop-Up: Visible=%d, State=%d (Expected 1/POPPING_UP), AudioEvent=%d (Expected 21/GOPHER_CHUCKLE)\n",
-           gs.gopher.visible, gs.gopher.state, gs.audio_event);
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    /* Advance gopher to dancing state */
-    for (int t = 0; t < 25; ++t) golf_tick(&gs);
-    printf("Gopher Dancing: State=%d (Expected 2/TAUNTING), AnimFrame=%d\n",
-           gs.gopher.state, gs.gopher.anim_frame);
-    render_center_camera_on(&rc, gs.gopher.gx, gs.gopher.gy, gs.grid[gs.gopher.gx][gs.gopher.gy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_gopher_pop.bmp");
-    printf("[9/10] Saved screenshot_gopher_pop.bmp (Gopher dancing at %d,%d)\n", gs.gopher.gx, gs.gopher.gy);
-    
-    /* 10. Ball Rolling into Gopher Hole Hazard */
-    /* Place ball rolling directly toward the gopher hole */
-    int h_gx = gs.gopher.holes[0].gx;
-    int h_gy = gs.gopher.holes[0].gy;
-    gs.ball.x = TO_FIXED(h_gx) - TO_FIXED(1);
-    gs.ball.y = TO_FIXED(h_gy) + FIXED_HALF;
-    gs.ball.ground_z = golf_get_ground_z_fixed(&gs, gs.ball.x, gs.ball.y);
-    gs.ball.z = gs.ball.ground_z;
-    gs.ball.vx = 8000; /* rolling towards hole */
-    gs.ball.vy = 0;
-    gs.ball.vz = 0;
-    gs.ball.state = BALL_ROLLING;
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    bool gopher_gulp_ok = false;
-    for (int t = 0; t < 20; ++t) {
-        golf_tick(&gs);
-        if (gs.audio_event == AUDIO_EVT_GOPHER_GULP || gs.audio_event == AUDIO_EVT_GOPHER_CHUCKLE) {
-            gopher_gulp_ok = true;
-            printf("Ball Swallowed by Gopher Hole! AudioEvent=%d (Expected 22/GOPHER_GULP), Banner: %s\n",
-                   gs.audio_event, gs.banner_text);
-            gs.audio_event = AUDIO_EVT_NONE;
-            break;
-        }
-    }
-    render_center_camera_on(&rc, h_gx, h_gy, gs.grid[h_gx][h_gy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_gopher_trap.bmp");
-    printf("[10/12] Saved screenshot_gopher_trap.bmp (Gopher Hole Trap: %s)\n", gopher_gulp_ok ? "SUCCESS" : "FAILED");
-    
-    /* 11. Carl Spackler Greenskeeper: Dynamite Blasting & Crater Formation */
-    printf("\n--- Testing Carl Spackler Dynamite Attack ---\n");
-    gs.carl.active = true;
-    gs.carl.target_gx = h_gx;
-    gs.carl.target_gy = h_gy;
-    gs.carl.attack_type = CARL_ATTACK_DYNAMITE;
-    gs.carl.plunger_x = TO_FIXED(h_gx + 2) + FIXED_HALF;
-    gs.carl.plunger_y = TO_FIXED(h_gy + 1) + FIXED_HALF;
-    gs.carl.x = gs.carl.plunger_x + TO_FIXED(0.2);
-    gs.carl.y = gs.carl.plunger_y + TO_FIXED(0.2);
-    gs.carl.current_z = golf_get_ground_z_fixed(&gs, gs.carl.x, gs.carl.y);
-    gs.carl.state = CARL_STATE_DYNAMITE_PLUNGE;
-    gs.carl.timer = 13;
-    gs.carl.triggered_effect = false;
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    golf_tick(&gs); /* Timer hits 14: Detonation instant! */
-    printf("Carl Dynamite: AudioEvent=%d (Expected 23/CARL_EXPLOSION), Crater Surface=%d (Expected 4/SAND), Banner: %s\n",
-           gs.audio_event, gs.grid[h_gx][h_gy].surface, gs.banner_text);
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    /* Frame during detonation smoke & blast particles */
-    gs.carl.timer = 20;
-    render_center_camera_on(&rc, h_gx + 1, h_gy, gs.grid[h_gx][h_gy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_carl_dynamite.bmp");
-    printf("[11/12] Saved screenshot_carl_dynamite.bmp (Carl Detonating Dynamite Bomb Crater)\n");
-    
-    /* 12. Carl Spackler Greenskeeper: High-Pressure Water Hose Flood Hazard */
-    printf("\n--- Testing Carl Spackler Hose Flood Attack ---\n");
-    int flood_gx = gs.tee_gx + 4;
-    int flood_gy = gs.tee_gy - 2;
-    gs.carl.active = true;
-    gs.carl.target_gx = flood_gx;
-    gs.carl.target_gy = flood_gy;
-    gs.carl.attack_type = CARL_ATTACK_HOSE;
-    gs.carl.x = TO_FIXED(flood_gx + 1) + FIXED_HALF;
-    gs.carl.y = TO_FIXED(flood_gy) + FIXED_HALF;
-    gs.carl.current_z = golf_get_ground_z_fixed(&gs, gs.carl.x, gs.carl.y);
-    gs.carl.state = CARL_STATE_HOSE_SPRAY;
-    gs.carl.timer = 44;
-    gs.carl.triggered_effect = false;
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    golf_tick(&gs); /* Timer hits 45: Carl hose audio event */
-    int hose_audio = gs.audio_event;
-    for (int t = 46; t <= 50; ++t) golf_tick(&gs); /* Timer hits 50: Water hazard flood! */
-    printf("Carl Hose Flood: AudioEvent=%d (Expected 24/CARL_HOSE), Flooded Surface=%d (Expected 0/WATER), Banner: %s\n",
-           hose_audio, gs.grid[flood_gx][flood_gy].surface, gs.banner_text);
-    gs.audio_event = AUDIO_EVT_NONE;
-    
-    render_center_camera_on(&rc, flood_gx, flood_gy, gs.grid[flood_gx][flood_gy].elevation);
-    render_pan_camera(&rc, 0, 70);
-    render_frame(&rc, &gs);
-    render_save_bmp(&rc, "screenshot_carl_hose.bmp");
-    printf("[12/12] Saved screenshot_carl_hose.bmp (Carl Flooding Course with Water Hose)\n");
-    
-    /* 12b. Benchmark 1920x1080 Fullscreen Scroll FPS + Realistic People + Off-Hole Caddy Shack */
-    render_resize(&rc, fb, hud, 1920, 1080);
-    golf_set_theme(&gs, THEME_BUSHWOOD);
-    golf_generate_hole_keep_theme(&gs, 1234567);
-    golf_set_mode(&gs, MODE_PLAY);
-    golf_set_shot_shape(&gs, SHOT_HIGH_LOB);
-    for (int t = 0; t < 240; ++t) golf_tick(&gs);
-    golf_click_caddy_shack(&gs);
-    gs.gumball_knocked = true;
-    gs.shack_kids[0].state = SHACK_KID_FIGHTING;
-    gs.shack_kids[1].state = SHACK_KID_FIGHTING;
-    int cam_bx = gs.tee_gx;
-    int cam_by = gs.tee_gy - 3;
-    render_center_camera_on(&rc, cam_bx, cam_by, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 50);
+    rc.tick_count = 140;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_9hole_build.bmp");
+    printf("[4/6] Saved verify_v2_9hole_build.bmp\n");
 
-    clock_t t0 = clock();
-    for (int f = 0; f < 60; ++f) {
-        if (f > 0) render_pan_camera(&rc, -6, 3);
-        render_frame(&rc, &gs);
-    }
-    clock_t t1 = clock();
-    double avg_ms = ((double)(t1 - t0) * 1000.0 / (double)CLOCKS_PER_SEC) / 60.0;
-    double est_fps = (avg_ms > 0.01) ? (1000.0 / avg_ms) : 999.0;
-    printf("[PERF] 1920x1080 60-frame SCROLL render avg: %.2f ms/frame (%.1f FPS)\n", avg_ms, est_fps);
-
-    /* Tee & Hole 1 1920x1080 screenshot (Danny, Caddy, Rivals, Spectators, Clubhouse, Bev Cart) */
-    render_center_camera_on(&rc, gs.tee_gx, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 50);
-    render_frame(&rc, &gs);
-    for (int i = 0; i < 1920 * 1080; ++i) {
-        uint32_t h = hud[i];
-        if ((h >> 24) > 0) fb[i] = h;
-    }
-    render_save_bmp(&rc, "verify_bushwood_1920x1080.bmp");
-
-    /* Caddy Shack Close-Up (off-hole compound near Clubhouse + fighting kids + knocked gumball) */
-    render_center_camera_on(&rc, gs.caddy_shack_gx, gs.caddy_shack_gy, gs.grid[gs.caddy_shack_gx][gs.caddy_shack_gy].elevation);
-    render_pan_camera(&rc, 0, 40);
-    render_frame(&rc, &gs);
-    for (int i = 0; i < 1920 * 1080; ++i) {
-        uint32_t h = hud[i];
-        if ((h >> 24) > 0) fb[i] = h;
-    }
-    render_save_bmp(&rc, "verify_caddy_shack_closeup.bmp");
-    printf("[13] Saved Bushwood & Caddy Shack closeup 1920x1080 BMPs (Tee=%d,%d, CH=%d,%d, CS=%d,%d)\n",
-           gs.tee_gx, gs.tee_gy, gs.clubhouse_gx, gs.clubhouse_gy, gs.caddy_shack_gx, gs.caddy_shack_gy);
-
-    /* 12c. La Playa (Burning Man Festival + Palms/Joshua + Realistic Burners) at 1920x1080 */
+    /* 6e. 9-Hole La Playa (Burning Man festival / Hole 1) */
     golf_set_theme(&gs, THEME_LA_PLAYA);
-    golf_generate_hole_keep_theme(&gs, 777123);
+    golf_generate_9hole_course(&gs, 777123u);
     golf_set_mode(&gs, MODE_PLAY);
-    for (int t = 0; t < 120; ++t) golf_tick(&gs);
-    int cam_lx = gs.has_festival ? gs.festival_gx : gs.tee_gx + 2;
-    int cam_ly = gs.has_festival ? gs.festival_gy : gs.tee_gy - 2;
-    render_center_camera_on(&rc, cam_lx, cam_ly, gs.grid[cam_lx][cam_ly].elevation);
-    render_pan_camera(&rc, 0, 40);
-    render_frame(&rc, &gs);
-    for (int i = 0; i < 1920 * 1080; ++i) {
-        if ((hud[i] >> 24) > 0) fb[i] = hud[i];
-    }
-    render_save_bmp(&rc, "verify_laplaya_1920x1080.bmp");
+    for (int t = 0; t < 90; ++t) golf_tick(&gs);
+    int lx = gs.has_festival ? gs.festival_gx : gs.tee_gx;
+    int ly = gs.has_festival ? gs.festival_gy : gs.tee_gy;
+    rc.zoom = 0.68f;
+    rc.zoom_idx = 2;
+    gpu_center_camera_on(&rc, lx, ly, gs.grid[lx][ly].elevation);
+    rc.tick_count = 180;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_laplaya.bmp");
+    printf("[5/6] Saved verify_v2_laplaya.bmp (Festival=%d,%d, CS=%d,%d)\n",
+           lx, ly, gs.caddy_shack_gx, gs.caddy_shack_gy);
 
-    /* 12d. Valkenvania (Castle + Off-Hole Caddy Shack + Realistic People) at 1920x1080 */
+    /* 6f. 9-Hole Valkenvania (Castle + Off-Hole Caddy Shack) */
     golf_set_theme(&gs, THEME_VALKENVANIA);
-    golf_generate_hole_keep_theme(&gs, 999321);
+    golf_generate_9hole_course(&gs, 999321u);
     golf_set_mode(&gs, MODE_PLAY);
     golf_click_caddy_shack(&gs);
     for (int t = 0; t < 60; ++t) golf_tick(&gs);
-    int cam_vx = gs.has_caddy_shack ? (gs.clubhouse_gx + gs.caddy_shack_gx) / 2 : gs.tee_gx + 2;
-    int cam_vy = gs.has_caddy_shack ? (gs.clubhouse_gy + gs.caddy_shack_gy) / 2 : gs.tee_gy - 2;
-    render_center_camera_on(&rc, cam_vx, cam_vy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 45);
-    render_frame(&rc, &gs);
-    for (int i = 0; i < 1920 * 1080; ++i) {
-        if ((hud[i] >> 24) > 0) fb[i] = hud[i];
-    }
-    render_save_bmp(&rc, "verify_valkenvania_1920x1080.bmp");
+    int vx = gs.has_caddy_shack ? (gs.clubhouse_gx + gs.caddy_shack_gx) / 2 : gs.tee_gx;
+    int vy = gs.has_caddy_shack ? (gs.clubhouse_gy + gs.caddy_shack_gy) / 2 : gs.tee_gy;
+    rc.zoom = 0.68f;
+    rc.zoom_idx = 2;
+    gpu_center_camera_on(&rc, vx, vy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    rc.tick_count = 210;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v2_valkenvania.bmp");
+    printf("[6/6] Saved verify_v2_valkenvania.bmp (CH=%d,%d, CS=%d,%d)\n",
+           gs.clubhouse_gx, gs.clubhouse_gy, gs.caddy_shack_gx, gs.caddy_shack_gy);
 
-    render_free(&rc);
-    printf("=== ALL VERIFICATION TESTS PASSED ===\n");
+    gpu_render_shutdown(&rc);
+    SDL_DestroyRenderer(ren);
+    SDL_FreeSurface(surf);
+    SDL_Quit();
+    printf("=== ALL DUFFER-PRO 2.0 VERIFICATION TESTS PASSED ===\n");
     return 0;
 }

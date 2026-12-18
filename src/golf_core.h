@@ -12,16 +12,41 @@
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.711-noonan"
-#define DUFFER_VERSION_NAME "0.711-noonan"
-#define DUFFER_SEMVER       "0.7.11"
+#define DUFFER_VERSION      "0.80-noonan"
+#define DUFFER_VERSION_NAME "0.80-noonan"
+#define DUFFER_SEMVER       "0.8.0"
 
-/* Grid Dimensions */
-#define GRID_W              32
-#define GRID_H              64
-#define YARDS_PER_TILE      7      /* ~7 yards per tile (32x64 hole spans ~150-450 yds) */
-#define HEIGHT_STEP_PX      12     /* 12 pixels per discrete elevation tier */
+/* Grid Dimensions (compact on bare-metal GBA, 96x96 giant resort on desktop/handheld) */
+#if defined(GBA_BUILD)
+#define MAX_GRID_W          32
+#define MAX_GRID_H          64
+#define MAX_HOLES           1
+#define HEIGHT_STEP_PX      12
+#else
+#define MAX_GRID_W          96
+#define MAX_GRID_H          96
+#define MAX_HOLES           9
+#define HEIGHT_STEP_PX      24     /* 2x doubled HD elevation step */
+#endif
+#define GRID_W              MAX_GRID_W
+#define GRID_H              MAX_GRID_H
+#define YARDS_PER_TILE      7      /* ~7 yards per tile */
 #define MAX_ELEVATION_TIER  6      /* 0..6 discrete tiers */
+#define CHUNK_SIZE          8
+#define MAX_CHUNKS_X        ((MAX_GRID_W + CHUNK_SIZE - 1) / CHUNK_SIZE)
+#define MAX_CHUNKS_Y        ((MAX_GRID_H + CHUNK_SIZE - 1) / CHUNK_SIZE)
+
+/* Multi-Hole Course Routing Descriptor */
+typedef struct {
+    int32_t tee_gx, tee_gy;
+    int32_t pin_gx, pin_gy;
+    int32_t dogleg_gx, dogleg_gy;
+    int32_t par;
+    int32_t yards;
+    int32_t strokes;
+    bool completed;
+    bool active;
+} HoleInfo;
 
 /* Elevation Tiers */
 typedef enum {
@@ -162,6 +187,7 @@ typedef enum {
     TOOL_AUTUMN_TREE,
     TOOL_TOMBSTONE,
     TOOL_THORN_BUSH,
+    TOOL_LANDSCAPE_MIX,   /* Smart harmonious grove & garden brush */
     
     TOOL_COUNT
 } BuildTool;
@@ -589,7 +615,23 @@ typedef struct {
     uint8_t locked_elevation[GRID_W][GRID_H]; /* Locked terrain elevation map */
     bool elevation_locked;
     
-    /* Routing coordinates */
+    /* Active Grid Dimensions (32x64 for 1-Hole/Sneak On, 96x96 for 9-Hole Resort) */
+    int32_t grid_w;
+    int32_t grid_h;
+    uint32_t terrain_rev;
+    uint8_t chunk_dirty[MAX_CHUNKS_X][MAX_CHUNKS_Y];
+
+    /* 9-Hole Giant Resort State */
+    HoleInfo holes[MAX_HOLES];
+    int32_t hole_count;          /* 1 or 9 */
+    int32_t current_hole;        /* 0..hole_count-1 */
+    int32_t total_strokes;
+    int32_t total_par;
+    bool course_completed;
+    bool harmonious_build;       /* Smart complementary variant & grove mixing */
+    int32_t setup_hole_count;    /* Selected format on Setup Screen (1 or 9) */
+
+    /* Routing coordinates (current active hole) */
     int32_t tee_gx, tee_gy;
     int32_t pin_gx, pin_gy;
     bool has_tee;
@@ -715,6 +757,11 @@ void golf_generate_terrain(GolfState *gs, uint32_t seed);
 void golf_generate_terrain_scaled(GolfState *gs, uint32_t seed, int trees, int bushes, int rocks, int water);
 void golf_place_default_routing(GolfState *gs);
 void golf_generate_hole_keep_theme(GolfState *gs, uint32_t seed);
+void golf_generate_9hole_course(GolfState *gs, uint32_t seed);
+void golf_advance_to_next_hole(GolfState *gs);
+void golf_select_hole(GolfState *gs, int32_t hole_idx);
+void golf_mark_chunk_dirty(GolfState *gs, int32_t gx, int32_t gy);
+void golf_mark_all_chunks_dirty(GolfState *gs);
 void golf_randomize_hole(GolfState *gs, uint32_t seed);
 void golf_replay_hole(GolfState *gs);
 void golf_start_sneak_on(GolfState *gs);

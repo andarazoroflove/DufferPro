@@ -248,19 +248,21 @@ def render_midi_to_loop_wav(midi_builder, out_wav_path, loop_beats, tmp_dir, tag
     start_sec = max(0.0, lead_trim_sec)
     # Crossfade loop tail back over start for click-free seamless looping, warm EQ + comp + loudnorm
     # Trim exact loop_sec first, then apply warm studio chain & tail overlap crossfade via atrim
-    tail_sec = 0.65
+    # True equal-power 0.85s tail-to-head overlap crossfade for zero-seam looping
+    tail_sec = 0.85
     filt = (
         f"[0:a]atrim=start={start_sec:.4f}:duration={loop_sec + tail_sec:.4f},asetpts=PTS-STARTPTS,"
         f"asplit=2[main][tail];"
-        f"[main]atrim=start=0:duration={loop_sec:.4f},asetpts=PTS-STARTPTS[m0];"
+        f"[main]atrim=start=0:duration={loop_sec:.4f},asetpts=PTS-STARTPTS,"
+        f"afade=t=in:st=0:d={tail_sec:.4f}:curve=qsin[m1];"
         f"[tail]atrim=start={loop_sec:.4f}:duration={tail_sec:.4f},asetpts=PTS-STARTPTS,"
-        f"afade=t=out:st=0:d={tail_sec:.4f}[t0];"
-        f"[m0]afade=t=in:st=0:d=0.04[m1];"
+        f"afade=t=out:st=0:d={tail_sec:.4f}:curve=qsin[t0];"
         f"[m1][t0]amix=inputs=2:duration=first:weights=1 1:normalize=0,"
-        f"highpass=f=32,equalizer=f=120:t=q:w=1.2:g=1.8,equalizer=f=3400:t=q:w=1.4:g=-1.2,"
-        f"acompressor=threshold=-16dB:ratio=2.4:attack=12:release=140"
+        f"highpass=f=36,equalizer=f=125:t=q:w=1.2:g=1.6,equalizer=f=3600:t=q:w=1.3:g=-2.2,"
+        f"lowpass=f=9500,"
+        f"acompressor=threshold=-18dB:ratio=2.2:attack=16:release=180"
         f"{(',' + af_extra) if af_extra else ''},"
-        f"loudnorm=I=-15:TP=-1.5:LRA=9[out]"
+        f"loudnorm=I=-18:TP=-2.0:LRA=9[out]"
     )
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error",
@@ -989,40 +991,76 @@ def generate_sfx_assets():
         ggl[i] = math.sin(ph) * math.exp(-t * 8.0)
     write_wav_stereo(os.path.join(OUT_DIR, "sfx_gopher_gulp.wav"), ggl, ggl, 0.85)
 
+    # Warm outdoor acoustic mastering pass for all environmental WAVs (-24 LUFS, soft LPF & 250ms fade edges)
+    env_files = [
+        ("env_bird_1.wav",     4600),
+        ("env_bird_2.wav",     4600),
+        ("env_bird_3.wav",     4600),
+        ("env_breeze_1.wav",   3400),
+        ("env_shore_1.wav",    3400),
+        ("env_creek_1.wav",    3400),
+        ("env_dog_bark.wav",   3400),
+        ("env_werewolf_1.wav", 3400),
+        ("env_werewolf_2.wav", 3400),
+    ]
+    with tempfile.TemporaryDirectory() as env_tmp:
+        for ename, lp_hz in env_files:
+            epath = os.path.join(OUT_DIR, ename)
+            if not os.path.exists(epath):
+                continue
+            with wave.open(epath, "rb") as wf:
+                dur_s = max(0.55, wf.getnframes() / float(wf.getframerate()))
+            fade_out_st = max(0.05, dur_s - 0.25)
+            af_env = (
+                f"highpass=f=65,lowpass=f={lp_hz},"
+                f"afade=t=in:st=0:d=0.25:curve=qsin,"
+                f"afade=t=out:st={fade_out_st:.3f}:d=0.25:curve=qsin,"
+                f"aecho=0.85:0.50:55:0.10,"
+                f"loudnorm=I=-24:TP=-4.0:LRA=8"
+            )
+            tmp_env = os.path.join(env_tmp, "warm_" + ename)
+            subprocess.run([
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", epath, "-af", af_env,
+                "-ar", str(SAMPLE_RATE), "-ac", "2", "-c:a", "pcm_s16le",
+                tmp_env
+            ], check=True)
+            os.replace(tmp_env, epath)
+
 
 def generate_voice_quotes():
-    """Render realistic expressive human neural voices via Microsoft Edge TTS + ffmpeg studio mastering."""
+    """Render warm, calm, natural human neural voices via Microsoft Edge TTS + gentle outdoor mastering."""
     quotes = [
-        # Clickable Caddy Shack quotes
-        ("quote_coke_1.wav", "en-US-RogerNeural", "+6%", "-4Hz",
-         "Well, then you ain't gettin' no Coke!"),
-        ("quote_coke_2.wav", "en-US-GuyNeural", "+8%", "+5Hz",
-         "I ain't paying fifty cents for no Coke!"),
-        ("quote_coke_3.wav", "en-US-EricNeural", "+5%", "+3Hz",
-         "Hey! Pick up that blood!"),
-        ("quote_coke_4.wav", "en-US-ChristopherNeural", "-4%", "-8Hz",
-         "You'll get nothing, and like it!"),
-        ("quote_coke_5.wav", "en-US-AndrewNeural", "+2%", "+2Hz",
+        # Clickable Caddy Shack quotes (slower conversational pacing, subtle pitch, natural pauses)
+        ("quote_coke_1.wav", "en-US-RogerNeural", "-12%", "-2Hz",
+         "Well... then you ain't gettin' no Coke."),
+        ("quote_coke_2.wav", "en-US-GuyNeural", "-10%", "+1Hz",
+         "I ain't paying fifty cents... for no Coke."),
+        ("quote_coke_3.wav", "en-US-EricNeural", "-12%", "+0Hz",
+         "Hey... pick up that blood."),
+        ("quote_coke_4.wav", "en-US-ChristopherNeural", "-16%", "-3Hz",
+         "You'll get nothing... and like it."),
+        ("quote_coke_5.wav", "en-US-AndrewNeural", "-14%", "+0Hz",
          "How about a Fresca?"),
-        ("quote_coke_6.wav", "en-US-BrianNeural", "-5%", "-3Hz",
-         "A flute with no holes is not a flute!"),
-        ("quote_coke_7.wav", "en-US-SteffanNeural", "+4%", "-2Hz",
-         "Miss it, Noonan! Miss it!"),
-        ("quote_coke_8.wav", "en-US-AndrewMultilingualNeural", "-3%", "+0Hz",
-         "Don't sell yourself short, Judge. You're a tremendous slouch."),
+        ("quote_coke_6.wav", "en-US-BrianNeural", "-16%", "-2Hz",
+         "A flute with no holes... is not a flute."),
+        ("quote_coke_7.wav", "en-US-SteffanNeural", "-12%", "-1Hz",
+         "Miss it, Noonan... miss it."),
+        ("quote_coke_8.wav", "en-US-AndrewMultilingualNeural", "-15%", "+0Hz",
+         "Don't sell yourself short, Judge... you're a tremendous slouch."),
         # Carl Spackler / Drinks / Golfer quotes
-        ("quote_carl_1.wav", "en-US-GuyNeural", "+3%", "-9Hz",
-         "Cinderella story! Outta nowhere! Tears in his eyes!"),
-        ("quote_carl_2.wav", "en-US-ChristopherNeural", "-5%", "-7Hz",
-         "So I got that goin' for me, which is nice."),
-        ("quote_carl_3.wav", "en-US-RogerNeural", "-2%", "-6Hz",
-         "In the immortal words of Jean Paul Sartre, au revoir, gopher!"),
-        ("quote_bev_1.wav", "en-US-JennyNeural", "+6%", "+4Hz",
-         "Cold drinks! Ice cold beer, Frescas, and sodas!"),
-        ("quote_golfer_1.wav", "en-US-BrianNeural", "-5%", "-2Hz",
-         "Be the ball, Danny. Be the ball."),
-        ("quote_golfer_2.wav", "en-US-SteffanNeural", "+5%", "+4Hz",
-         "Oh, this is the worst looking hat I ever saw!"),
+        ("quote_carl_1.wav", "en-US-GuyNeural", "-14%", "-3Hz",
+         "Cinderella story... outta nowhere... tears in his eyes."),
+        ("quote_carl_2.wav", "en-US-ChristopherNeural", "-18%", "-3Hz",
+         "So I got that goin' for me... which is nice."),
+        ("quote_carl_3.wav", "en-US-RogerNeural", "-15%", "-2Hz",
+         "In the immortal words of Jean Paul Sartre... au revoir, gopher."),
+        ("quote_bev_1.wav", "en-US-JennyNeural", "-12%", "+1Hz",
+         "Cold drinks... ice cold beer, Frescas, and sodas."),
+        ("quote_golfer_1.wav", "en-US-BrianNeural", "-16%", "-1Hz",
+         "Be the ball, Danny... be the ball."),
+        ("quote_golfer_2.wav", "en-US-SteffanNeural", "-12%", "+1Hz",
+         "Oh, this is the worst looking hat... I ever saw."),
     ]
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1062,10 +1100,10 @@ def generate_voice_quotes():
 
             af = (
                 "silenceremove=start_periods=1:start_threshold=-45dB,"
-                "highpass=f=90,equalizer=f=240:t=q:w=1.2:g=1.5,"
-                "equalizer=f=3200:t=q:w=1.4:g=2.2,lowpass=f=7800,"
-                "acompressor=threshold=-18dB:ratio=2.5:attack=8:release=110,"
-                "aecho=0.85:0.45:24:0.10,loudnorm=I=-14:TP=-1.5:LRA=7"
+                "highpass=f=110,equalizer=f=210:t=q:w=1.1:g=1.8,"
+                "equalizer=f=3400:t=q:w=1.2:g=-3.5,lowpass=f=4600,"
+                "acompressor=threshold=-20dB:ratio=2.2:attack=12:release=140,"
+                "aecho=0.82:0.55:44|82:0.12|0.06,loudnorm=I=-21:TP=-3.0:LRA=9"
             )
             tmp_out = os.path.join(tmpdir, "norm_" + fname)
             subprocess.run([

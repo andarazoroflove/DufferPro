@@ -18,21 +18,20 @@ CFLAGS="-O3 -std=c99 -D_GNU_SOURCE -I$WS_DIR/src -I/usr/include/SDL2"
 SRCS=(
     "src/main.c"
     "src/golf_core.c"
-    "src/golf_render.c"
+    "src/golf_save.c"
     "src/sim_sprites.c"
+    "src/ui_font.c"
+    "src/gpu_render.c"
     "src/golf_audio.c"
 )
 
 echo "[1/2] Compiling C99 sources in parallel for aarch64..."
+rm -f "$TMP_OBJ_DIR"/*.o
 OBJS=()
 for src in "${SRCS[@]}"; do
     obj="$TMP_OBJ_DIR/$(basename "${src%.c}.o")"
-    if [ ! -f "$obj" ] || [ "$WS_DIR/$src" -nt "$obj" ]; then
-        echo "  -> Compiling $src..."
-        $CC -c $CFLAGS "$WS_DIR/$src" -o "$obj" &
-    else
-        echo "  -> Up-to-date: $src"
-    fi
+    echo "  -> Compiling $src..."
+    $CC -c $CFLAGS "$WS_DIR/$src" -o "$obj" &
     OBJS+=("$obj")
 done
 wait

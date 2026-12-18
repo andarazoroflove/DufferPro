@@ -4,8 +4,8 @@
 CC = gcc
 CFLAGS ?= -std=c99 -Wall -Wextra -O2
 
-SRCS = src/golf_core.c src/golf_render.c src/sim_sprites.c src/golf_audio.c src/main.c
-OBJS = src/golf_core.o src/golf_render.o src/sim_sprites.o src/golf_audio.o src/main.o
+SRCS = src/golf_core.c src/golf_save.c src/sim_sprites.c src/ui_font.c src/gpu_render.c src/golf_audio.c src/main.c
+OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/golf_audio.o src/main.o
 
 ifeq ($(OS),Windows_NT)
     TARGET = build/duffer.exe
@@ -69,13 +69,13 @@ endif
 gba: $(GBAFIX)
 ifeq ($(OS),Windows_NT)
 	@if not exist build mkdir build
-	"$(ARM_GCC)" -std=c99 -O2 -mcpu=arm7tdmi -mthumb-interwork -marm -ffreestanding -fno-builtin -fno-common -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib -Isrc -Igba gba/crt0.s gba/gba_hw.c gba/gba_render.c gba/main_gba.c src/golf_core.c -T gba/gba.ld -o build/duffer_pro.elf -lgcc
+	"$(ARM_GCC)" -std=c99 -O2 -DGBA_BUILD -mcpu=arm7tdmi -mthumb-interwork -marm -ffreestanding -fno-builtin -fno-common -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib -Isrc -Igba gba/crt0.s gba/gba_hw.c gba/gba_render.c gba/main_gba.c src/golf_core.c -T gba/gba.ld -o build/duffer_pro.elf -lgcc
 	"$(ARM_OBJCOPY)" -O binary -S build/duffer_pro.elf build/duffer_pro.gba
 	$(GBAFIX) build/duffer_pro.gba -p -t"DUFFER PRO" -cADFP -m01 -r0
 	@echo Successfully built GBA ROM: build/duffer_pro.gba
 else
 	@mkdir -p build
-	"$(ARM_GCC)" -std=c99 -O2 -mcpu=arm7tdmi -mthumb-interwork -marm -ffreestanding -fno-builtin -fno-common -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib -Isrc -Igba gba/crt0.s gba/gba_hw.c gba/gba_render.c gba/main_gba.c src/golf_core.c -T gba/gba.ld -o build/duffer_pro.elf -lgcc
+	"$(ARM_GCC)" -std=c99 -O2 -DGBA_BUILD -mcpu=arm7tdmi -mthumb-interwork -marm -ffreestanding -fno-builtin -fno-common -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib -Isrc -Igba gba/crt0.s gba/gba_hw.c gba/gba_render.c gba/main_gba.c src/golf_core.c -T gba/gba.ld -o build/duffer_pro.elf -lgcc
 	"$(ARM_OBJCOPY)" -O binary -S build/duffer_pro.elf build/duffer_pro.gba
 	$(GBAFIX) build/duffer_pro.gba -p -t"DUFFER PRO" -cADFP -m01 -r0
 	@echo Successfully built GBA ROM: build/duffer_pro.gba

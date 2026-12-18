@@ -37,6 +37,7 @@ cp -r "$WS_DIR/assets/audio" "$WS_DIR/dist_rg353v/ports/Duffer/assets/"
 cp -r "$WS_DIR/assets/sprites" "$WS_DIR/dist_rg353v/ports/Duffer/assets/"
 mkdir -p "$WS_DIR/release/anbernic"
 cd "$WS_DIR/dist_rg353v"
+rm -f "$WS_DIR/release/anbernic/Duffer-anbernic-rg353v.zip"
 zip -r -q "$WS_DIR/release/anbernic/Duffer-anbernic-rg353v.zip" ports
 cp -f "$WS_DIR/release/anbernic/Duffer-anbernic-rg353v.zip" "$WS_DIR/Duffer-anbernic-rg353v.zip"
 

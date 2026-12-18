@@ -1,0 +1,1632 @@
+#include "gpu_render.h"
+#include "sim_sprites.h"
+#include "ui_font.h"
+#include "golf_save.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static inline uint32_t col_rgb(int r, int g, int b) {
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline uint32_t shade_256(uint32_t c, int32_t s256) {
+    int32_t r = (((int32_t)(c >> 16) & 0xFF) * s256) >> 8;
+    int32_t g = (((int32_t)(c >> 8) & 0xFF) * s256) >> 8;
+    int32_t b = (((int32_t)c & 0xFF) * s256) >> 8;
+    if (r > 255) r = 255; else if (r < 0) r = 0;
+    if (g > 255) g = 255; else if (g < 0) g = 0;
+    if (b > 255) b = 255; else if (b < 0) b = 0;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline uint32_t blend_rgb(uint32_t a, uint32_t b, int32_t t256) {
+    int32_t inv = 256 - t256;
+    int32_t r = ((((int32_t)(a >> 16) & 0xFF) * inv) + (((int32_t)(b >> 16) & 0xFF) * t256)) >> 8;
+    int32_t g = ((((int32_t)(a >> 8)  & 0xFF) * inv) + (((int32_t)(b >> 8)  & 0xFF) * t256)) >> 8;
+    int32_t bl = ((((int32_t)a        & 0xFF) * inv) + (((int32_t)b         & 0xFF) * t256)) >> 8;
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+}
+
+static inline uint32_t hash2d(int32_t x, int32_t y) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+static inline int32_t cur_gw(const GolfState *gs) {
+    return (gs && gs->grid_w > 0 && gs->grid_w <= GRID_W) ? gs->grid_w : 32;
+}
+static inline int32_t cur_gh(const GolfState *gs) {
+    return (gs && gs->grid_h > 0 && gs->grid_h <= GRID_H) ? gs->grid_h : 64;
+}
+
+/* ========================================================================= */
+/* GPU SPRITE ATLAS TEXTURES & THEME BACKDROP                                */
+/* ========================================================================= */
+static SDL_Texture *s_spr_tex[SIM_SPR_COUNT];
+static int32_t s_spr_w[SIM_SPR_COUNT];
+static int32_t s_spr_h[SIM_SPR_COUNT];
+static int32_t s_spr_ax[SIM_SPR_COUNT];
+static int32_t s_spr_ay[SIM_SPR_COUNT];
+
+static SDL_Texture *s_bg_tex = NULL;
+static CourseTheme s_bg_theme = (CourseTheme)-1;
+
+/* 8x8 tile chunk cache: each chunk covers (CHUNK_SIZE x CHUNK_SIZE) tiles in 2x-HD */
+#define CHUNK_TEX_W   1024
+#define CHUNK_TEX_H   768
+#define CHUNK_OX      512
+#define CHUNK_OY      180
+
+typedef struct {
+    SDL_Texture *tex;
+    CourseTheme theme;
+    uint32_t rev;
+    bool valid;
+} TerrainChunk;
+
+static TerrainChunk s_chunks[MAX_CHUNKS_X][MAX_CHUNKS_Y];
+static uint32_t *s_chunk_px = NULL;
+static CourseTheme s_last_chunk_theme = (CourseTheme)-1;
+static int32_t s_last_gw = 0, s_last_gh = 0;
+
+/* Procedural shadow ellipse texture for crisp soft drop shadows */
+static SDL_Texture *s_shadow_tex = NULL;
+static SDL_Texture *s_glow_tex = NULL;
+
+static void build_soft_circle_textures(SDL_Renderer *renderer) {
+    const int sz = 64;
+    uint32_t px[64 * 64];
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float dx = (x - 31.5f) / 31.5f;
+            float dy = (y - 31.5f) / 31.5f;
+            float d = sqrtf(dx * dx + dy * dy);
+            float a = (d >= 1.0f) ? 0.0f : powf(1.0f - d, 1.85f);
+            px[y * sz + x] = ((uint32_t)(a * 255.0f) << 24) | 0x0008100Au;
+        }
+    }
+    s_shadow_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, sz, sz);
+    if (s_shadow_tex) {
+        SDL_UpdateTexture(s_shadow_tex, NULL, px, sz * 4);
+        SDL_SetTextureBlendMode(s_shadow_tex, SDL_BLENDMODE_BLEND);
+    }
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float dx = (x - 31.5f) / 31.5f;
+            float dy = (y - 31.5f) / 31.5f;
+            float d = sqrtf(dx * dx + dy * dy);
+            float a = (d >= 1.0f) ? 0.0f : powf(1.0f - d, 2.0f);
+            px[y * sz + x] = ((uint32_t)(a * 255.0f) << 24) | 0x00FFFFFFu;
+        }
+    }
+    s_glow_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, sz, sz);
+    if (s_glow_tex) {
+        SDL_UpdateTexture(s_glow_tex, NULL, px, sz * 4);
+        SDL_SetTextureBlendMode(s_glow_tex, SDL_BLENDMODE_BLEND);
+    }
+}
+
+static bool upload_sprites(SDL_Renderer *renderer) {
+    if (!sim_sprites_load()) return false;
+    for (int i = 0; i < SIM_SPR_COUNT; ++i) {
+        const SimSprite *sp = sim_get_sprite((SimSpriteId)i);
+        if (!sp || sp->w <= 0 || sp->h <= 0) continue;
+        size_t n = (size_t)sp->w * (size_t)sp->h;
+        uint32_t *argb = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (!argb) return false;
+        for (size_t k = 0; k < n; ++k) {
+            uint8_t a = sp->alphas[k];
+            uint8_t idx = sp->pixels[k];
+            if (a == 0 || idx == 0) {
+                argb[k] = 0;
+            } else {
+                argb[k] = ((uint32_t)a << 24) | (sp->palette[idx] & 0x00FFFFFFu);
+            }
+        }
+        SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STATIC, sp->w, sp->h);
+        if (tex) {
+            SDL_UpdateTexture(tex, NULL, argb, sp->w * 4);
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        }
+        free(argb);
+        s_spr_tex[i] = tex;
+        s_spr_w[i] = sp->w;
+        s_spr_h[i] = sp->h;
+        s_spr_ax[i] = sp->anchor_x;
+        s_spr_ay[i] = sp->anchor_y;
+    }
+    return true;
+}
+
+static void rebuild_bg_texture(SDL_Renderer *renderer, CourseTheme theme) {
+    const int bw = 512, bh = 256;
+    uint32_t *px = (uint32_t *)malloc((size_t)bw * bh * 4);
+    if (!px) return;
+    for (int y = 0; y < bh; ++y) {
+        for (int x = 0; x < bw; ++x) {
+            float wave = sinf((float)x * 0.049f + sinf((float)y * 0.098f) * 1.6f) * 0.5f +
+                         cosf((float)y * 0.073f - (float)x * 0.024f) * 0.5f;
+            int grain = (int)(hash2d(x, y) & 15) - 7;
+            if (theme == THEME_LA_PLAYA) {
+                int dune = (int)(sinf((float)x * 0.0245f + cosf((float)y * 0.049f) * 1.2f) * 10.0f);
+                px[y * bw + x] = col_rgb(206 + dune + grain / 2, 180 + dune + grain / 2, 134 + dune / 2 + grain / 2);
+            } else if (theme == THEME_VALKENVANIA) {
+                int r = 18 + (int)(wave * 6.0f) + grain / 3;
+                int g = 28 + (int)(wave * 8.0f) + grain / 3;
+                int b = 52 + (int)(wave * 11.0f) + grain / 2;
+                if (((x + y * 3) & 63) == 0 && (hash2d(x >> 3, y >> 3) & 3) == 0) { r += 28; g += 36; b += 48; }
+                px[y * bw + x] = col_rgb(r, g, b);
+            } else {
+                int r = 30 + (int)(wave * 7.0f) + grain / 3;
+                int g = 86 + (int)(wave * 12.0f) + grain / 3;
+                int b = 138 + (int)(wave * 16.0f) + grain / 2;
+                if (((x + y * 2) & 63) < 2 && wave > 0.35f) { r += 30; g += 40; b += 42; }
+                px[y * bw + x] = col_rgb(r, g, b);
+            }
+        }
+    }
+    if (s_bg_tex) SDL_DestroyTexture(s_bg_tex);
+    s_bg_tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, bw, bh);
+    if (s_bg_tex) {
+        SDL_UpdateTexture(s_bg_tex, NULL, px, bw * 4);
+    }
+    free(px);
+    s_bg_theme = theme;
+}
+
+static void invalidate_all_chunks(void) {
+    for (int cy = 0; cy < MAX_CHUNKS_Y; ++cy) {
+        for (int cx = 0; cx < MAX_CHUNKS_X; ++cx) {
+            s_chunks[cx][cy].valid = false;
+        }
+    }
+}
+
+bool gpu_render_init(GpuRenderContext *rc, SDL_Renderer *renderer, int32_t w, int32_t h) {
+    memset(rc, 0, sizeof(*rc));
+    rc->renderer = renderer;
+    rc->width = (w < 320) ? 320 : w;
+    rc->height = (h < 240) ? 240 : h;
+    rc->zoom = 0.72f;
+    rc->zoom_idx = 2;
+    rc->show_leaderboard = true;
+    rc->show_minimap = true;
+    rc->lounge_music_on = true;
+
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    if (!s_chunk_px) {
+        s_chunk_px = (uint32_t *)malloc((size_t)CHUNK_TEX_W * CHUNK_TEX_H * sizeof(uint32_t));
+    }
+    build_soft_circle_textures(renderer);
+    ui_font_init(renderer);
+    upload_sprites(renderer);
+    invalidate_all_chunks();
+    return true;
+}
+
+void gpu_render_resize(GpuRenderContext *rc, int32_t w, int32_t h) {
+    rc->width = (w < 320) ? 320 : w;
+    rc->height = (h < 240) ? 240 : h;
+}
+
+void gpu_render_shutdown(GpuRenderContext *rc) {
+    (void)rc;
+    for (int cy = 0; cy < MAX_CHUNKS_Y; ++cy) {
+        for (int cx = 0; cx < MAX_CHUNKS_X; ++cx) {
+            if (s_chunks[cx][cy].tex) {
+                SDL_DestroyTexture(s_chunks[cx][cy].tex);
+                s_chunks[cx][cy].tex = NULL;
+            }
+            s_chunks[cx][cy].valid = false;
+        }
+    }
+    if (s_chunk_px) { free(s_chunk_px); s_chunk_px = NULL; }
+    if (s_bg_tex) { SDL_DestroyTexture(s_bg_tex); s_bg_tex = NULL; }
+    if (s_shadow_tex) { SDL_DestroyTexture(s_shadow_tex); s_shadow_tex = NULL; }
+    if (s_glow_tex) { SDL_DestroyTexture(s_glow_tex); s_glow_tex = NULL; }
+    for (int i = 0; i < SIM_SPR_COUNT; ++i) {
+        if (s_spr_tex[i]) { SDL_DestroyTexture(s_spr_tex[i]); s_spr_tex[i] = NULL; }
+    }
+    ui_font_shutdown();
+    sim_sprites_free();
+}
+
+/* ========================================================================= */
+/* ZOOM-AWARE COORDINATE PROJECTION                                          */
+/* ========================================================================= */
+void gpu_grid_to_screen(const GpuRenderContext *rc, int32_t gx, int32_t gy, int32_t elevation, float *sx, float *sy) {
+    float wx = (float)((gx - gy) * TILE_HALF_W);
+    float wy = (float)((gx + gy) * TILE_HALF_H - elevation * HEIGHT_STEP_PX);
+    *sx = wx * rc->zoom + rc->camera_x;
+    *sy = wy * rc->zoom + rc->camera_y;
+}
+
+void gpu_world_to_screen_fixed(const GpuRenderContext *rc, fixed fx, fixed fy, fixed gz, float *sx, float *sy) {
+    float fxg = (float)fx / (float)FIXED_ONE;
+    float fyg = (float)fy / (float)FIXED_ONE;
+    float fzg = (float)gz / (float)FIXED_ONE;
+    float wx = (fxg - fyg) * (float)TILE_HALF_W + (float)TILE_HALF_W;
+    float wy = (fxg + fyg) * (float)TILE_HALF_H - fzg;
+    *sx = wx * rc->zoom + rc->camera_x;
+    *sy = wy * rc->zoom + rc->camera_y;
+}
+
+bool gpu_screen_to_world_fixed(const GpuRenderContext *rc, const GolfState *gs, int32_t sx, int32_t sy, fixed *out_fx, fixed *out_fy) {
+    float inv_z = (rc->zoom > 0.05f) ? (1.0f / rc->zoom) : 1.0f;
+    float wx = ((float)sx - rc->camera_x) * inv_z - (float)TILE_HALF_W;
+    float wy = ((float)sy - rc->camera_y) * inv_z;
+    int32_t gw = cur_gw(gs), gh = cur_gh(gs);
+
+    for (int elev = MAX_ELEVATION_TIER; elev >= 0; --elev) {
+        float v = wy + (float)(elev * HEIGHT_STEP_PX);
+        float fxg = (wx / (float)TILE_HALF_W + v / (float)TILE_HALF_H) * 0.5f;
+        float fyg = (v / (float)TILE_HALF_H - wx / (float)TILE_HALF_W) * 0.5f;
+        int32_t gx = (int32_t)floorf(fxg);
+        int32_t gy = (int32_t)floorf(fyg);
+        if (gx >= 0 && gx < gw && gy >= 0 && gy < gh && gs->grid[gx][gy].elevation == elev) {
+            *out_fx = (fixed)(fxg * (float)FIXED_ONE);
+            *out_fy = (fixed)(fyg * (float)FIXED_ONE);
+            return true;
+        }
+    }
+    float fxg = (wx / (float)TILE_HALF_W + wy / (float)TILE_HALF_H) * 0.5f;
+    float fyg = (wy / (float)TILE_HALF_H - wx / (float)TILE_HALF_W) * 0.5f;
+    int32_t gx = (int32_t)floorf(fxg);
+    int32_t gy = (int32_t)floorf(fyg);
+    if (gx >= 0 && gx < gw && gy >= 0 && gy < gh) {
+        *out_fx = (fixed)(fxg * (float)FIXED_ONE);
+        *out_fy = (fixed)(fyg * (float)FIXED_ONE);
+        return true;
+    }
+    return false;
+}
+
+bool gpu_screen_to_grid(const GpuRenderContext *rc, const GolfState *gs, int32_t sx, int32_t sy, int32_t *out_gx, int32_t *out_gy) {
+    fixed fx = 0, fy = 0;
+    if (gpu_screen_to_world_fixed(rc, gs, sx, sy, &fx, &fy)) {
+        *out_gx = FROM_FIXED(fx);
+        *out_gy = FROM_FIXED(fy);
+        return true;
+    }
+    return false;
+}
+
+void gpu_center_camera_on(GpuRenderContext *rc, int32_t gx, int32_t gy, int32_t elevation) {
+    float wx = (float)((gx - gy) * TILE_HALF_W + TILE_HALF_W);
+    float wy = (float)((gx + gy) * TILE_HALF_H - elevation * HEIGHT_STEP_PX + TILE_HALF_H);
+    rc->camera_x = (float)rc->width * 0.5f - wx * rc->zoom;
+    rc->camera_y = (float)rc->height * 0.5f - wy * rc->zoom;
+}
+
+/* ========================================================================= */
+/* 2x-HD CHUNKED TERRAIN BAKER (8x8 TILES PER GPU TEXTURE)                   */
+/* ========================================================================= */
+static uint32_t sample_surface_color(CourseTheme theme, SurfaceType surf, int32_t gx, int32_t gy, int32_t u, int32_t v) {
+    int32_t wx = gx * 64 + u / 4;
+    int32_t wy = gy * 64 + v / 4;
+    int32_t n1 = (int32_t)(hash2d(wx >> 2, wy >> 2) & 31) - 15;
+    int32_t n2 = (int32_t)(hash2d(wx, wy) & 15) - 7;
+    int32_t tex = (n1 * 2 + n2) / 3;
+    int32_t stripe = ((gx + gy) & 1) ? 10 : -8;
+    if (surf == SURF_FAIRWAY) stripe = ((gx * 2 + (u >> 7)) & 1) ? 11 : -10;
+    if (surf == SURF_GREEN)   stripe = (((gx + gy) * 2 + ((u + v) >> 7)) & 1) ? 12 : -9;
+
+    if (theme == THEME_LA_PLAYA) {
+        switch (surf) {
+            case SURF_WATER:    return col_rgb(48 + tex / 3, 126 + tex / 2, 166 + tex / 2);
+            case SURF_FAIRWAY:  return col_rgb(104 + stripe + tex / 2, 146 + stripe + tex / 2, 74 + tex / 3);
+            case SURF_GREEN:    return col_rgb(92 + stripe + tex / 2, 168 + stripe + tex / 2, 78 + tex / 3);
+            case SURF_TEE:      return col_rgb(106 + stripe, 158 + stripe, 78);
+            case SURF_SAND:     return col_rgb(232 + tex / 2, 208 + tex / 2, 156 + tex / 2);
+            case SURF_CARTPATH: return col_rgb(186 + tex / 2, 170 + tex / 2, 146 + tex / 2);
+            case SURF_BRIDGE:   return col_rgb(138 + tex / 2, 96 + tex / 2, 62 + tex / 3);
+            default:            return col_rgb(198 + tex, 172 + tex, 128 + tex / 2);
+        }
+    } else if (theme == THEME_VALKENVANIA) {
+        switch (surf) {
+            case SURF_WATER:    return col_rgb(22 + tex / 3, 40 + tex / 2, 72 + tex / 2);
+            case SURF_FAIRWAY:  return col_rgb(48 + stripe + tex / 2, 96 + stripe + tex / 2, 62 + tex / 3);
+            case SURF_GREEN:    return col_rgb(56 + stripe + tex / 2, 118 + stripe + tex / 2, 72 + tex / 3);
+            case SURF_TEE:      return col_rgb(62 + stripe, 108 + stripe, 66);
+            case SURF_SAND:     return col_rgb(148 + tex / 2, 138 + tex / 2, 116 + tex / 2);
+            case SURF_CARTPATH: return col_rgb(96 + tex / 2, 94 + tex / 2, 106 + tex / 2);
+            case SURF_BRIDGE:   return col_rgb(82 + tex / 2, 60 + tex / 2, 46 + tex / 3);
+            default:            return col_rgb(44 + tex / 2, 62 + tex / 2, 48 + tex / 2);
+        }
+    }
+    /* Bushwood Classic */
+    switch (surf) {
+        case SURF_WATER:    return col_rgb(38 + tex / 3, 108 + tex / 2, 162 + tex / 2);
+        case SURF_FAIRWAY:  return col_rgb(82 + stripe + tex / 2, 168 + stripe + tex / 2, 62 + tex / 3);
+        case SURF_GREEN:    return col_rgb(96 + stripe + tex / 2, 192 + stripe + tex / 2, 74 + tex / 3);
+        case SURF_TEE:      return col_rgb(90 + stripe, 178 + stripe, 66);
+        case SURF_SAND:     return col_rgb(230 + tex / 2, 212 + tex / 2, 160 + tex / 2);
+        case SURF_CARTPATH: return col_rgb(168 + tex / 2, 168 + tex / 2, 160 + tex / 2);
+        case SURF_BRIDGE:   return col_rgb(138 + tex / 2, 94 + tex / 2, 56 + tex / 3);
+        default:            return col_rgb(56 + tex / 2, 122 + tex / 2, 46 + tex / 2);
+    }
+}
+
+typedef struct {
+    int32_t sx, sy;
+    int32_t u, v;
+    int32_t shade;
+} TriV;
+
+static inline int32_t edge_fn(int32_t ax, int32_t ay, int32_t bx, int32_t by, int32_t px, int32_t py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+static void raster_chunk_tri(const GolfState *gs, int32_t gx, int32_t gy, SurfaceType surf,
+                             SurfaceType nN, SurfaceType nE, SurfaceType nS, SurfaceType nW,
+                             TriV v0, TriV v1, TriV v2) {
+    int32_t area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
+    if (area == 0) return;
+    if (area < 0) { TriV tmp = v1; v1 = v2; v2 = tmp; area = -area; }
+
+    int32_t minx = v0.sx; if (v1.sx < minx) minx = v1.sx; if (v2.sx < minx) minx = v2.sx;
+    int32_t maxx = v0.sx; if (v1.sx > maxx) maxx = v1.sx; if (v2.sx > maxx) maxx = v2.sx;
+    int32_t miny = v0.sy; if (v1.sy < miny) miny = v1.sy; if (v2.sy < miny) miny = v2.sy;
+    int32_t maxy = v0.sy; if (v1.sy > maxy) maxy = v1.sy; if (v2.sy > maxy) maxy = v2.sy;
+    if (minx < 0) minx = 0; if (maxx >= CHUNK_TEX_W) maxx = CHUNK_TEX_W - 1;
+    if (miny < 0) miny = 0; if (maxy >= CHUNK_TEX_H) maxy = CHUNK_TEX_H - 1;
+
+    int32_t inv_w = (1 << 16) / area;
+    int32_t du0 = v1.u - v0.u, du1 = v2.u - v0.u;
+    int32_t dv0 = v1.v - v0.v, dv1 = v2.v - v0.v;
+    int32_t ds0 = v1.shade - v0.shade, ds1 = v2.shade - v0.shade;
+
+    bool is_bunker = (surf == SURF_SAND);
+    bool is_water = (surf == SURF_WATER);
+
+    for (int32_t py = miny; py <= maxy; ++py) {
+        uint32_t *row = &s_chunk_px[py * CHUNK_TEX_W];
+        for (int32_t px = minx; px <= maxx; ++px) {
+            int32_t w0 = edge_fn(v1.sx, v1.sy, v2.sx, v2.sy, px, py);
+            int32_t w1 = edge_fn(v2.sx, v2.sy, v0.sx, v0.sy, px, py);
+            int32_t w2 = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, px, py);
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+
+            int32_t b1 = (w1 * inv_w) >> 8;
+            int32_t b2 = (w2 * inv_w) >> 8;
+            int32_t u = v0.u + ((b1 * du0 + b2 * du1) >> 8);
+            int32_t v = v0.v + ((b1 * dv0 + b2 * dv1) >> 8);
+            int32_t sh = v0.shade + ((b1 * ds0 + b2 * ds1) >> 8);
+            if (u < 0) u = 0; else if (u > 255) u = 255;
+            if (v < 0) v = 0; else if (v > 255) v = 255;
+
+            uint32_t col = sample_surface_color(gs->theme, surf, gx, gy, u, v);
+
+            /* Soft organic beveled transitions along cardinal neighbors */
+            if (is_bunker) {
+                if ((v < 26 && nN != SURF_SAND) || (u < 26 && nW != SURF_SAND)) col = shade_256(col, 196);
+                else if ((v > 232 && nS != SURF_SAND) || (u > 232 && nE != SURF_SAND)) col = shade_256(col, 272);
+            } else if (is_water) {
+                bool shore = (v < 20 && nN != SURF_WATER) || (v > 236 && nS != SURF_WATER) ||
+                             (u < 20 && nW != SURF_WATER) || (u > 236 && nE != SURF_WATER);
+                if (shore) col = blend_rgb(col, col_rgb(206, 232, 248), 90);
+            } else if (surf == SURF_FAIRWAY || surf == SURF_GREEN) {
+                int32_t edge_blend = 0;
+                if (v < 24 && nN == SURF_ROUGH) edge_blend = (24 - v) * 6;
+                if (u < 24 && nW == SURF_ROUGH) edge_blend = ((24 - u) * 6 > edge_blend) ? (24 - u) * 6 : edge_blend;
+                if (v > 232 && nS == SURF_ROUGH) edge_blend = ((v - 232) * 6 > edge_blend) ? (v - 232) * 6 : edge_blend;
+                if (u > 232 && nE == SURF_ROUGH) edge_blend = ((u - 232) * 6 > edge_blend) ? (u - 232) * 6 : edge_blend;
+                if (edge_blend > 0) {
+                    uint32_t rough = sample_surface_color(gs->theme, SURF_ROUGH, gx, gy, u, v);
+                    col = blend_rgb(col, rough, edge_blend > 180 ? 180 : edge_blend);
+                }
+            }
+            row[px] = shade_256(col, sh);
+        }
+    }
+}
+
+static void bake_chunk(SDL_Renderer *renderer, const GolfState *gs, int32_t cx, int32_t cy) {
+    memset(s_chunk_px, 0, (size_t)CHUNK_TEX_W * CHUNK_TEX_H * sizeof(uint32_t));
+    int32_t gw = cur_gw(gs), gh = cur_gh(gs);
+    int32_t x_start = cx * CHUNK_SIZE;
+    int32_t y_start = cy * CHUNK_SIZE;
+    int32_t x_end = x_start + CHUNK_SIZE; if (x_end > gw) x_end = gw;
+    int32_t y_end = y_start + CHUNK_SIZE; if (y_end > gh) y_end = gh;
+
+    for (int32_t y = y_start; y < y_end; ++y) {
+        for (int32_t x = x_start; x < x_end; ++x) {
+            const GolfTile *tile = &gs->grid[x][y];
+            int32_t t_elev = tile->elevation;
+            if (t_elev > MAX_ELEVATION_TIER) t_elev = MAX_ELEVATION_TIER;
+            int32_t lx = x - x_start;
+            int32_t ly = y - y_start;
+            int32_t base_sx = (lx - ly) * TILE_HALF_W + CHUNK_OX - TILE_HALF_W;
+            int32_t base_sy = (lx + ly) * TILE_HALF_H + CHUNK_OY;
+
+            int32_t ch[4], cs[4];
+            int32_t cvx[4] = { x, x + 1, x + 1, x };
+            int32_t cvy[4] = { y, y, y + 1, y + 1 };
+            for (int c = 0; c < 4; ++c) {
+                int32_t vx = cvx[c], vy = cvy[c];
+                if (t_elev == 0) { ch[c] = 0; cs[c] = 256; continue; }
+                int32_t sum = t_elev * HEIGHT_STEP_PX, cnt = 1;
+                for (int oy = -1; oy <= 0; ++oy) {
+                    for (int ox = -1; ox <= 0; ++ox) {
+                        int32_t nx = vx + ox, ny = vy + oy;
+                        if (nx == x && ny == y) continue;
+                        if (nx >= 0 && nx < gw && ny >= 0 && ny < gh) {
+                            int32_t ne = gs->grid[nx][ny].elevation;
+                            if (ne > MAX_ELEVATION_TIER) ne = MAX_ELEVATION_TIER;
+                            if (abs(ne - t_elev) <= 1) { sum += ne * HEIGHT_STEP_PX; cnt++; }
+                        }
+                    }
+                }
+                ch[c] = sum / cnt;
+                int32_t e_nw = (vx > 0 && vy > 0) ? gs->grid[vx - 1][vy - 1].elevation : t_elev;
+                int32_t e_se = (vx < gw && vy < gh) ? gs->grid[vx][vy].elevation : t_elev;
+                int32_t e_ne = (vx < gw && vy > 0) ? gs->grid[vx][vy - 1].elevation : t_elev;
+                int32_t e_sw = (vx > 0 && vy < gh) ? gs->grid[vx - 1][vy].elevation : t_elev;
+                int32_t l = 256 + (e_se - e_nw) * 16 + (e_ne - e_sw) * 8;
+                if (l < 204) l = 204; if (l > 304) l = 304;
+                cs[c] = l;
+            }
+
+            /* 2x-HD Cliff Skirt Walls */
+            int32_t sw_elev = (y < gh - 1) ? gs->grid[x][y + 1].elevation : 0;
+            if (t_elev - sw_elev >= 2) {
+                int drop = (t_elev - sw_elev) * HEIGHT_STEP_PX;
+                int sy0 = base_sy - t_elev * HEIGHT_STEP_PX;
+                for (int dy = 0; dy < drop; ++dy) {
+                    int strata = ((dy / 6) & 1) ? -14 : 12;
+                    for (int dx = 0; dx < TILE_HALF_W; ++dx) {
+                        int px = base_sx + dx;
+                        int py = sy0 + TILE_HALF_H + (dx / 2) + dy;
+                        if (px >= 0 && px < CHUNK_TEX_W && py >= 0 && py < CHUNK_TEX_H) {
+                            int gr = (int)(hash2d(px, py) & 15) - 7;
+                            s_chunk_px[py * CHUNK_TEX_W + px] = (gs->theme == THEME_LA_PLAYA)
+                                ? col_rgb(168 + strata + gr, 118 + strata + gr, 76 + strata / 2)
+                                : col_rgb(104 + strata + gr, 96 + strata + gr, 82 + strata / 2);
+                        }
+                    }
+                }
+            }
+            int32_t se_elev = (x < gw - 1) ? gs->grid[x + 1][y].elevation : 0;
+            if (t_elev - se_elev >= 2) {
+                int drop = (t_elev - se_elev) * HEIGHT_STEP_PX;
+                int sy0 = base_sy - t_elev * HEIGHT_STEP_PX;
+                for (int dy = 0; dy < drop; ++dy) {
+                    int strata = ((dy / 6) & 1) ? -10 : 8;
+                    for (int dx = 0; dx < TILE_HALF_W; ++dx) {
+                        int px = base_sx + TILE_HALF_W + dx;
+                        int py = sy0 + (TILE_H - 1) - (dx / 2) + dy;
+                        if (px >= 0 && px < CHUNK_TEX_W && py >= 0 && py < CHUNK_TEX_H) {
+                            int gr = (int)(hash2d(px, py) & 15) - 7;
+                            s_chunk_px[py * CHUNK_TEX_W + px] = (gs->theme == THEME_LA_PLAYA)
+                                ? col_rgb(138 + strata + gr, 94 + strata + gr, 60 + strata / 2)
+                                : col_rgb(80 + strata + gr, 74 + strata + gr, 64 + strata / 2);
+                        }
+                    }
+                }
+            }
+
+            TriV vN = { base_sx + TILE_HALF_W, base_sy - ch[0],              0,   0,   cs[0] };
+            TriV vE = { base_sx + TILE_W,      base_sy + TILE_HALF_H - ch[1], 255, 0,   cs[1] };
+            TriV vS = { base_sx + TILE_HALF_W, base_sy + TILE_H - ch[2],      255, 255, cs[2] };
+            TriV vW = { base_sx,               base_sy + TILE_HALF_H - ch[3], 0,   255, cs[3] };
+            SurfaceType surf = (SurfaceType)tile->surface;
+            SurfaceType nN = (y > 0) ? (SurfaceType)gs->grid[x][y - 1].surface : SURF_WATER;
+            SurfaceType nE = (x < gw - 1) ? (SurfaceType)gs->grid[x + 1][y].surface : SURF_WATER;
+            SurfaceType nS = (y < gh - 1) ? (SurfaceType)gs->grid[x][y + 1].surface : SURF_WATER;
+            SurfaceType nW = (x > 0) ? (SurfaceType)gs->grid[x - 1][y].surface : SURF_WATER;
+            raster_chunk_tri(gs, x, y, surf, nN, nE, nS, nW, vN, vE, vS);
+            raster_chunk_tri(gs, x, y, surf, nN, nE, nS, nW, vN, vS, vW);
+
+            /* Tee Markers & Cup Hole */
+            int32_t mid_x = (vN.sx + vS.sx) / 2;
+            int32_t mid_y = (vN.sy + vS.sy) / 2;
+            int32_t n_h = (gs->hole_count > 1) ? gs->hole_count : 1;
+            for (int32_t h = 0; h < n_h; ++h) {
+                int32_t tgx = (gs->hole_count > 1) ? gs->holes[h].tee_gx : gs->tee_gx;
+                int32_t tgy = (gs->hole_count > 1) ? gs->holes[h].tee_gy : gs->tee_gy;
+                int32_t pgx = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
+                int32_t pgy = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
+                if (x == tgx && y == tgy) {
+                    for (int dy = -4; dy <= 4; ++dy)
+                        for (int dx = -4; dx <= 4; ++dx)
+                            if (dx * dx + dy * dy <= 16) {
+                                int px1 = mid_x - 24 + dx, px2 = mid_x + 24 + dx, py = mid_y + dy;
+                                if (py >= 0 && py < CHUNK_TEX_H) {
+                                    if (px1 >= 0 && px1 < CHUNK_TEX_W) s_chunk_px[py * CHUNK_TEX_W + px1] = col_rgb(248, 248, 252);
+                                    if (px2 >= 0 && px2 < CHUNK_TEX_W) s_chunk_px[py * CHUNK_TEX_W + px2] = col_rgb(248, 248, 252);
+                                }
+                            }
+                }
+                if (x == pgx && y == pgy) {
+                    for (int dy = -4; dy <= 4; ++dy)
+                        for (int dx = -6; dx <= 6; ++dx)
+                            if (dx * dx * 2 + dy * dy * 5 <= 64) {
+                                int px = mid_x + dx, py = mid_y + dy;
+                                if (px >= 0 && px < CHUNK_TEX_W && py >= 0 && py < CHUNK_TEX_H)
+                                    s_chunk_px[py * CHUNK_TEX_W + px] = (dy <= -3) ? col_rgb(242, 246, 250) : col_rgb(16, 22, 18);
+                            }
+                }
+            }
+        }
+    }
+
+    TerrainChunk *tc = &s_chunks[cx][cy];
+    if (!tc->tex) {
+        tc->tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                    SDL_TEXTUREACCESS_STATIC, CHUNK_TEX_W, CHUNK_TEX_H);
+        if (tc->tex) SDL_SetTextureBlendMode(tc->tex, SDL_BLENDMODE_BLEND);
+    }
+    if (tc->tex) {
+        SDL_UpdateTexture(tc->tex, NULL, s_chunk_px, CHUNK_TEX_W * 4);
+    }
+    tc->theme = gs->theme;
+    tc->rev = gs->terrain_rev;
+    tc->valid = true;
+}
+
+/* ========================================================================= */
+/* DRAWING HELPERS (GLASS PANELS, SPRITES, SPEECH BUBBLES, SHADOWS)          */
+/* ========================================================================= */
+static void fill_rect(SDL_Renderer *r, int x, int y, int w, int h, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca) {
+    SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
+    SDL_Rect rc = { x, y, w, h };
+    SDL_RenderFillRect(r, &rc);
+}
+
+static void draw_rect_border(SDL_Renderer *r, int x, int y, int w, int h, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca) {
+    SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
+    SDL_Rect rc = { x, y, w, h };
+    SDL_RenderDrawRect(r, &rc);
+}
+
+static void draw_glass_panel(SDL_Renderer *r, int x, int y, int w, int h, Uint8 alpha, bool gold_top) {
+    /* Soft drop shadow */
+    fill_rect(r, x + 3, y + 4, w, h, 4, 8, 14, (Uint8)(alpha / 2));
+    /* Frosted obsidian navy body */
+    fill_rect(r, x, y, w, h, 14, 24, 38, alpha);
+    /* Top gloss gradient strip */
+    fill_rect(r, x + 1, y + 1, w - 2, h / 3, 28, 48, 74, (Uint8)(alpha / 4));
+    /* Crisp outer bevel border */
+    draw_rect_border(r, x, y, w, h, 96, 130, 168, 185);
+    if (gold_top) {
+        fill_rect(r, x + 1, y + 1, w - 2, 3, 232, 194, 88, 240);
+    } else {
+        fill_rect(r, x + 1, y + 1, w - 2, 1, 180, 210, 240, 120);
+    }
+}
+
+static void draw_pill_button(SDL_Renderer *r, int x, int y, int w, int h, const char *label,
+                             bool active, bool hovered, Uint8 ar, Uint8 ag, Uint8 ab) {
+    Uint8 br = active ? ar : (hovered ? 46 : 24);
+    Uint8 bg = active ? ag : (hovered ? 68 : 38);
+    Uint8 bb = active ? ab : (hovered ? 96 : 58);
+    fill_rect(r, x, y, w, h, br, bg, bb, active ? 245 : 225);
+    fill_rect(r, x + 1, y + 1, w - 2, h / 2 - 1, 255, 255, 255, hovered ? 38 : 22);
+    if (active || hovered) {
+        draw_rect_border(r, x, y, w, h, 248, 218, 112, 245);
+    } else {
+        draw_rect_border(r, x, y, w, h, 96, 126, 160, 190);
+    }
+    int32_t tw = 0, th = 0;
+    ui_font_measure(UI_FONT_SM, label, &tw, &th);
+    ui_font_draw(r, UI_FONT_SM, x + (w - tw) / 2, y + (h - th) / 2 - 1, label,
+                 250, 252, 255, 255, true);
+}
+
+static void draw_sprite_scaled(const GpuRenderContext *rc, SimSpriteId id, float foot_sx, float foot_sy,
+                               float scale, bool cast_shadow, bool flip_x) {
+    if (id < 0 || id >= SIM_SPR_COUNT || !s_spr_tex[id]) return;
+    int32_t sw = s_spr_w[id], sh = s_spr_h[id];
+    float dw = (float)sw * scale;
+    float dh = (float)sh * scale;
+    float dx = flip_x ? (foot_sx - (float)(sw - 1 - s_spr_ax[id]) * scale)
+                      : (foot_sx - (float)s_spr_ax[id] * scale);
+    float dy = foot_sy - (float)s_spr_ay[id] * scale;
+
+    if (dx + dw < -16 || dy + dh < -16 || dx > (float)rc->width + 16 || dy > (float)rc->height + 16) return;
+
+    if (cast_shadow && s_shadow_tex) {
+        float sh_w = (sw <= 96) ? (dw * 0.68f) : (dw * 0.90f);
+        float sh_h = (sw <= 96) ? (dw * 0.30f) : (dw * 0.34f);
+        float sh_x = foot_sx + ((sw <= 96) ? 4.0f * scale : dw * 0.14f) - sh_w * 0.5f;
+        float sh_y = foot_sy - sh_h * 0.55f;
+        SDL_SetTextureAlphaMod(s_shadow_tex, 128);
+        SDL_Rect sdst = { (int)lroundf(sh_x), (int)lroundf(sh_y), (int)lroundf(sh_w), (int)lroundf(sh_h) };
+        SDL_RenderCopy(rc->renderer, s_shadow_tex, NULL, &sdst);
+    }
+
+    SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
+    SDL_RenderCopyEx(rc->renderer, s_spr_tex[id], NULL, &dst, 0.0, NULL,
+                     flip_x ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+}
+
+static void draw_speech_bubble_hd(const GpuRenderContext *rc, float cx, float top_y, const char *msg, Uint8 tr, Uint8 tg, Uint8 tb) {
+    if (!msg || !msg[0]) return;
+    int32_t tw = 0, th = 0;
+    ui_font_measure(UI_FONT_SM, msg, &tw, &th);
+    int w = tw + 20, h = 26;
+    int x = (int)cx - w / 2;
+    int y = (int)top_y - h;
+    if (x < 8) x = 8;
+    if (x + w > rc->width - 8) x = rc->width - 8 - w;
+    if (y < 64) y = 64;
+    fill_rect(rc->renderer, x + 2, y + 3, w, h, 0, 0, 0, 110);
+    fill_rect(rc->renderer, x, y, w, h, 18, 28, 42, 232);
+    draw_rect_border(rc->renderer, x, y, w, h, 230, 198, 102, 220);
+    fill_rect(rc->renderer, (int)cx - 3, y + h, 6, 4, 18, 28, 42, 228);
+    ui_font_draw(rc->renderer, UI_FONT_SM, x + 10, y + 3, msg, tr, tg, tb, 255, true);
+}
+
+static void draw_mood_badge_hd(SDL_Renderer *r, float cx, float cy, int32_t mood) {
+    Uint8 cr = 248, cg = 216, cb = 62;
+    if (mood < 35) { cr = 232; cg = 72; cb = 64; }
+    else if (mood < 52) { cr = 112; cg = 186; cb = 244; }
+    int ix = (int)cx, iy = (int)cy;
+    fill_rect(r, ix - 6, iy - 6, 12, 12, 14, 20, 28, 240);
+    fill_rect(r, ix - 5, iy - 5, 10, 10, cr, cg, cb, 255);
+    fill_rect(r, ix - 3, iy - 2, 2, 2, 24, 24, 24, 255);
+    fill_rect(r, ix + 1, iy - 2, 2, 2, 24, 24, 24, 255);
+    fill_rect(r, ix - 2, iy + (mood >= 52 ? 2 : 1), 4, 2, 24, 24, 24, 255);
+}
+
+static void draw_flagstick(const GpuRenderContext *rc, float fx, float fy, bool active_hole, int hole_num) {
+    float z = rc->zoom;
+    int ph = (int)lroundf((active_hole ? 68.0f : 54.0f) * z);
+    if (ph < 18) ph = 18;
+    int ix = (int)fx, iy = (int)fy;
+    fill_rect(rc->renderer, ix - 1, iy - ph, 3, ph, 242, 244, 248, 255);
+    int wave = (int)((rc->tick_count / 7) % 4);
+    int fw = (int)lroundf((active_hole ? 30.0f : 22.0f) * z) + wave;
+    int fh = (int)lroundf((active_hole ? 18.0f : 13.0f) * z);
+    if (fw < 8) fw = 8; if (fh < 6) fh = 6;
+    if (active_hole) fill_rect(rc->renderer, ix + 2, iy - ph + 2, fw, fh, 232, 46, 44, 255);
+    else             fill_rect(rc->renderer, ix + 2, iy - ph + 2, fw, fh, 242, 198, 56, 235);
+    if (hole_num > 0 && z >= 0.45f) {
+        char nb[8];
+        snprintf(nb, sizeof(nb), "%d", hole_num);
+        ui_font_draw(rc->renderer, UI_FONT_SM, ix + 5, iy - ph, nb, 255, 255, 255, 255, true);
+    }
+}
+
+/* ========================================================================= */
+/* WORLD PASS: TILED BACKDROP + CHUNKS + DEPTH-SORTED 2x-HD ENTITIES         */
+/* ========================================================================= */
+typedef enum {
+    GD_CLUBHOUSE, GD_BRIDGE, GD_FEATURE, GD_FLAG, GD_SPEC, GD_CADDY,
+    GD_GOLFER, GD_RIVAL, GD_BALL, GD_BEV, GD_CARL, GD_SHACK_KID,
+    GD_FESTIVAL_GOER, GD_BURNING_MAN, GD_GOPHER, GD_GOPHER_HOLE, GD_RANGER
+} GpuDrawType;
+
+typedef struct {
+    int32_t sort_key;
+    GpuDrawType type;
+    int32_t gx, gy, data;
+    float fx, fy;
+} GpuDrawItem;
+
+#define MAX_GDRAW 8192
+static GpuDrawItem s_gdraw[MAX_GDRAW];
+static int s_gdraw_cnt = 0;
+
+static int cmp_gdraw(const void *a, const void *b) {
+    const GpuDrawItem *da = (const GpuDrawItem *)a;
+    const GpuDrawItem *db = (const GpuDrawItem *)b;
+    return (da->sort_key < db->sort_key) ? -1 : ((da->sort_key > db->sort_key) ? 1 : 0);
+}
+
+static SimSpriteId feature_to_sprite(CourseTheme theme, int feat, int variant) {
+    int v = variant & (SIM_SPR_VARIANTS - 1);
+    switch (feat) {
+        case FEAT_FOUNTAIN:      return (SimSpriteId)(SIM_SPR_FOUNTAIN_0 + v);
+        case FEAT_SNACK_SHACK:   return SIM_SPR_SNACK_SHACK;
+        case FEAT_LIGHTHOUSE:    return SIM_SPR_LIGHTHOUSE;
+        case FEAT_TV_TOWER:      return SIM_SPR_TV_TOWER;
+        case FEAT_CADDY_SHACK:   return SIM_SPR_CADDY_SHACK;
+        case FEAT_FESTIVAL_TENT: return (SimSpriteId)(SIM_SPR_FESTIVAL_TENT_0 + v);
+        case FEAT_JOSHUA_TREE:   return (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v);
+        case FEAT_CACTUS:        return (SimSpriteId)(SIM_SPR_CACTUS_0 + v);
+        case FEAT_DESERT_PALM:   return (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v);
+        case FEAT_DESERT_ROCK:   return (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v);
+        case FEAT_DESERT_BUSH:   return (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v);
+        case FEAT_DEAD_TREE:     return (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v);
+        case FEAT_AUTUMN_TREE:   return (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v);
+        case FEAT_TOMBSTONE:     return (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v);
+        case FEAT_THORN_BUSH:    return (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v);
+        case FEAT_FLOWERS:       return (SimSpriteId)(SIM_SPR_FLOWERS_0 + v);
+        case FEAT_BENCH:         return (SimSpriteId)(SIM_SPR_BENCH_0 + v);
+        case FEAT_CART:          return (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v);
+        default: break;
+    }
+    if (theme == THEME_LA_PLAYA) {
+        if (feat == FEAT_PINE) return (SimSpriteId)(SIM_SPR_CACTUS_0 + v);
+        if (feat == FEAT_OAK)  return (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v);
+        if (feat == FEAT_PALM || feat == FEAT_FLOWERING) return (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v);
+        if (feat == FEAT_BUSH) return (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v);
+        if (feat == FEAT_ROCK) return (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v);
+    } else if (theme == THEME_VALKENVANIA) {
+        if (feat == FEAT_PINE) return (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v);
+        if (feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) return (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v);
+        if (feat == FEAT_BUSH) return (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v);
+        if (feat == FEAT_ROCK) return (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v);
+    }
+    if (feat == FEAT_PINE)      return (SimSpriteId)(SIM_SPR_PINE_0 + v);
+    if (feat == FEAT_OAK)       return (SimSpriteId)(SIM_SPR_OAK_0 + v);
+    if (feat == FEAT_PALM)      return (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v);
+    if (feat == FEAT_FLOWERING) return (SimSpriteId)(SIM_SPR_FLOWERING_0 + v);
+    if (feat == FEAT_BUSH)      return (SimSpriteId)(SIM_SPR_BUSH_LUSH_0 + v);
+    return (SimSpriteId)(SIM_SPR_ROCK_GRANITE_0 + v);
+}
+
+void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
+    int32_t gw = cur_gw(gs), gh = cur_gh(gs);
+    if (s_bg_theme != gs->theme) rebuild_bg_texture(rc->renderer, gs->theme);
+    if (s_last_chunk_theme != gs->theme || s_last_gw != gw || s_last_gh != gh) {
+        invalidate_all_chunks();
+        s_last_chunk_theme = gs->theme;
+        s_last_gw = gw; s_last_gh = gh;
+    }
+
+    /* 1. Tiled Animated Backdrop */
+    if (s_bg_tex) {
+        int shift = (gs->theme == THEME_LA_PLAYA) ? 0 : (int)((rc->tick_count / 4) & 511);
+        int ox = ((int)rc->camera_x - shift) % 512; if (ox > 0) ox -= 512;
+        int oy = ((int)rc->camera_y) % 256;         if (oy > 0) oy -= 256;
+        for (int y = oy; y < rc->height; y += 256) {
+            for (int x = ox; x < rc->width; x += 512) {
+                SDL_Rect dst = { x, y, 512, 256 };
+                SDL_RenderCopy(rc->renderer, s_bg_tex, NULL, &dst);
+            }
+        }
+    }
+
+    /* 2. Visible 8x8 GPU Terrain Chunks */
+    int32_t cx_cnt = (gw + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    int32_t cy_cnt = (gh + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    float z = rc->zoom;
+    for (int32_t cy = 0; cy < cy_cnt; ++cy) {
+        for (int32_t cx = 0; cx < cx_cnt; ++cx) {
+            float sx0 = 0, sy0 = 0;
+            gpu_grid_to_screen(rc, cx * CHUNK_SIZE, cy * CHUNK_SIZE, 0, &sx0, &sy0);
+            float dx = sx0 - (float)(CHUNK_OX - TILE_HALF_W) * z;
+            float dy = sy0 - (float)CHUNK_OY * z;
+            float dw = (float)CHUNK_TEX_W * z;
+            float dh = (float)CHUNK_TEX_H * z;
+            if (dx + dw < -10 || dy + dh < -10 || dx > (float)rc->width + 10 || dy > (float)rc->height + 10) continue;
+
+            TerrainChunk *tc = &s_chunks[cx][cy];
+            bool dirty = (gs->chunk_dirty[cx][cy] != 0) && (tc->rev != gs->terrain_rev);
+            if (!tc->valid || tc->theme != gs->theme || dirty) {
+                bake_chunk(rc->renderer, gs, cx, cy);
+            }
+            if (tc->tex) {
+                SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
+                SDL_RenderCopy(rc->renderer, tc->tex, NULL, &dst);
+            }
+        }
+    }
+
+    /* Build brush hover diamond */
+    if (gs->mode == MODE_BUILD && rc->mouse_valid) {
+        int rad = (gs->brush_size == 3) ? 2 : ((gs->brush_size == 2) ? 1 : 0);
+        for (int dy = -rad; dy <= rad; ++dy) {
+            for (int dx = -rad; dx <= rad; ++dx) {
+                int tx = rc->mouse_gx + dx, ty = rc->mouse_gy + dy;
+                if (tx < 0 || tx >= gw || ty < 0 || ty >= gh) continue;
+                float hx, hy;
+                gpu_grid_to_screen(rc, tx, ty, gs->grid[tx][ty].elevation, &hx, &hy);
+                int hw = (int)(TILE_HALF_W * z), hh = (int)(TILE_HALF_H * z);
+                SDL_SetRenderDrawColor(rc->renderer, 255, 224, 72, 185);
+                SDL_RenderDrawLine(rc->renderer, (int)hx, (int)hy, (int)hx + hw, (int)hy + hh);
+                SDL_RenderDrawLine(rc->renderer, (int)hx + hw, (int)hy + hh, (int)hx, (int)hy + hh * 2);
+                SDL_RenderDrawLine(rc->renderer, (int)hx, (int)hy + hh * 2, (int)hx - hw, (int)hy + hh);
+                SDL_RenderDrawLine(rc->renderer, (int)hx - hw, (int)hy + hh, (int)hx, (int)hy);
+            }
+        }
+    }
+
+    /* 3. Collect & Depth-Sort Visible Drawables */
+    s_gdraw_cnt = 0;
+    bool ch_added = false;
+    float cull_pad = 260.0f * z + 120.0f;
+    for (int32_t y = 0; y < gh; ++y) {
+        for (int32_t x = 0; x < gw; ++x) {
+            const GolfTile *t = &gs->grid[x][y];
+            if (t->surface == SURF_BRIDGE && s_gdraw_cnt < MAX_GDRAW) {
+                float sx, sy;
+                gpu_grid_to_screen(rc, x, y, t->elevation, &sx, &sy);
+                sy += (float)TILE_HALF_H * z;
+                if (sx > -cull_pad && sx < rc->width + cull_pad && sy > -cull_pad && sy < rc->height + cull_pad) {
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 8, GD_BRIDGE, x, y, 0, sx, sy };
+                }
+            }
+            if (t->feature == FEAT_NONE) continue;
+            if (t->feature == FEAT_CLUBHOUSE) {
+                if (!ch_added && gs->has_clubhouse && s_gdraw_cnt < MAX_GDRAW) {
+                    float sx, sy;
+                    gpu_grid_to_screen(rc, gs->clubhouse_gx + 1, gs->clubhouse_gy + 1,
+                                       gs->grid[gs->clubhouse_gx][gs->clubhouse_gy].elevation, &sx, &sy);
+                    sy += (float)(TILE_HALF_H + 14) * z;
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18, GD_CLUBHOUSE, x, y, 0, sx, sy };
+                    ch_added = true;
+                }
+                continue;
+            }
+            if (s_gdraw_cnt < MAX_GDRAW) {
+                float sx, sy;
+                gpu_grid_to_screen(rc, x, y, t->elevation, &sx, &sy);
+                sy += (float)TILE_HALF_H * z;
+                if (sx > -cull_pad && sx < rc->width + cull_pad && sy > -cull_pad && sy < rc->height + cull_pad) {
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 16, GD_FEATURE, x, y, (t->feature << 8) | (t->variant & 7), sx, sy };
+                }
+            }
+        }
+    }
+
+    /* All Hole Flagsticks (active hole highlighted!) */
+    int32_t n_h = (gs->hole_count > 1) ? gs->hole_count : 1;
+    for (int32_t h = 0; h < n_h && s_gdraw_cnt < MAX_GDRAW; ++h) {
+        int32_t pgx = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
+        int32_t pgy = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
+        if (pgx < 0 || pgx >= gw || pgy < 0 || pgy >= gh) continue;
+        float sx, sy;
+        gpu_grid_to_screen(rc, pgx, pgy, gs->grid[pgx][pgy].elevation, &sx, &sy);
+        sy += (float)TILE_HALF_H * z;
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (pgx + pgy) * 32 + 17, GD_FLAG, pgx, pgy, (gs->hole_count > 1) ? (h + 1) : 0, sx, sy };
+    }
+
+    /* Characters & Entities */
+    for (int i = 0; i < gs->spectator_count && s_gdraw_cnt < MAX_GDRAW; ++i) {
+        const SpectatorEntity *sp = &gs->spectators[i];
+        if (!sp->active) continue;
+        float sx, sy; gpu_grid_to_screen(rc, sp->gx, sp->gy, gs->grid[sp->gx][sp->gy].elevation, &sx, &sy);
+        sy += (float)TILE_HALF_H * z;
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (sp->gx + sp->gy) * 32 + 16, GD_SPEC, sp->gx, sp->gy, i, sx, sy };
+    }
+    if (gs->mode == MODE_PLAY && s_gdraw_cnt < MAX_GDRAW) {
+        float sx, sy;
+        gpu_world_to_screen_fixed(rc, gs->caddy.x, gs->caddy.y, gs->caddy.current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->caddy.x + gs->caddy.y, TO_FIXED(32))), GD_CADDY, 0, 0, 0, sx, sy };
+        gpu_world_to_screen_fixed(rc, gs->golfer.x, gs->golfer.y, gs->golfer.current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->golfer.x + gs->golfer.y, TO_FIXED(32))) + 1, GD_GOLFER, 0, 0, 0, sx, sy };
+        gpu_world_to_screen_fixed(rc, gs->ball.x, gs->ball.y, gs->ball.ground_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->ball.x + gs->ball.y, TO_FIXED(32))) + 2, GD_BALL, 0, 0, 0, sx, sy };
+        for (int i = 0; i < MAX_RIVALS && s_gdraw_cnt < MAX_GDRAW; ++i) {
+            const RivalGolfer *rv = &gs->rivals[i];
+            if (!rv->name[0]) continue;
+            gpu_world_to_screen_fixed(rc, rv->x, rv->y, rv->current_z, &sx, &sy);
+            s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(rv->x + rv->y, TO_FIXED(32))) + 2, GD_RIVAL, 0, 0, i, sx, sy };
+        }
+    }
+    if (gs->bev_cart.active && s_gdraw_cnt < MAX_GDRAW) {
+        float sx, sy; gpu_world_to_screen_fixed(rc, gs->bev_cart.x, gs->bev_cart.y, gs->bev_cart.current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->bev_cart.x + gs->bev_cart.y, TO_FIXED(32))), GD_BEV, 0, 0, 0, sx, sy };
+    }
+    if (gs->mode == MODE_PLAY && gs->carl.active && s_gdraw_cnt < MAX_GDRAW) {
+        float sx, sy; gpu_world_to_screen_fixed(rc, gs->carl.x, gs->carl.y, gs->carl.current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->carl.x + gs->carl.y, TO_FIXED(32))) + 14, GD_CARL, 0, 0, 0, sx, sy };
+    }
+    if (gs->has_caddy_shack) {
+        for (int k = 0; k < MAX_SHACK_KIDS && s_gdraw_cnt < MAX_GDRAW; ++k) {
+            const ShackKidEntity *kid = &gs->shack_kids[k];
+            float sx, sy; gpu_world_to_screen_fixed(rc, kid->x, kid->y, kid->current_z, &sx, &sy);
+            s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(kid->x + kid->y, TO_FIXED(32))) + 6, GD_SHACK_KID, 0, 0, k, sx, sy };
+        }
+    }
+    if (gs->theme == THEME_LA_PLAYA && gs->has_festival) {
+        float sx, sy; gpu_grid_to_screen(rc, gs->festival_gx, gs->festival_gy, gs->grid[gs->festival_gx][gs->festival_gy].elevation, &sx, &sy);
+        sy += (float)(TILE_HALF_H + 10) * z;
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (gs->festival_gx + gs->festival_gy) * 32 + 20, GD_BURNING_MAN, gs->festival_gx, gs->festival_gy, 0, sx, sy };
+        for (int f = 0; f < MAX_FESTIVAL_GOERS && s_gdraw_cnt < MAX_GDRAW; ++f) {
+            const FestivalGoerEntity *fg = &gs->festival_goers[f];
+            gpu_world_to_screen_fixed(rc, fg->x, fg->y, fg->current_z, &sx, &sy);
+            s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(fg->x + fg->y, TO_FIXED(32))) + 4, GD_FESTIVAL_GOER, 0, 0, f, sx, sy };
+        }
+    }
+    if (gs->is_sneak_on && gs->ranger.active && s_gdraw_cnt < MAX_GDRAW) {
+        float sx, sy; gpu_world_to_screen_fixed(rc, gs->ranger.x, gs->ranger.y, gs->ranger.current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->ranger.x + gs->ranger.y, TO_FIXED(32))) + 12, GD_RANGER, 0, 0, 0, sx, sy };
+    }
+
+    qsort(s_gdraw, (size_t)s_gdraw_cnt, sizeof(GpuDrawItem), cmp_gdraw);
+
+    /* 4. Render Sorted 2x-HD Entities */
+    for (int i = 0; i < s_gdraw_cnt; ++i) {
+        const GpuDrawItem *it = &s_gdraw[i];
+        switch (it->type) {
+            case GD_CLUBHOUSE:
+                draw_sprite_scaled(rc, (gs->theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE, it->fx, it->fy, z, true, false);
+                break;
+            case GD_BRIDGE:
+                draw_sprite_scaled(rc, SIM_SPR_BRIDGE, it->fx, it->fy + 6 * z, z, false, false);
+                break;
+            case GD_FEATURE: {
+                int feat = it->data >> 8;
+                int var = it->data & 7;
+                SimSpriteId sid = feature_to_sprite(gs->theme, feat, var);
+                draw_sprite_scaled(rc, sid, it->fx, it->fy, z, true, false);
+                if (feat == FEAT_FOUNTAIN) {
+                    /* Animated shimmering plume */
+                    int ph = (int)((26 + ((rc->tick_count / 3) % 8)) * z);
+                    fill_rect(rc->renderer, (int)it->fx - 2, (int)(it->fy - 38 * z) - ph, 4, ph, 224, 248, 255, 200);
+                } else if (feat == FEAT_CADDY_SHACK) {
+                    draw_sprite_scaled(rc, gs->gumball_knocked ? SIM_SPR_GUMBALL_DOWN : SIM_SPR_GUMBALL_UP,
+                                       it->fx + 52 * z, it->fy + 12 * z, z, true, false);
+                    ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 10 * z),
+                                          "CADDY SHACK", 255, 228, 128, 255, true);
+                    if (gs->shack_quote_timer > 0 && gs->shack_quote_text[0]) {
+                        draw_speech_bubble_hd(rc, it->fx, it->fy - 160 * z, gs->shack_quote_text, 255, 240, 155);
+                    }
+                }
+                break;
+            }
+            case GD_FLAG: {
+                bool is_act = (it->data == 0 || it->data == gs->current_hole + 1);
+                draw_flagstick(rc, it->fx, it->fy, is_act, it->data);
+                break;
+            }
+            case GD_SPEC: {
+                const SpectatorEntity *sp = &gs->spectators[it->data];
+                int sv = (it->data + sp->shirt_color_idx) & 3;
+                float bob = ((sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) && ((sp->anim_frame / 2) & 1)) ? -4.0f * z : 0.0f;
+                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), it->fx, it->fy + bob, z, true, sp->facing_angle >= 128);
+                break;
+            }
+            case GD_CADDY: {
+                SimSpriteId cid = (gs->tee_gx & 1) ? SIM_SPR_CADDY_0 : SIM_SPR_CADDY_2;
+                float bob = 0;
+                if (gs->caddy.state == CADDY_STATE_FOLLOWING) { cid = SIM_SPR_CADDY_1; bob = ((gs->caddy.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
+                else if (gs->caddy.state == CADDY_STATE_CELEBRATING) { cid = SIM_SPR_CADDY_3; bob = (gs->caddy.walk_anim_frame & 1) ? -4.0f * z : 0; }
+                draw_sprite_scaled(rc, cid, it->fx, it->fy + bob, z, true, gs->caddy.facing_angle >= 128);
+                break;
+            }
+            case GD_GOLFER: {
+                SimSpriteId gid = SIM_SPR_DANNY_0;
+                float bob = 0;
+                if (gs->golfer.state == GOLFER_STATE_WALKING) { gid = SIM_SPR_DANNY_3; bob = ((gs->golfer.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
+                else if (gs->golfer.state == GOLFER_STATE_JUMPING) gid = SIM_SPR_DANNY_2;
+                else if (gs->golfer.state == GOLFER_STATE_SWINGING) gid = (((rc->tick_count / 5) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
+                draw_sprite_scaled(rc, gid, it->fx, it->fy + bob, z, true, gs->golfer.facing_angle >= 128);
+                ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 6 * z), "Danny", 148, 255, 168, 255, true);
+                draw_mood_badge_hd(rc->renderer, it->fx, it->fy - 102 * z + bob, gs->golfer_mood);
+                if (gs->golfer_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 116 * z + bob, gs->golfer_speech, 255, 255, 255);
+                break;
+            }
+            case GD_RIVAL: {
+                const RivalGolfer *rv = &gs->rivals[it->data];
+                SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + (it->data & 3));
+                float bob = (rv->state == RIVAL_STATE_WALKING && ((rv->walk_frame / 2) & 1)) ? -3.0f * z : 0;
+                draw_sprite_scaled(rc, rid, it->fx, it->fy + bob, z, true, (rv->facing_angle >= 128) ^ (it->data == 4));
+                if (rv->speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 112 * z + bob, rv->speech_text, 255, 240, 175);
+                break;
+            }
+            case GD_BALL: {
+                float ball_sy = it->fy - (float)FROM_FIXED(gs->ball.z - gs->ball.ground_z) * z;
+                if (gs->ball.state == BALL_IN_FLIGHT && gs->ball_trail_len > 1) {
+                    SDL_SetRenderDrawColor(rc->renderer, 255, 248, 198, 200);
+                    for (int t = 1; t < gs->ball_trail_len; ++t) {
+                        float x0, y0, x1, y1;
+                        gpu_world_to_screen_fixed(rc, gs->ball_trail_x[t - 1], gs->ball_trail_y[t - 1], gs->ball_trail_z[t - 1], &x0, &y0);
+                        gpu_world_to_screen_fixed(rc, gs->ball_trail_x[t], gs->ball_trail_y[t], gs->ball_trail_z[t], &x1, &y1);
+                        SDL_RenderDrawLine(rc->renderer, (int)x0, (int)y0, (int)x1, (int)y1);
+                    }
+                }
+                int br = (int)lroundf(4.0f * z); if (br < 3) br = 3;
+                fill_rect(rc->renderer, (int)it->fx - br, (int)it->fy - 1, br * 2, 3, 0, 0, 0, 130);
+                fill_rect(rc->renderer, (int)it->fx - br, (int)ball_sy - br, br * 2, br * 2, 252, 252, 255, 255);
+                break;
+            }
+            case GD_BEV:
+                draw_sprite_scaled(rc, SIM_SPR_BEV_CART, it->fx, it->fy, z, true, false);
+                if (gs->bev_cart.speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 106 * z, "Cold Drinks!", 255, 215, 225);
+                break;
+            case GD_CARL:
+                if (gs->theme == THEME_VALKENVANIA) {
+                    draw_sprite_scaled(rc, SIM_SPR_ASH, it->fx, it->fy, z, true, false);
+                } else if (gs->theme == THEME_LA_PLAYA) {
+                    draw_sprite_scaled(rc, SIM_SPR_RANGER, it->fx, it->fy, z, true, false);
+                } else {
+                    SimSpriteId cid = (gs->carl.state == CARL_STATE_CELEBRATING) ? SIM_SPR_CARL_3 :
+                                      (gs->carl.state == CARL_STATE_HOSE_SPRAY) ? SIM_SPR_CARL_2 :
+                                      (gs->carl.state == CARL_STATE_DYNAMITE_PLANT || gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) ? SIM_SPR_CARL_1 : SIM_SPR_CARL_0;
+                    draw_sprite_scaled(rc, cid, it->fx, it->fy, z, true, false);
+                }
+                if (gs->carl_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 110 * z, gs->carl_speech, 255, 240, 145);
+                break;
+            case GD_SHACK_KID: {
+                const ShackKidEntity *kid = &gs->shack_kids[it->data];
+                SimSpriteId kid_id = (SimSpriteId)(SIM_SPR_SHACK_KID_0 + (it->data & 3));
+                float jx = 0;
+                if (kid->state == SHACK_KID_FIGHTING) {
+                    int jab = (kid->anim_frame / 4) & 1;
+                    kid_id = jab ? SIM_SPR_SHACK_KID_1 : SIM_SPR_SHACK_KID_3;
+                    jx = jab ? -4.0f * z : 4.0f * z;
+                }
+                draw_sprite_scaled(rc, kid_id, it->fx + jx, it->fy, z, true, (it->data & 1) == 1);
+                if (kid->state == SHACK_KID_FIGHTING && ((kid->anim_frame / 6) % 2 == 0)) {
+                    ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy - 98 * z), "*POW!*", 255, 232, 72, 255, true);
+                }
+                break;
+            }
+            case GD_BURNING_MAN: {
+                if (s_glow_tex) {
+                    SDL_SetTextureColorMod(s_glow_tex, 255, 138, 42);
+                    SDL_SetTextureAlphaMod(s_glow_tex, 72);
+                    int gs_sz = (int)(260.0f * z);
+                    SDL_Rect gd = { (int)it->fx - gs_sz / 2, (int)(it->fy - 110 * z) - gs_sz / 2, gs_sz, gs_sz };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &gd);
+                }
+                draw_sprite_scaled(rc, SIM_SPR_BURNING_MAN, it->fx, it->fy, z, true, false);
+                ui_font_draw_centered(rc->renderer, UI_FONT_MD, (int)it->fx, (int)(it->fy + 12 * z), "THE MAN BURNS!", 255, 224, 96, 255, true);
+                break;
+            }
+            case GD_FESTIVAL_GOER: {
+                const FestivalGoerEntity *fg = &gs->festival_goers[it->data];
+                float bounce = fg->dancing ? (((fg->anim_frame / 4) & 1) ? -5.0f * z : 0) : 0;
+                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 3)), it->fx, it->fy + bounce, z, true, (it->data & 1) != 0);
+                break;
+            }
+            case GD_RANGER:
+                draw_sprite_scaled(rc, SIM_SPR_RANGER, it->fx, it->fy, z, true, false);
+                ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 8 * z), "RANGER", 255, 232, 92, 255, true);
+                break;
+            default: break;
+        }
+    }
+
+    /* 5. Glowing 3D Parabolic Trajectory Arc & Aim Reticle in Shooting Mode */
+    if (gs->mode == MODE_PLAY && gs->shooting_mode && gs->ball.state == BALL_IDLE) {
+        float bx, by, ax, ay;
+        gpu_world_to_screen_fixed(rc, gs->ball.x, gs->ball.y, gs->ball.ground_z, &bx, &by);
+        fixed agz = golf_get_ground_z_fixed(gs, gs->aim_target_x, gs->aim_target_y);
+        gpu_world_to_screen_fixed(rc, gs->aim_target_x, gs->aim_target_y, agz, &ax, &ay);
+
+        float arc_h = (gs->shot_shape == SHOT_HIGH_LOB) ? 180.0f : ((gs->shot_shape == SHOT_LOW_PUNCH) ? 55.0f : 115.0f);
+        arc_h *= z;
+        int steps = 28;
+        float px = bx, py = by;
+        for (int s = 1; s <= steps; ++s) {
+            float t = (float)s / (float)steps;
+            float nx = bx + (ax - bx) * t;
+            float ny = by + (ay - by) * t - sinf(t * (float)M_PI) * arc_h;
+            SDL_SetRenderDrawColor(rc->renderer, 255, 240, 130, 230);
+            SDL_RenderDrawLine(rc->renderer, (int)px, (int)py, (int)nx, (int)ny);
+            SDL_RenderDrawLine(rc->renderer, (int)px, (int)py + 1, (int)nx, (int)ny + 1);
+            px = nx; py = ny;
+        }
+        draw_flagstick(rc, ax, ay, true, 0);
+        char badge[64];
+        snprintf(badge, sizeof(badge), "%d yds | %s", gs->aim_distance_yds,
+                 golf_get_surface_name(golf_get_surface_at(gs, gs->aim_target_x, gs->aim_target_y)));
+        draw_speech_bubble_hd(rc, ax, ay - 76 * z, badge, 255, 244, 152);
+    }
+}
+
+/* ========================================================================= */
+/* MINIMAP RADAR (ALL 9 HOLES + VIEWPORT BOX)                                */
+/* ========================================================================= */
+static void get_minimap_rect(const GpuRenderContext *rc, int *mx, int *my, int *mw, int *mh) {
+    *mw = 188;
+    *mh = 188;
+    *mx = rc->width - *mw - 14;
+    *my = 112;
+}
+
+bool gpu_minimap_hit_test(const GpuRenderContext *rc, const GolfState *gs, int32_t mx, int32_t my, int32_t *out_gx, int32_t *out_gy) {
+    if (!rc->show_minimap) return false;
+    int rx, ry, rw, rh;
+    get_minimap_rect(rc, &rx, &ry, &rw, &rh);
+    int gx0 = rx + 8, gy0 = ry + 26, gw_px = rw - 16, gh_px = rh - 34;
+    if (mx < gx0 || mx >= gx0 + gw_px || my < gy0 || my >= gy0 + gh_px) return false;
+    *out_gx = ((mx - gx0) * cur_gw(gs)) / gw_px;
+    *out_gy = ((my - gy0) * cur_gh(gs)) / gh_px;
+    return true;
+}
+
+static void draw_minimap(const GpuRenderContext *rc, const GolfState *gs) {
+    int rx, ry, rw, rh;
+    get_minimap_rect(rc, &rx, &ry, &rw, &rh);
+    draw_glass_panel(rc->renderer, rx, ry, rw, rh, 224, true);
+    ui_font_draw(rc->renderer, UI_FONT_SM, rx + 10, ry + 5,
+                 (gs->hole_count > 1) ? "9-HOLE RADAR" : "COURSE RADAR", 246, 214, 110, 255, true);
+
+    int gx0 = rx + 8, gy0 = ry + 26, gw_px = rw - 16, gh_px = rh - 34;
+    int32_t gw = cur_gw(gs), gh = cur_gh(gs);
+    int step = (gw > 48) ? 2 : 1;
+    for (int y = 0; y < gh; y += step) {
+        int py = gy0 + (y * gh_px) / gh;
+        int ph = (step * gh_px) / gh + 1;
+        for (int x = 0; x < gw; x += step) {
+            int px = gx0 + (x * gw_px) / gw;
+            int pw = (step * gw_px) / gw + 1;
+            uint8_t s = gs->grid[x][y].surface;
+            Uint8 cr = 46, cg = 98, cb = 46;
+            if (s == SURF_FAIRWAY) { cr = 76; cg = 172; cb = 66; }
+            else if (s == SURF_GREEN) { cr = 112; cg = 224; cb = 88; }
+            else if (s == SURF_SAND) { cr = 228; cg = 204; cb = 144; }
+            else if (s == SURF_WATER) { cr = 42; cg = 118; cb = 186; }
+            else if (s == SURF_CARTPATH) { cr = 166; cg = 164; cb = 158; }
+            else if (s == SURF_TEE) { cr = 104; cg = 198; cb = 68; }
+            fill_rect(rc->renderer, px, py, pw, ph, cr, cg, cb, 255);
+        }
+    }
+    int32_t n_h = (gs->hole_count > 1) ? gs->hole_count : 1;
+    for (int h = 0; h < n_h; ++h) {
+        int32_t pgx = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
+        int32_t pgy = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
+        int px = gx0 + (pgx * gw_px) / gw;
+        int py = gy0 + (pgy * gh_px) / gh;
+        if (h == gs->current_hole) fill_rect(rc->renderer, px - 3, py - 3, 6, 6, 255, 68, 64, 255);
+        else                       fill_rect(rc->renderer, px - 2, py - 2, 4, 4, 250, 224, 72, 235);
+    }
+}
+
+/* ========================================================================= */
+/* EARLY-2010S BUILD DOCK THUMBNAILS                                         */
+/* ========================================================================= */
+static SimSpriteId tool_thumb_sprite(BuildTool t, CourseTheme theme) {
+    switch (t) {
+        case TOOL_PINE:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_CACTUS_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_DEAD_TREE_0 : SIM_SPR_PINE_0);
+        case TOOL_OAK:           return (theme == THEME_LA_PLAYA) ? SIM_SPR_JOSHUA_TREE_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_0 : SIM_SPR_OAK_0);
+        case TOOL_PALM:          return SIM_SPR_DESERT_PALM_0;
+        case TOOL_FLOWERING:     return SIM_SPR_FLOWERING_0;
+        case TOOL_BUSH:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_BUSH_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_BUSH_0 : SIM_SPR_BUSH_LUSH_0);
+        case TOOL_FLOWERS:       return SIM_SPR_FLOWERS_0;
+        case TOOL_ROCK:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_ROCK_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_TOMBSTONE_0 : SIM_SPR_ROCK_GRANITE_0);
+        case TOOL_FOUNTAIN:      return SIM_SPR_FOUNTAIN_0;
+        case TOOL_SNACK_SHACK:   return SIM_SPR_SNACK_SHACK;
+        case TOOL_LIGHTHOUSE:    return SIM_SPR_LIGHTHOUSE;
+        case TOOL_TV_TOWER:      return SIM_SPR_TV_TOWER;
+        case TOOL_CLUBHOUSE:     return SIM_SPR_CLUBHOUSE;
+        case TOOL_CADDY_SHACK:   return SIM_SPR_CADDY_SHACK;
+        case TOOL_FESTIVAL_TENT: return SIM_SPR_FESTIVAL_TENT_0;
+        case TOOL_JOSHUA_TREE:   return SIM_SPR_JOSHUA_TREE_0;
+        case TOOL_CACTUS:        return SIM_SPR_CACTUS_0;
+        case TOOL_DESERT_PALM:   return SIM_SPR_DESERT_PALM_0;
+        case TOOL_DESERT_ROCK:   return SIM_SPR_DESERT_ROCK_0;
+        case TOOL_DESERT_BUSH:   return SIM_SPR_DESERT_BUSH_0;
+        case TOOL_DEAD_TREE:     return SIM_SPR_VALK_DEAD_TREE_0;
+        case TOOL_AUTUMN_TREE:   return SIM_SPR_VALK_AUTUMN_0;
+        case TOOL_TOMBSTONE:     return SIM_SPR_VALK_TOMBSTONE_0;
+        case TOOL_THORN_BUSH:    return SIM_SPR_VALK_BUSH_0;
+        case TOOL_BRIDGE:        return SIM_SPR_BRIDGE;
+        case TOOL_BENCH:         return SIM_SPR_BENCH_0;
+        case TOOL_CART:          return SIM_SPR_GOLF_CART_0;
+        case TOOL_LANDSCAPE_MIX: return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_PALM_1 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_1 : SIM_SPR_OAK_1);
+        default:                 return SIM_SPR_COUNT;
+    }
+}
+
+static const BuildTool s_build_palette[] = {
+    TOOL_FAIRWAY, TOOL_GREEN, TOOL_SAND, TOOL_ROUGH, TOOL_WATER, TOOL_CARTPATH,
+    TOOL_RAISE, TOOL_LOWER, TOOL_BULLDOZE, TOOL_TEE, TOOL_PIN, TOOL_BRIDGE,
+    TOOL_LANDSCAPE_MIX, TOOL_PINE, TOOL_OAK, TOOL_FLOWERING, TOOL_BUSH, TOOL_FLOWERS,
+    TOOL_ROCK, TOOL_FOUNTAIN, TOOL_BENCH, TOOL_CART, TOOL_CADDY_SHACK, TOOL_SNACK_SHACK
+};
+#define BUILD_PALETTE_CNT ((int)(sizeof(s_build_palette) / sizeof(s_build_palette[0])))
+
+static const char *short_tool_label(BuildTool bt) {
+    switch (bt) {
+        case TOOL_FAIRWAY:       return "Fairway";
+        case TOOL_GREEN:         return "Green";
+        case TOOL_SAND:          return "Sand";
+        case TOOL_ROUGH:         return "Rough";
+        case TOOL_WATER:         return "Water";
+        case TOOL_CARTPATH:      return "Path";
+        case TOOL_RAISE:         return "Raise";
+        case TOOL_LOWER:         return "Lower";
+        case TOOL_BULLDOZE:      return "Clear";
+        case TOOL_TEE:           return "Tee";
+        case TOOL_PIN:           return "Pin";
+        case TOOL_BRIDGE:        return "Bridge";
+        case TOOL_LANDSCAPE_MIX: return "AutoMix";
+        case TOOL_PINE:          return "Pine";
+        case TOOL_OAK:           return "Oak";
+        case TOOL_FLOWERING:     return "Blossom";
+        case TOOL_BUSH:          return "Bush";
+        case TOOL_FLOWERS:       return "Flowers";
+        case TOOL_ROCK:          return "Rock";
+        case TOOL_FOUNTAIN:      return "Fountn";
+        case TOOL_BENCH:         return "Bench";
+        case TOOL_CART:          return "Cart";
+        case TOOL_CADDY_SHACK:   return "Shack";
+        case TOOL_SNACK_SHACK:   return "Snack";
+        default:                 return "Tool";
+    }
+}
+
+int32_t gpu_build_tool_at_screen(const GpuRenderContext *rc, const GolfState *gs, int32_t mx, int32_t my) {
+    (void)gs;
+    int dock_y = rc->height - 102;
+    int strip_x = 248;
+    int strip_w = rc->width - strip_x - 246;
+    if (my < dock_y + 12 || my > dock_y + 88 || mx < strip_x || mx > strip_x + strip_w) return -1;
+    int slot_w = 72;
+    int idx = (mx - strip_x) / slot_w;
+    if (idx < 0 || idx >= BUILD_PALETTE_CNT) return -1;
+    return (int32_t)s_build_palette[idx];
+}
+
+/* ========================================================================= */
+/* EARLY-2010S IN-GAME HUD & CONTROL DOCK                                    */
+/* ========================================================================= */
+void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
+    SDL_Renderer *r = rc->renderer;
+    int W = rc->width, H = rc->height;
+
+    /* 1. Top-Left Scorecard / Leaderboard */
+    if (rc->show_leaderboard) {
+        int lw = 248, lh = (gs->hole_count > 1) ? 188 : 164;
+        draw_glass_panel(r, 12, 10, lw, lh, 224, true);
+        ui_font_draw(r, UI_FONT_SM, 24, 18, golf_get_tournament_name(gs->theme), 248, 214, 108, 255, true);
+        if (gs->hole_count > 1) {
+            char row[64];
+            snprintf(row, sizeof(row), "9-HOLE CARD  PAR %d  TOT %d", gs->total_par, gs->total_strokes);
+            ui_font_draw(r, UI_FONT_SM, 24, 38, row, 194, 216, 238, 255, true);
+            for (int h = 0; h < 9; ++h) {
+                int col_i = h % 3;
+                int row_i = h / 3;
+                int bx = 22 + col_i * 76, by = 64 + row_i * 36;
+                bool cur = (h == gs->current_hole);
+                fill_rect(r, bx, by, 70, 30, cur ? 44 : 24, cur ? 92 : 38, cur ? 132 : 56, 220);
+                if (cur) draw_rect_border(r, bx, by, 70, 30, 248, 218, 108, 255);
+                if (gs->holes[h].completed) snprintf(row, sizeof(row), "H%d:%d(%d)", h + 1, gs->holes[h].strokes, gs->holes[h].par);
+                else snprintf(row, sizeof(row), "H%d P%d", h + 1, gs->holes[h].par);
+                ui_font_draw(r, UI_FONT_SM, bx + 6, by + 6, row, cur ? 255 : 220, cur ? 244 : 230, cur ? 156 : 242, 255, true);
+            }
+        } else {
+            char line[64];
+            snprintf(line, sizeof(line), "Purse $%d | Par %d", gs->tournament_purse, gs->par);
+            ui_font_draw(r, UI_FONT_SM, 24, 38, line, 194, 216, 238, 255, true);
+            for (int i = 0; i < 5; ++i) {
+                const char *nm = (i == 0) ? "1. Danny Noonan" : gs->rivals[i - 1].name;
+                snprintf(line, sizeof(line), "%s", nm);
+                ui_font_draw(r, UI_FONT_SM, 24, 60 + i * 19, line,
+                             i == 0 ? 150 : 224, i == 0 ? 255 : 232, i == 0 ? 172 : 242, 255, true);
+            }
+        }
+    }
+
+    /* 2. Top-Center Hole Telemetry Pill */
+    int hw = 430, hx = W / 2 - hw / 2;
+    draw_glass_panel(r, hx, 10, hw, 52, 224, true);
+    char htitle[96];
+    if (gs->hole_count > 1) {
+        snprintf(htitle, sizeof(htitle), "HOLE %d/%d  |  PAR %d  |  %d YDS  |  WIND %d MPH",
+                 gs->current_hole + 1, gs->hole_count, gs->par, gs->hole_yards, FROM_FIXED(gs->wind.speed));
+    } else {
+        snprintf(htitle, sizeof(htitle), "HOLE 1  |  PAR %d  |  %d YDS  |  WIND %d MPH",
+                 gs->par, gs->hole_yards, FROM_FIXED(gs->wind.speed));
+    }
+    ui_font_draw_centered(r, UI_FONT_MD, W / 2, 24, htitle, 248, 248, 252, 255, true);
+
+    /* 3. Top-Right Utility & Treasury Strip */
+    int ry = 10;
+    char fbuf[32];
+    draw_glass_panel(r, W - 216, ry, 204, 92, 224, true);
+    snprintf(fbuf, sizeof(fbuf), "$%d", gs->club_funds);
+    ui_font_draw(r, UI_FONT_MD, W - 202, ry + 12, fbuf, 118, 244, 138, 255, true);
+    snprintf(fbuf, sizeof(fbuf), "Happy %d%%", gs->happiness_rating);
+    ui_font_draw(r, UI_FONT_SM, W - 202, ry + 40, fbuf, 255, 226, 112, 255, true);
+    snprintf(fbuf, sizeof(fbuf), "Rate %d.%02d", gs->challenge_rating_x100 / 100, gs->challenge_rating_x100 % 100);
+    ui_font_draw(r, UI_FONT_SM, W - 110, ry + 40, fbuf, 152, 218, 252, 255, true);
+
+    draw_pill_button(r, W - 206, ry + 62, 58, 24, "SAVE", false, (rc->mouse_sx >= W - 206 && rc->mouse_sx <= W - 148 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 44, 138, 72);
+    draw_pill_button(r, W - 142, ry + 62, 62, 24, (gs->mode == MODE_BUILD) ? "PLAY" : "BUILD", gs->mode == MODE_BUILD, (rc->mouse_sx >= W - 142 && rc->mouse_sx <= W - 80 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 48, 128, 184);
+    draw_pill_button(r, W - 74,  ry + 62, 52, 24, "NEW", false, (rc->mouse_sx >= W - 74 && rc->mouse_sx <= W - 22 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 148, 86, 48);
+
+    /* Minimap Radar */
+    if (rc->show_minimap) draw_minimap(rc, gs);
+
+    /* Banner toast */
+    if (gs->banner_timer > 0 && gs->banner_text[0]) {
+        int32_t btw = 0, bth = 0;
+        ui_font_measure(UI_FONT_MD, gs->banner_text, &btw, &bth);
+        int bw = btw + 44, bx = W / 2 - bw / 2, by = 72;
+        draw_glass_panel(r, bx, by, bw, 36, 228, true);
+        ui_font_draw_centered(r, UI_FONT_MD, W / 2, by + 7, gs->banner_text, 255, 232, 132, 255, true);
+    }
+
+    /* 4. Bottom Frosted-Glass Early-2010s Control Dock */
+    int dock_h = 102, dock_y = H - dock_h;
+    draw_glass_panel(r, 8, dock_y - 4, W - 16, dock_h, 232, true);
+
+    /* Left Command Cluster */
+    draw_pill_button(r, 20,  dock_y + 10, 48, 32, "BLD", gs->mode == MODE_BUILD, false, 48, 132, 184);
+    draw_pill_button(r, 72,  dock_y + 10, 50, 32, "CARD", rc->show_leaderboard, false, 52, 128, 92);
+    draw_pill_button(r, 126, dock_y + 10, 48, 32, "MAP", rc->show_minimap, false, 52, 128, 92);
+    draw_pill_button(r, 178, dock_y + 10, 48, 32, "MUS", rc->lounge_music_on, false, 148, 114, 42);
+
+    draw_pill_button(r, 20,  dock_y + 50, 40, 28, "||", gs->sim_speed == 0, false, 148, 62, 62);
+    draw_pill_button(r, 64,  dock_y + 50, 40, 28, "1x", gs->sim_speed == 1, false, 46, 132, 76);
+    draw_pill_button(r, 108, dock_y + 50, 40, 28, "2x", gs->sim_speed == 2, false, 46, 132, 76);
+    draw_pill_button(r, 152, dock_y + 50, 34, 28, "Z-", false, false, 60, 80, 110);
+    draw_pill_button(r, 190, dock_y + 50, 36, 28, "Z+", false, false, 60, 80, 110);
+
+    if (gs->mode == MODE_BUILD) {
+        /* Build Mode: 2x-HD Thumbnail Palette Strip */
+        int strip_x = 248, slot_w = 72;
+        int max_vis = (W - strip_x - 246) / slot_w;
+        if (max_vis > BUILD_PALETTE_CNT) max_vis = BUILD_PALETTE_CNT;
+        for (int i = 0; i < max_vis; ++i) {
+            BuildTool bt = s_build_palette[i];
+            int bx = strip_x + i * slot_w;
+            bool sel = (gs->current_tool == bt);
+            fill_rect(r, bx, dock_y + 10, slot_w - 4, 76, sel ? 48 : 24, sel ? 96 : 38, sel ? 138 : 56, 232);
+            draw_rect_border(r, bx, dock_y + 10, slot_w - 4, 76, sel ? 250 : 88, sel ? 218 : 118, sel ? 104 : 150, 240);
+            SimSpriteId sid = tool_thumb_sprite(bt, gs->theme);
+            if (sid < SIM_SPR_COUNT && s_spr_tex[sid]) {
+                int sw = s_spr_w[sid], sh = s_spr_h[sid];
+                float sc = 42.0f / (float)((sw > sh) ? sw : sh);
+                if (sc > 1.0f) sc = 1.0f;
+                int tw = (int)(sw * sc), th = (int)(sh * sc);
+                SDL_Rect td = { bx + (slot_w - 4 - tw) / 2, dock_y + 14 + (44 - th) / 2, tw, th };
+                SDL_RenderCopy(r, s_spr_tex[sid], NULL, &td);
+            }
+            ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 62,
+                                  short_tool_label(bt), 236, 242, 248, 255, true);
+        }
+        /* Right Harmonious Mix + Brush Size Controls */
+        draw_pill_button(r, W - 234, dock_y + 12, 214, 30,
+                         gs->harmonious_build ? "HARMONIOUS MIX: ON" : "HARMONIOUS MIX: OFF",
+                         gs->harmonious_build, false, 48, 146, 86);
+        draw_pill_button(r, W - 234, dock_y + 50, 68, 28, "1x1", gs->brush_size == 1, false, 52, 122, 178);
+        draw_pill_button(r, W - 161, dock_y + 50, 68, 28, "2x2", gs->brush_size == 2, false, 52, 122, 178);
+        draw_pill_button(r, W - 88,  dock_y + 50, 68, 28, "3x3", gs->brush_size == 3, false, 52, 122, 178);
+    } else if (!gs->shooting_mode && gs->ball.state == BALL_IDLE) {
+        /* Browse Mode Dock + H1..H9 quick-jump pills */
+        ui_font_draw(r, UI_FONT_MD, 248, dock_y + 16, "BROWSE COURSE  |  Click fairway to aim  |  Ctrl+S Save  |  Esc Quit",
+                     242, 224, 148, 255, true);
+        if (gs->hole_count > 1) {
+            for (int h = 0; h < 9; ++h) {
+                char hb[8];
+                snprintf(hb, sizeof(hb), "H%d", h + 1);
+                draw_pill_button(r, 248 + h * 46, dock_y + 50, 42, 28, hb, h == gs->current_hole, false, 44, 134, 82);
+            }
+        } else {
+            ui_font_draw(r, UI_FONT_SM, 248, dock_y + 52, "Move mouse to screen edges for smooth slow pan  |  Right-drag to pan  |  Wheel to zoom",
+                         178, 206, 232, 255, true);
+        }
+        draw_pill_button(r, W - 196, dock_y + 20, 174, 52,
+                         gs->hole_completed && gs->hole_count > 1 ? "NEXT HOLE >>" : "AIM SHOT",
+                         true, false, 44, 152, 78);
+    } else {
+        /* Shooting Mode: 5 Shot-Shape Pills + Club Card + Gradient 3-Click Swing Meter */
+        for (int s = 0; s < SHOT_SHAPE_COUNT; ++s) {
+            draw_pill_button(r, 244 + s * 98, dock_y - 36, 92, 28,
+                             golf_get_shot_shape_name((ShotShape)s), (int)gs->shot_shape == s, false, 50, 132, 184);
+        }
+        const ClubData *cd = golf_get_club_data(gs->current_club);
+        fill_rect(r, 244, dock_y + 10, 210, 74, 24, 42, 66, 235);
+        draw_rect_border(r, 244, dock_y + 10, 210, 74, 118, 152, 192, 220);
+        ui_font_draw(r, UI_FONT_MD, 258, dock_y + 18, cd ? cd->name : "Driver", 252, 232, 136, 255, true);
+        char csub[48];
+        snprintf(csub, sizeof(csub), "Target: %d yds | Q/E Club", gs->aim_distance_yds);
+        ui_font_draw(r, UI_FONT_SM, 258, dock_y + 48, csub, 192, 218, 240, 255, true);
+
+        /* High-res Gradient Swing Meter */
+        int mx = 468, mw = W - 588, my = dock_y + 22, mh = 48;
+        if (mw < 160) mw = 160;
+        fill_rect(r, mx, my, mw, mh, 14, 20, 30, 245);
+        draw_rect_border(r, mx, my, mw, mh, 140, 168, 202, 230);
+        for (int i = 0; i < 40; ++i) {
+            int sx = mx + 2 + (i * (mw - 4)) / 40;
+            int sw = (mw - 4) / 40 + 1;
+            float u = (float)i / 40.0f;
+            Uint8 cr = (u < 0.22f) ? 62 : ((u < 0.78f) ? (Uint8)(62 + (u - 0.22f) * 320.0f) : 238);
+            Uint8 cg = (u < 0.65f) ? 208 : (Uint8)(208 - (u - 0.65f) * 420.0f);
+            fill_rect(r, sx, my + 4, sw, mh - 8, cr, cg, 62, 215);
+        }
+        /* Cursor bar */
+        float cpos = (float)gs->swing.cursor_pos / (float)FIXED_ONE;
+        int cur_x = mx + 2 + (int)(cpos * (float)(mw - 6));
+        fill_rect(r, cur_x - 3, my - 2, 6, mh + 4, 255, 255, 255, 255);
+        draw_pill_button(r, W - 106, dock_y + 24, 88, 44, "BROWSE", false, false, 64, 92, 128);
+    }
+}
+
+/* ========================================================================= */
+/* EARLY-2010S REFACTORED SPLASH & OPTIONS / SETUP SCREENS                   */
+/* ========================================================================= */
+void gpu_render_splash(GpuRenderContext *rc, const GolfState *gs) {
+    SDL_Renderer *r = rc->renderer;
+    int W = rc->width, H = rc->height;
+    (void)gs;
+
+    /* 1. Golden-Hour Sky Gradient */
+    int sky_h = (H * 58) / 100;
+    for (int y = 0; y < sky_h; y += 2) {
+        float t = (float)y / (float)sky_h;
+        Uint8 cr = (Uint8)(26.0f * (1 - t) + 236.0f * t);
+        Uint8 cg = (Uint8)(72.0f * (1 - t) + 178.0f * t);
+        Uint8 cb = (Uint8)(136.0f * (1 - t) + 112.0f * t);
+        fill_rect(r, 0, y, W, 2, cr, cg, cb, 255);
+    }
+    /* Glowing Sun */
+    if (s_glow_tex) {
+        SDL_SetTextureColorMod(s_glow_tex, 255, 224, 146);
+        SDL_SetTextureAlphaMod(s_glow_tex, 190);
+        SDL_Rect sun = { W / 2 - 220, sky_h - 260, 440, 440 };
+        SDL_RenderCopy(r, s_glow_tex, NULL, &sun);
+    }
+    /* Drifting soft clouds */
+    int cshift = (int)(rc->tick_count / 3);
+    for (int c = 0; c < 6; ++c) {
+        int cx = ((c * 340 + cshift) % (W + 300)) - 150;
+        int cy = 72 + (c % 3) * 48;
+        if (s_glow_tex) {
+            SDL_SetTextureColorMod(s_glow_tex, 255, 246, 234);
+            SDL_SetTextureAlphaMod(s_glow_tex, 95);
+            SDL_Rect cr = { cx, cy, 240, 72 };
+            SDL_RenderCopy(r, s_glow_tex, NULL, &cr);
+        }
+    }
+
+    /* 2. Rolling Sunlit Resort Hills & Fairway Diorama */
+    for (int y = sky_h - 24; y < H; y += 2) {
+        float t = (float)(y - (sky_h - 24)) / (float)(H - (sky_h - 24));
+        Uint8 cr = (Uint8)(44.0f * (1 - t) + 28.0f * t);
+        Uint8 cg = (Uint8)(134.0f * (1 - t) + 92.0f * t);
+        Uint8 cb = (Uint8)(52.0f * (1 - t) + 34.0f * t);
+        fill_rect(r, 0, y, W, 2, cr, cg, cb, 255);
+    }
+    /* Smooth perspective-striped center fairway ribbon */
+    int fw_y0 = sky_h + 18;
+    int fw_span = H - fw_y0;
+    if (fw_span < 1) fw_span = 1;
+    for (int y = fw_y0; y < H; y += 2) {
+        float t = (float)(y - fw_y0) / (float)fw_span;
+        float w_frac = 0.24f + 0.62f * t;
+        int sw = (int)((float)W * w_frac);
+        int stripe = (int)(powf(t, 0.72f) * 10.0f);
+        int shade = (stripe & 1) ? 1 : 0;
+        fill_rect(r, W / 2 - sw / 2, y, sw, 2,
+                  shade ? 86 : 68, shade ? 176 : 152, shade ? 64 : 48, 185);
+    }
+
+    /* 3. Live 2x-HD Resort Diorama Assets */
+    draw_sprite_scaled(rc, SIM_SPR_PINE_0,      (float)(W * 0.14f), (float)(sky_h + 52), 0.92f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_OAK_1,       (float)(W * 0.24f), (float)(sky_h + 72), 0.95f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_CLUBHOUSE,   (float)(W * 0.50f), (float)(sky_h + 62), 0.96f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_OAK_2,       (float)(W * 0.78f), (float)(sky_h + 74), 0.95f, true, true);
+    draw_sprite_scaled(rc, SIM_SPR_PINE_2,      (float)(W * 0.88f), (float)(sky_h + 54), 0.92f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_0, (float)(W * 0.34f), (float)(sky_h + 88), 0.86f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_3, (float)(W * 0.67f), (float)(sky_h + 88), 0.86f, true, true);
+    draw_sprite_scaled(rc, SIM_SPR_DANNY_2,     (float)(W * 0.29f), (float)(H - 196),    1.35f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_CADDY_0,     (float)(W * 0.23f), (float)(H - 188),    1.28f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_BEV_CART,    (float)(W * 0.73f), (float)(H - 190),    1.32f, true, false);
+
+    /* 4. Embossed Metallic Gold Title Crest */
+    int crest_w = 560, crest_h = 132, crest_x = W / 2 - crest_w / 2, crest_y = 66;
+    draw_glass_panel(r, crest_x, crest_y, crest_w, crest_h, 212, true);
+    ui_font_draw_centered(r, UI_FONT_TITLE, W / 2, crest_y + 18, "DUFFER PRO", 252, 216, 86, 255, true);
+    ui_font_draw_centered(r, UI_FONT_MD, W / 2, crest_y + 84, "ISOMETRIC COUNTRY CLUB & 9-HOLE RESORT", 220, 236, 252, 255, true);
+
+    /* 5. Three Sleek Glass Mode Cards: PLAY 1 HOLE | PLAY 9 HOLES | SNEAK ON */
+    int card_w = 248, card_h = 68, gap = 22;
+    int total_w = card_w * 3 + gap * 2;
+    int sx = W / 2 - total_w / 2, sy = H - 148;
+    const char *titles[3] = { "PLAY 1 HOLE", "PLAY 9 HOLES", "SNEAK ON" };
+    const char *subs[3]   = { "Classic single hole", "Giant 96x96 resort", "Avoid the Ranger!" };
+    Uint8 cols[3][3]      = { { 42, 138, 78 }, { 42, 118, 184 }, { 166, 98, 40 } };
+    for (int i = 0; i < 3; ++i) {
+        int bx = sx + i * (card_w + gap);
+        bool hov = (rc->mouse_sx >= bx && rc->mouse_sx <= bx + card_w && rc->mouse_sy >= sy && rc->mouse_sy <= sy + card_h);
+        draw_glass_panel(r, bx, sy, card_w, card_h, hov ? 248 : 226, true);
+        if (hov) draw_rect_border(r, bx - 1, sy - 1, card_w + 2, card_h + 2, 255, 228, 118, 255);
+        fill_rect(r, bx + 10, sy + 12, 8, card_h - 24, cols[i][0], cols[i][1], cols[i][2], 255);
+        ui_font_draw(r, UI_FONT_LG, bx + 30, sy + 10, titles[i], 252, 252, 255, 255, true);
+        ui_font_draw(r, UI_FONT_SM, bx + 30, sy + 42, subs[i], 198, 218, 238, 255, true);
+    }
+
+    ui_font_draw_centered(r, UI_FONT_SM, W / 2, H - 56,
+                          "F11 Fullscreen  |  Ctrl+S Save  |  Ctrl+L Load  |  Esc Quit  |  Edge Scroll  |  v" DUFFER_VERSION,
+                          218, 230, 242, 230, true);
+}
+
+void gpu_render_setup(GpuRenderContext *rc, const GolfState *gs) {
+    SDL_Renderer *r = rc->renderer;
+    int W = rc->width, H = rc->height;
+
+    /* Darkened live scenic background */
+    gpu_render_splash(rc, gs);
+    fill_rect(r, 0, 0, W, H, 6, 12, 22, 188);
+
+    int pw = 920, ph = 668;
+    int px = W / 2 - pw / 2, py = H / 2 - ph / 2;
+    if (py < 12) py = 12;
+    draw_glass_panel(r, px, py, pw, ph, 242, true);
+
+    ui_font_draw_centered(r, UI_FONT_LG, W / 2, py + 18, "COURSE DESIGNER & MATCH SETUP", 252, 222, 108, 255, true);
+
+    /* 1. Course Format Toggle: [ 1 HOLE ] | [ 9 HOLES (96x96) ] */
+    ui_font_draw(r, UI_FONT_MD, px + 36, py + 72, "COURSE FORMAT:", 212, 228, 244, 255, true);
+    bool is9 = (gs->setup_hole_count == 9);
+    draw_pill_button(r, px + 240, py + 66, 200, 38, "1 HOLE  (32x64)", !is9, false, 44, 138, 78);
+    draw_pill_button(r, px + 456, py + 66, 240, 38, "9 HOLES  (96x96 RESORT)", is9, false, 44, 118, 188);
+
+    /* 2. Density Sliders (1..5) */
+    static const char *labels[4] = { "TREES & WOODS", "BUSHES & SCRUB", "ROCKS & BOULDERS", "WATER & LAKES" };
+    int vals[4] = { gs->tree_scale, gs->bush_scale, gs->rock_scale, gs->water_scale };
+    for (int i = 0; i < 4; ++i) {
+        int ry = py + 132 + i * 48;
+        ui_font_draw(r, UI_FONT_MD, px + 36, ry + 6, labels[i], 222, 232, 244, 255, true);
+        int bar_x = px + 260, bar_w = 520;
+        fill_rect(r, bar_x, ry + 14, bar_w, 8, 36, 52, 74, 255);
+        int fill_w = (vals[i] * bar_w) / 5;
+        fill_rect(r, bar_x, ry + 14, fill_w, 8, 72, 188, 108, 255);
+        for (int v = 1; v <= 5; ++v) {
+            int cx = px + 280 + (v - 1) * 116;
+            bool on = (vals[i] == v);
+            fill_rect(r, cx - 16, ry + 4, 32, 28, on ? 68 : 30, on ? 168 : 48, on ? 104 : 72, 255);
+            draw_rect_border(r, cx - 16, ry + 4, 32, 28, on ? 255 : 108, on ? 232 : 138, on ? 128 : 172, 255);
+            char vb[4]; snprintf(vb, sizeof(vb), "%d", v);
+            ui_font_draw_centered(r, UI_FONT_SM, cx, ry + 8, vb, 255, 255, 255, 255, true);
+        }
+    }
+
+    /* 3. Three Visual Theme Cards with ACTUAL Miniature 2x-HD Sprite Previews */
+    static const char *t_names[3] = { "BUSHWOOD CC", "LA PLAYA OPEN", "VALKENVANIA" };
+    static const char *t_subs[3]  = { "Lush greens & clubhouse", "Burning Man desert oasis", "Haunted castle & twilight" };
+    static const SimSpriteId t_prev[3][2] = {
+        { SIM_SPR_CLUBHOUSE,   SIM_SPR_PINE_0 },
+        { SIM_SPR_BURNING_MAN, SIM_SPR_DESERT_PALM_0 },
+        { SIM_SPR_CASTLE,      SIM_SPR_VALK_AUTUMN_0 }
+    };
+    for (int t = 0; t < 3; ++t) {
+        int tx = px + 36 + t * 288, ty = py + 344, tw = 272, th = 210;
+        bool sel = ((int)gs->theme == t);
+        fill_rect(r, tx, ty, tw, th, sel ? 34 : 18, sel ? 62 : 28, sel ? 88 : 44, 245);
+        draw_rect_border(r, tx, ty, tw, th, sel ? 252 : 92, sel ? 218 : 122, sel ? 108 : 158, 255);
+        if (sel) draw_rect_border(r, tx + 1, ty + 1, tw - 2, th - 2, 252, 218, 108, 255);
+        draw_sprite_scaled(rc, t_prev[t][1], (float)(tx + 72),  (float)(ty + 138), 0.62f, false, false);
+        draw_sprite_scaled(rc, t_prev[t][0], (float)(tx + 174), (float)(ty + 142), 0.48f, false, false);
+        ui_font_draw_centered(r, UI_FONT_MD, tx + tw / 2, ty + 150, t_names[t], sel ? 255 : 226, sel ? 228 : 234, sel ? 120 : 244, 255, true);
+        ui_font_draw_centered(r, UI_FONT_SM, tx + tw / 2, ty + 176, t_subs[t], 188, 208, 232, 255, true);
+    }
+
+    /* 4. Bottom Action Buttons */
+    int by = py + 584;
+    draw_pill_button(r, px + 36,  by, 148, 52, "< BACK", false, false, 64, 84, 112);
+    draw_pill_button(r, px + 200, by, 178, 52, "RANDOMIZE", false, false, 48, 112, 152);
+    draw_pill_button(r, px + 394, by, 184, 52, golf_save_exists(DEFAULT_SAVE_PATH) ? "LOAD SAVED" : "NO SAVE",
+                     golf_save_exists(DEFAULT_SAVE_PATH), false, 144, 108, 42);
+    draw_pill_button(r, px + 594, by, 290, 52, is9 ? "TEE OFF  (9 HOLES)  >>" : "TEE OFF  >>",
+                     true, false, 42, 152, 78);
+}
+
+void gpu_render_frame(GpuRenderContext *rc, const GolfState *gs) {
+    rc->tick_count++;
+    SDL_SetRenderDrawColor(rc->renderer, 14, 22, 32, 255);
+    SDL_RenderClear(rc->renderer);
+    if (gs->mode == MODE_SPLASH) {
+        gpu_render_splash(rc, gs);
+    } else if (gs->mode == MODE_SETUP) {
+        gpu_render_setup(rc, gs);
+    } else {
+        gpu_render_world(rc, gs);
+        gpu_render_hud(rc, gs);
+    }
+}
+
+bool gpu_save_screenshot_bmp(SDL_Renderer *renderer, int32_t w, int32_t h, const char *filename) {
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return false;
+    if (SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_ARGB8888, surf->pixels, surf->pitch) != 0) {
+        SDL_FreeSurface(surf);
+        return false;
+    }
+    bool ok = (SDL_SaveBMP(surf, filename) == 0);
+    SDL_FreeSurface(surf);
+    return ok;
+}

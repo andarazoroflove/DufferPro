@@ -1547,6 +1547,10 @@ static uint32_t *s_tcache_fb = NULL;
 static int32_t  *s_tcache_db = NULL;
 static int32_t   s_tcache_row_x0[TERRAIN_CACHE_H];
 static int32_t   s_tcache_row_x1[TERRAIN_CACHE_H];
+static int32_t   s_tcache_solid_x0[TERRAIN_CACHE_H];
+static int32_t   s_tcache_solid_x1[TERRAIN_CACHE_H];
+static int32_t   s_clear_db_row[3840];
+static bool      s_clear_db_inited = false;
 static uint64_t  s_tcache_hash = 0;
 static bool      s_tcache_valid = false;
 
@@ -1860,17 +1864,24 @@ static void draw_mood_badge(RenderContext *rc, int32_t cx, int32_t cy, int32_t m
     }
 }
 
-/* Hybrid High-Detail SimSprite Blitter with Pre-Clipped Viewport Bounds & Angled SE Shadow */
-static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
-                            int32_t item_depth, bool cast_shadow) {
+/* Hybrid High-Detail SimSprite Blitter with Pre-Clipped Viewport Bounds, Flip & Angled SE Shadow */
+static void blit_sim_sprite_ex(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
+                               int32_t item_depth, bool cast_shadow, bool flip_x) {
     const SimSprite *sp = sim_get_sprite(id);
     if (!sp) return;
-    int32_t sx0 = foot_sx - sp->anchor_x;
+    int32_t sx0 = flip_x ? (foot_sx - (sp->w - 1 - sp->anchor_x)) : (foot_sx - sp->anchor_x);
     int32_t sy0 = foot_sy - sp->anchor_y;
     if (sx0 >= rc->width || sy0 >= rc->height || sx0 + sp->w <= 0 || sy0 + sp->h <= 0) return;
 
     if (cast_shadow) {
-        draw_drop_shadow(rc, foot_sx + sp->w / 7, foot_sy - 2, sp->w / 2 - 4, sp->w / 6 + 3, 115);
+        if (sp->w <= 48) {
+            int32_t rx = sp->w / 3;
+            int32_t ry = sp->w / 7 + 2;
+            if (rx < 6) rx = 6;
+            draw_drop_shadow(rc, foot_sx + 2, foot_sy, rx, ry, 125);
+        } else {
+            draw_drop_shadow(rc, foot_sx + sp->w / 7, foot_sy - 2, sp->w / 2 - 4, sp->w / 6 + 3, 115);
+        }
     }
 
     int32_t py_start = (sy0 < 0) ? -sy0 : 0;
@@ -1884,21 +1895,37 @@ static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, 
         int32_t  *db_row = &rc->depth_buffer[row_off];
         const uint8_t *px_row = &sp->pixels[py * sp->w];
         const uint8_t *al_row = &sp->alphas[py * sp->w];
-        for (int32_t px = px_start; px < px_end; ++px) {
-            uint8_t a = al_row[px];
-            if (a == 0) continue;
-            uint8_t idx = px_row[px];
-            if (idx == 0) continue;
-            if (item_depth + 48 >= db_row[px]) {
-                uint32_t col = sp->palette[idx];
-                if (a >= 245) {
-                    fb_row[px] = col;
-                } else {
-                    fb_row[px] = alpha_blend_pixel(fb_row[px], col, a);
+        if (!flip_x) {
+            for (int32_t px = px_start; px < px_end; ++px) {
+                uint8_t a = al_row[px];
+                if (a == 0) continue;
+                uint8_t idx = px_row[px];
+                if (idx == 0) continue;
+                if (item_depth + 48 >= db_row[px]) {
+                    uint32_t col = sp->palette[idx];
+                    fb_row[px] = (a >= 245) ? col : alpha_blend_pixel(fb_row[px], col, a);
+                }
+            }
+        } else {
+            int32_t max_x = sp->w - 1;
+            for (int32_t px = px_start; px < px_end; ++px) {
+                int32_t src_x = max_x - px;
+                uint8_t a = al_row[src_x];
+                if (a == 0) continue;
+                uint8_t idx = px_row[src_x];
+                if (idx == 0) continue;
+                if (item_depth + 48 >= db_row[px]) {
+                    uint32_t col = sp->palette[idx];
+                    fb_row[px] = (a >= 245) ? col : alpha_blend_pixel(fb_row[px], col, a);
                 }
             }
         }
     }
+}
+
+static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
+                            int32_t item_depth, bool cast_shadow) {
+    blit_sim_sprite_ex(rc, id, foot_sx, foot_sy, item_depth, cast_shadow, false);
 }
 
 /* Sparkling Animated Lake Water Fountain (4-Variant SimSprite Base + Live Plume) */
@@ -1933,150 +1960,7 @@ static void render_fountain(RenderContext *rc, int32_t sx, int32_t sy, uint32_t 
     }
 }
 
-typedef enum {
-    PERSON_POSE_IDLE = 0,
-    PERSON_POSE_WALK,
-    PERSON_POSE_SWING,
-    PERSON_POSE_CELEBRATE,
-    PERSON_POSE_DRINK,
-    PERSON_POSE_FIGHT,
-    PERSON_POSE_DANCE
-} SimPersonPose;
-
-/* Articulated Shaded 2.5D SimGolf Character Renderer (Golfers, Caddies, Shack Kids, Ravers) */
-static void draw_simgolf_person(RenderContext *rc, int32_t sx, int32_t sy,
-                                uint32_t shirt_col, uint32_t pants_col, uint32_t hat_col,
-                                uint32_t skin_col, SimPersonPose pose, uint32_t frame,
-                                uint8_t facing, bool has_club, bool has_bag,
-                                uint32_t glow_col, int32_t item_depth, bool shadow,
-                                int32_t scale_pct) {
-    if (shadow) {
-        draw_drop_shadow(rc, sx, sy, (9 * scale_pct) / 100, (4 * scale_pct) / 100, 128);
-    }
-
-    int32_t s = scale_pct;
-    int face_dir = (facing >= 128) ? -1 : 1;
-    int bob = 0;
-    int stride = 0;
-    int l_arm_dx = -5, l_arm_dy = -14;
-    int r_arm_dx = 5, r_arm_dy = -14;
-    int club_tip_dx = 8 * face_dir, club_tip_dy = -2;
-
-    if (pose == PERSON_POSE_WALK) {
-        int cyc = (int)(frame % 6);
-        int sin_lut[6] = { -3, -1, 2, 3, 1, -2 };
-        stride = sin_lut[cyc];
-        bob = (cyc == 1 || cyc == 4) ? -2 : 0;
-        l_arm_dx = -4 - stride / 2; l_arm_dy = -13 + bob;
-        r_arm_dx = 4 + stride / 2;  r_arm_dy = -13 + bob;
-    } else if (pose == PERSON_POSE_SWING) {
-        int phase = (int)(frame % 4);
-        if (phase == 0) {
-            /* Backswing coiled high */
-            l_arm_dx = -4 * face_dir; l_arm_dy = -22;
-            r_arm_dx = -6 * face_dir; r_arm_dy = -21;
-            club_tip_dx = -13 * face_dir; club_tip_dy = -34;
-        } else if (phase == 1) {
-            /* Downswing strike */
-            l_arm_dx = 1 * face_dir; l_arm_dy = -12;
-            r_arm_dx = 3 * face_dir; r_arm_dy = -12;
-            club_tip_dx = 9 * face_dir; club_tip_dy = 0;
-        } else {
-            /* High follow-through */
-            l_arm_dx = 5 * face_dir; l_arm_dy = -23;
-            r_arm_dx = 3 * face_dir; r_arm_dy = -24;
-            club_tip_dx = -6 * face_dir; club_tip_dy = -36;
-        }
-    } else if (pose == PERSON_POSE_CELEBRATE) {
-        bob = ((frame % 2) == 0) ? -3 : 0;
-        l_arm_dx = -6; l_arm_dy = -25 + bob;
-        r_arm_dx = 6;  r_arm_dy = -26 + bob;
-    } else if (pose == PERSON_POSE_DRINK) {
-        l_arm_dx = -4; l_arm_dy = -13;
-        r_arm_dx = 3;  r_arm_dy = -21;
-    } else if (pose == PERSON_POSE_FIGHT) {
-        int jab = (int)(frame % 2);
-        bob = jab ? -1 : 0;
-        stride = jab ? 2 : -2;
-        l_arm_dx = jab ? -9 : -3; l_arm_dy = -18;
-        r_arm_dx = jab ? 9 : 4;   r_arm_dy = -17 - jab * 2;
-    } else if (pose == PERSON_POSE_DANCE) {
-        int beat = (int)((frame / 2) % 4);
-        bob = (beat & 1) ? -2 : 0;
-        l_arm_dx = -6; l_arm_dy = (beat < 2) ? -24 + bob : -17 + bob;
-        r_arm_dx = 6;  r_arm_dy = (beat < 2) ? -17 + bob : -24 + bob;
-    }
-
-    int32_t hip_y = sy - (10 * s) / 100 + bob;
-    int32_t sh_y  = sy - (20 * s) / 100 + bob;
-    int32_t hd_y  = sy - (25 * s) / 100 + bob;
-
-    /* Depth occlusion helper via draw_circle_filled / draw_line_thick */
-    (void)item_depth;
-
-    /* Carry golf bag on back if caddying */
-    if (has_bag) {
-        int bag_x = sx - face_dir * ((5 * s) / 100);
-        draw_line_thick(rc, bag_x, sy - (8 * s) / 100 + bob, bag_x - face_dir * 3, sy - (24 * s) / 100 + bob,
-                        COLOR_RGB(40, 95, 55), 255, 2);
-        put_pixel_alpha(rc, bag_x - face_dir * 3, sy - (26 * s) / 100 + bob, COLOR_RGB(215, 220, 230), 255);
-        put_pixel_alpha(rc, bag_x - face_dir * 4, sy - (26 * s) / 100 + bob, COLOR_RGB(230, 80, 70), 255);
-    }
-
-    /* Legs & shoes */
-    int32_t lx = sx - (3 * s) / 100 - (stride * s) / 180;
-    int32_t rx_p = sx + (3 * s) / 100 + (stride * s) / 180;
-    draw_line_thick(rc, sx - 2, hip_y, lx, sy - 2, shade_color(pants_col, 0.88f), 255, 1);
-    draw_line_thick(rc, sx + 2, hip_y, rx_p, sy - 2, pants_col, 255, 1);
-    draw_circle_filled(rc, lx, sy - 1, 2, COLOR_RGB(238, 240, 244), 255);
-    draw_circle_filled(rc, rx_p, sy - 1, 2, COLOR_RGB(238, 240, 244), 255);
-
-    /* Shaded polo torso + belt */
-    draw_rect(rc, sx - (4 * s) / 100, hip_y - 1, (9 * s) / 100, 2, COLOR_RGB(55, 38, 26));
-    for (int ty = sh_y; ty < hip_y; ++ty) {
-        int tw = (4 * s) / 100;
-        draw_rect(rc, sx - tw, ty, tw + 1, 1, shade_color(shirt_col, 1.08f));
-        draw_rect(rc, sx + 1, ty, tw, 1, shade_color(shirt_col, 0.82f));
-    }
-
-    /* Arms */
-    draw_line_thick(rc, sx - (4 * s) / 100, sh_y + 2, sx + (l_arm_dx * s) / 100, sy + (l_arm_dy * s) / 100 + bob,
-                    shade_color(shirt_col, 0.90f), 255, 1);
-    draw_circle_filled(rc, sx + (l_arm_dx * s) / 100, sy + (l_arm_dy * s) / 100 + bob, 2, skin_col, 255);
-
-    /* Head + shaded face + visor/cap */
-    int32_t hr = (4 * s) / 100;
-    if (hr < 3) hr = 3;
-    draw_circle_filled(rc, sx, hd_y, hr, COLOR_RGB(30, 25, 22), 255);
-    draw_circle_filled(rc, sx, hd_y, hr - 1, skin_col, 255);
-    draw_circle_filled(rc, sx, hd_y - hr / 2 - 1, hr, hat_col, 255);
-    draw_rect(rc, sx + (face_dir > 0 ? 0 : -hr - 1), hd_y - 2, hr + 2, 2, shade_color(hat_col, 0.78f));
-
-    /* Front arm + prop (club / drink / glowsticks) */
-    int32_t r_hx = sx + (r_arm_dx * s) / 100;
-    int32_t r_hy = sy + (r_arm_dy * s) / 100 + bob;
-    draw_line_thick(rc, sx + (4 * s) / 100, sh_y + 2, r_hx, r_hy, shade_color(shirt_col, 1.05f), 255, 1);
-    draw_circle_filled(rc, r_hx, r_hy, 2, skin_col, 255);
-
-    if (has_club) {
-        int32_t cx = sx + (club_tip_dx * s) / 100;
-        int32_t cy = sy + (club_tip_dy * s) / 100;
-        draw_line_thick(rc, r_hx, r_hy, cx, cy, COLOR_RGB(215, 222, 232), 255, 0);
-        draw_circle_filled(rc, cx, cy, 2, COLOR_RGB(70, 76, 86), 255);
-    }
-    if (pose == PERSON_POSE_DRINK) {
-        draw_rect(rc, r_hx - 1, r_hy - 4, 3, 4, COLOR_RGB(225, 45, 45));
-    }
-    if (glow_col != 0) {
-        int32_t l_hx = sx + (l_arm_dx * s) / 100;
-        int32_t l_hy = sy + (l_arm_dy * s) / 100 + bob;
-        draw_circle_filled(rc, l_hx, l_hy - 2, 2, glow_col, 235);
-        draw_circle_filled(rc, r_hx, r_hy - 2, 2, COLOR_RGB(255, 65, 210), 235);
-    }
-    if (pose == PERSON_POSE_FIGHT && (frame % 3 == 0)) {
-        draw_text(rc, sx - 16, hd_y - 16, "*POW!*", COLOR_RGB(255, 235, 80), true);
-    }
-}
+/* Old procedural draw_simgolf_person removed — all people now use 4x pre-rendered SimSprites! */
 
 /* Smooth 3D Parabolic Trajectory Preview & Live Trail Ribbon (SimGolf Signature!) */
 static void render_trajectory_preview(RenderContext *rc, const GolfState *gs) {
@@ -2397,159 +2281,48 @@ static void render_tumbleweed(RenderContext *rc, int32_t sx, int32_t sy, int rot
 /* Castle Dracula uses SIM_SPR_CASTLE SimSprite */
 
 static void render_raver(RenderContext *rc, int32_t sx, int32_t sy, int32_t pass_out_timer, uint32_t tick_count, int32_t depth) {
-    (void)depth;
     if (pass_out_timer > 0) {
         draw_drop_shadow(rc, sx, sy, 14, 6, 120);
         for (int dx = -10; dx <= 10; ++dx) {
             for (int dy = -4; dy <= 2; ++dy) {
                 int px = sx + dx, py = sy + dy;
                 if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
-                    uint32_t c = (dx < -4) ? COLOR_RGB(255, 60, 180) : ((dx < 4) ? COLOR_RGB(40, 230, 255) : COLOR_RGB(45, 45, 55));
+                    uint32_t c = (dx < -4) ? COLOR_RGB(255, 160, 40) : ((dx < 4) ? COLOR_RGB(40, 230, 255) : COLOR_RGB(45, 45, 55));
                     rc->framebuffer[py * rc->width + px] = c;
                 }
             }
         }
-        draw_rect(rc, sx - 13, sy - 5, 4, 4, COLOR_RGB(255, 230, 40));
         int z_float = (tick_count / 14) % 4;
         draw_text(rc, sx + 4 + z_float, sy - 16 - z_float * 2, "Zzz...", COLOR_RGB(255, 255, 180), true);
         return;
     }
-    
-    draw_drop_shadow(rc, sx, sy, 10, 5, 120);
-    int step = (tick_count / 10) % 2;
-    int arm_y = step ? -3 : 2;
-    
-    draw_rect(rc, sx - 6, sy - 28, 12, 3, COLOR_RGB(255, 235, 40));
-    draw_rect(rc, sx - 7, sy - 27, 3, 6, COLOR_RGB(255, 235, 40));
-    draw_rect(rc, sx + 5, sy - 27, 3, 6, COLOR_RGB(255, 235, 40));
-    
-    draw_rect(rc, sx - 4, sy - 25, 8, 7, COLOR_RGB(245, 205, 175));
-    draw_rect(rc, sx - 4, sy - 23, 8, 2, COLOR_RGB(20, 20, 25));
-    
-    draw_rect(rc, sx - 9, sy - 18 + arm_y, 4, 3, COLOR_RGB(0, 255, 220));
-    draw_rect(rc, sx + 6, sy - 18 - arm_y, 4, 3, COLOR_RGB(255, 40, 180));
-    
-    uint32_t shirt_col = (step == 0) ? COLOR_RGB(255, 40, 180) : COLOR_RGB(40, 240, 220);
-    draw_rect(rc, sx - 4, sy - 18, 9, 10, shirt_col);
-    
-    draw_rect(rc, sx - 4, sy - 8, 4, 5, COLOR_RGB(45, 55, 65));
-    draw_rect(rc, sx + 1, sy - 8, 4, 5, COLOR_RGB(45, 55, 65));
-    draw_rect(rc, sx - 5, sy - 3, 4, 3, COLOR_RGB(255, 255, 255));
-    draw_rect(rc, sx + 2, sy - 3, 4, 3, COLOR_RGB(255, 255, 255));
-    
-    const char *rmsg = "UNCE UNCE!";
-    int bub_w = 92, bub_h = 18;
-    int bub_x = sx - bub_w / 2;
-    int bub_y = sy - 46;
-    draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
-    draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(40, 40, 45));
-    draw_text(rc, bub_x + 6, bub_y + 5, rmsg, COLOR_RGB(220, 20, 140), false);
+
+    int bounce = ((tick_count / 8) % 2) ? -2 : 0;
+    SimSpriteId rid = ((tick_count / 16) % 2 == 0) ? SIM_SPR_FESTIVAL_GOER_1 : SIM_SPR_FESTIVAL_GOER_2;
+    blit_sim_sprite(rc, rid, sx, sy + bounce, depth, true);
+    draw_speech_bubble(rc, sx, sy - 54 + bounce, "UNCE UNCE!", COLOR_RGB(95, 255, 225));
 }
 
 static void render_police_cart(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick_count, int32_t depth) {
-    int w = 44, h = 36;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 4;
-    draw_drop_shadow(rc, sx, sy, 22, 10, 140);
-    
-    for (int y = 0; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int x = 0; x < w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= rc->width) continue;
-            
-            uint32_t col = 0;
-            if (y >= 26 && ((x >= 6 && x <= 12) || (x >= 28 && x <= 34))) {
-                col = (y == 29 && (x == 9 || x == 31)) ? COLOR_RGB(180, 185, 190) : COLOR_RGB(30, 32, 35);
-            }
-            else if (y >= 18 && y <= 27 && x >= 4 && x <= 36) {
-                col = (x >= 14 && x <= 26) ? COLOR_RGB(245, 248, 252) : COLOR_RGB(28, 56, 138);
-                if (x == 5 && y >= 20 && y <= 22) col = COLOR_RGB(255, 235, 140);
-            }
-            else if (y >= 6 && y <= 9 && x >= 8 && x <= 34) {
-                col = COLOR_RGB(240, 245, 250);
-            }
-            else if ((x == 10 || x == 32) && y >= 9 && y <= 18) {
-                col = COLOR_RGB(60, 65, 70);
-            }
-            else if (y >= 2 && y <= 5 && x >= 17 && x <= 25) {
-                bool strobe = ((tick_count / 8) % 2 == 0);
-                if (x <= 20) col = strobe ? COLOR_RGB(255, 30, 30) : COLOR_RGB(80, 10, 10);
-                else col = strobe ? COLOR_RGB(10, 30, 90) : COLOR_RGB(30, 120, 255);
-            }
-            
-            if (col != 0) {
-                int idx = py * rc->width + px;
-                if (depth >= rc->depth_buffer[idx] - 12) {
-                    rc->framebuffer[idx] = col;
-                }
-            }
-        }
-    }
-    
-    draw_rect(rc, sx - 2, sy - 24, 6, 6, COLOR_RGB(245, 205, 175));
-    draw_rect(rc, sx - 3, sy - 26, 8, 3, COLOR_RGB(22, 45, 110));
-    draw_rect(rc, sx, sy - 25, 2, 2, COLOR_RGB(255, 215, 60));
-    draw_text(rc, sx - 16, sy + 7, "POLICE", COLOR_RGB(255, 225, 90), true);
+    blit_sim_sprite(rc, SIM_SPR_RANGER, sx, sy + 2, depth, true);
+    bool strobe = ((tick_count / 7) % 2 == 0);
+    draw_circle_filled(rc, sx - 6, sy - 34, 5, strobe ? COLOR_RGB(255, 45, 45) : COLOR_RGB(80, 20, 20), strobe ? 185 : 90);
+    draw_circle_filled(rc, sx + 6, sy - 34, 5, strobe ? COLOR_RGB(20, 50, 120) : COLOR_RGB(55, 165, 255), strobe ? 90 : 185);
+    draw_text(rc, sx - 20, sy + 6, "POLICE", COLOR_RGB(255, 225, 90), true);
 }
 
 static void render_zombie(RenderContext *rc, int32_t sx, int32_t sy, int anim_f, int32_t depth) {
-    (void)depth;
-    draw_drop_shadow(rc, sx, sy, 12, 5, 130);
-    int step = (anim_f % 2);
-    
-    draw_rect(rc, sx - 4, sy - 26, 8, 8, COLOR_RGB(95, 138, 85));
-    draw_rect(rc, sx - 3, sy - 24, 2, 2, COLOR_RGB(255, 245, 60));
-    draw_rect(rc, sx + 1, sy - 24, 2, 2, COLOR_RGB(255, 245, 60));
-    draw_rect(rc, sx - 2, sy - 20, 4, 1, COLOR_RGB(45, 25, 25));
-    
-    draw_rect(rc, sx - 8, sy - 18, 5, 3, COLOR_RGB(95, 138, 85));
-    draw_rect(rc, sx + 4, sy - 18, 5, 3, COLOR_RGB(95, 138, 85));
-    
-    draw_rect(rc, sx - 4, sy - 18, 9, 10, COLOR_RGB(52, 42, 60));
-    
-    draw_rect(rc, sx - 4, sy - 8, 3, step ? 6 : 4, COLOR_RGB(38, 32, 44));
-    draw_rect(rc, sx + 1, sy - 8, 3, step ? 4 : 6, COLOR_RGB(38, 32, 44));
-    
-    draw_text(rc, sx - 20, sy - 36, "BRAAAINS!", COLOR_RGB(165, 225, 140), true);
+    int wobble = ((anim_f % 2) == 0) ? -1 : 1;
+    blit_sim_sprite_ex(rc, SIM_SPR_ZOMBIE, sx + wobble, sy, depth, true, (anim_f % 2) == 1);
+    draw_text(rc, sx - 26, sy - 52, "BRAAAINS!", COLOR_RGB(165, 245, 140), true);
 }
 
 static void render_ash_williams(RenderContext *rc, int32_t sx, int32_t sy, CarlState state, uint32_t tick_count, int32_t depth) {
-    (void)depth;
-    draw_drop_shadow(rc, sx, sy, 14, 6, 140);
-    
-    draw_rect(rc, sx - 4, sy - 28, 8, 4, COLOR_RGB(65, 45, 30));
-    draw_rect(rc, sx - 4, sy - 24, 8, 7, COLOR_RGB(245, 205, 175));
-    draw_rect(rc, sx + 1, sy - 22, 2, 3, COLOR_RGB(185, 30, 30));
-    
-    draw_rect(rc, sx - 5, sy - 17, 10, 10, COLOR_RGB(45, 95, 165));
-    draw_rect(rc, sx - 4, sy - 16, 2, 8, COLOR_RGB(115, 65, 35));
-    draw_rect(rc, sx + 2, sy - 16, 2, 8, COLOR_RGB(115, 65, 35));
-    
-    draw_rect(rc, sx - 5, sy - 7, 4, 6, COLOR_RGB(95, 75, 50));
-    draw_rect(rc, sx + 1, sy - 7, 4, 6, COLOR_RGB(95, 75, 50));
-    draw_rect(rc, sx - 6, sy - 1, 5, 3, COLOR_RGB(40, 30, 22));
-    draw_rect(rc, sx + 1, sy - 1, 5, 3, COLOR_RGB(40, 30, 22));
-    
-    draw_rect(rc, sx + 5, sy - 16, 8, 5, COLOR_RGB(215, 35, 30));
-    draw_rect(rc, sx + 13, sy - 15, 9, 3, COLOR_RGB(180, 185, 195));
-    if ((tick_count / 3) % 2 == 0) {
-        draw_rect(rc, sx + 15, sy - 17, 3, 2, COLOR_RGB(255, 235, 120));
-    }
-    
-    draw_rect(rc, sx - 9, sy - 14, 5, 3, COLOR_RGB(115, 65, 35));
-    draw_rect(rc, sx - 15, sy - 13, 7, 2, COLOR_RGB(60, 65, 70));
-    
+    int bob = ((tick_count / 10) % 2) ? -1 : 0;
+    blit_sim_sprite(rc, SIM_SPR_ASH, sx, sy + bob, depth, true);
     const char *ash_msg = "THIS IS MY BOOMSTICK!";
     if (state == CARL_STATE_CELEBRATING) ash_msg = "GROOVY! LOL";
-    int bub_w = (int)strlen(ash_msg) * 8 + 16;
-    int bub_h = 20;
-    int bub_x = sx - bub_w / 2;
-    int bub_y = sy - 56;
-    draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
-    draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(35, 45, 55));
-    draw_text(rc, bub_x + 8, bub_y + 6, ash_msg, COLOR_RGB(30, 45, 75), false);
+    draw_speech_bubble(rc, sx, sy - 56 + bob, ash_msg, COLOR_RGB(255, 238, 155));
 }
 
 static void render_sea_monster(RenderContext *rc, int32_t sx, int32_t sy, int state, uint32_t tick_count, int32_t depth) {
@@ -2590,57 +2363,14 @@ static void render_sea_monster(RenderContext *rc, int32_t sx, int32_t sy, int st
 }
 
 static void render_ranger(RenderContext *rc, const GolfState *gs, int32_t sx, int32_t sy, int32_t depth) {
-    int w = 44, h = 36;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 4;
-    draw_drop_shadow(rc, sx, sy, 22, 10, 140);
-    
-    for (int y = 0; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int x = 0; x < w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= rc->width) continue;
-            
-            uint32_t col = 0;
-            if (y >= 26 && ((x >= 6 && x <= 12) || (x >= 28 && x <= 34))) {
-                col = (y == 29 && (x == 9 || x == 31)) ? COLOR_RGB(180, 185, 190) : COLOR_RGB(30, 32, 35);
-            }
-            else if (y >= 18 && y <= 27 && x >= 4 && x <= 36) {
-                col = COLOR_RGB(185, 160, 120);
-                if (x == 5 && y >= 20 && y <= 22) col = COLOR_RGB(255, 235, 140);
-            }
-            else if (y >= 6 && y <= 9 && x >= 8 && x <= 34) {
-                col = COLOR_RGB(45, 75, 45);
-            }
-            else if ((x == 10 || x == 32) && y >= 9 && y <= 18) {
-                col = COLOR_RGB(60, 65, 70);
-            }
-            
-            if (col != 0) {
-                int idx = py * rc->width + px;
-                if (depth >= rc->depth_buffer[idx] - 12) {
-                    rc->framebuffer[idx] = col;
-                }
-            }
-        }
-    }
-    
-    draw_rect(rc, sx - 2, sy - 24, 6, 6, COLOR_RGB(245, 205, 175));
-    draw_rect(rc, sx - 5, sy - 27, 12, 3, COLOR_RGB(145, 115, 75));
-    draw_rect(rc, sx - 3, sy - 30, 8, 4, COLOR_RGB(130, 100, 60));
-    draw_rect(rc, sx - 3, sy - 18, 8, 7, COLOR_RGB(175, 145, 105));
-    
-    draw_text(rc, sx - 18, sy + 7, "RANGER", COLOR_RGB(255, 235, 90), true);
-    
+    blit_sim_sprite(rc, SIM_SPR_RANGER, sx, sy + 2, depth, true);
+    bool strobe = ((rc->tick_count / 8) % 2 == 0);
+    draw_circle_filled(rc, sx - 6, sy - 34, 5, strobe ? COLOR_RGB(255, 45, 45) : COLOR_RGB(80, 20, 20), strobe ? 185 : 90);
+    draw_circle_filled(rc, sx + 6, sy - 34, 5, strobe ? COLOR_RGB(20, 50, 120) : COLOR_RGB(55, 165, 255), strobe ? 90 : 185);
+    draw_text(rc, sx - 20, sy + 6, "RANGER", COLOR_RGB(255, 235, 90), true);
+
     if (gs->ranger.speech_timer > 0) {
-        int bub_w = (int)strlen(gs->ranger.speech_msg) * 8 + 16;
-        int bub_h = 22;
-        int bub_x = sx - bub_w / 2;
-        int bub_y = sy - 52;
-        draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
-        draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(35, 45, 55));
-        draw_text(rc, bub_x + 8, bub_y + 7, gs->ranger.speech_msg, COLOR_RGB(180, 30, 30), false);
+        draw_speech_bubble(rc, sx, sy - 56, gs->ranger.speech_msg, COLOR_RGB(255, 185, 185));
     }
 }
 
@@ -3082,13 +2812,33 @@ static bool rebuild_terrain_cache(const GolfState *gs, uint64_t hsh) {
         for (int32_t x = 0; x < TERRAIN_CACHE_W; ++x) {
             if (db[x] > -999999) { x0 = x; break; }
         }
+        int32_t best_sx0 = TERRAIN_CACHE_W;
+        int32_t best_sx1 = -1;
         if (x0 <= TERRAIN_CACHE_W - 1) {
             for (int32_t x = TERRAIN_CACHE_W - 1; x >= x0; --x) {
                 if (db[x] > -999999) { x1 = x; break; }
             }
+            /* Find longest contiguous interior solid run for branchless memcpy */
+            int32_t cur_x0 = -1;
+            int32_t best_len = 0;
+            for (int32_t x = x0; x <= x1; ++x) {
+                if (db[x] > -999999) {
+                    if (cur_x0 < 0) cur_x0 = x;
+                } else if (cur_x0 >= 0) {
+                    int32_t len = x - cur_x0;
+                    if (len > best_len) { best_len = len; best_sx0 = cur_x0; best_sx1 = x - 1; }
+                    cur_x0 = -1;
+                }
+            }
+            if (cur_x0 >= 0) {
+                int32_t len = (x1 + 1) - cur_x0;
+                if (len > best_len) { best_sx0 = cur_x0; best_sx1 = x1; }
+            }
         }
         s_tcache_row_x0[y] = x0;
         s_tcache_row_x1[y] = x1;
+        s_tcache_solid_x0[y] = best_sx0;
+        s_tcache_solid_x1[y] = best_sx1;
     }
 
     s_tcache_hash = hsh;
@@ -3096,8 +2846,26 @@ static bool rebuild_terrain_cache(const GolfState *gs, uint64_t hsh) {
     return true;
 }
 
+static inline void fill_bg_span(uint32_t *fb_row, int32_t dst_x, int32_t count,
+                                const uint32_t *bg_row, int32_t start_bx) {
+    int32_t rem = count;
+    int32_t src_x = (start_bx + dst_x) & 511;
+    while (rem > 0) {
+        int32_t chunk = 512 - src_x;
+        if (chunk > rem) chunk = rem;
+        memcpy(&fb_row[dst_x], &bg_row[src_x], (size_t)chunk * sizeof(uint32_t));
+        dst_x += chunk;
+        rem -= chunk;
+        src_x = 0;
+    }
+}
+
 void render_world(RenderContext *rc, const GolfState *gs) {
     static CourseTheme s_last_rendered_theme = (CourseTheme)-1;
+    if (!s_clear_db_inited) {
+        for (int i = 0; i < 3840; ++i) s_clear_db_row[i] = -999999;
+        s_clear_db_inited = true;
+    }
     if (gs->theme != s_last_rendered_theme) {
         generate_procedural_graphics_themed(gs->theme);
         s_last_rendered_theme = gs->theme;
@@ -3106,7 +2874,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         rebuild_backdrop_tile(gs->theme);
     }
 
-    /* 1. Fast Seamless Tiled Backdrop Blit + Full-Map Cached Isometric Terrain Copy */
+    /* 1. Ultra-Fast Tiled Backdrop + Branchless Interior Memcpy from Terrain Cache */
     int32_t w = rc->width;
     int32_t h = rc->height;
     int32_t ripple_shift = (gs->theme == THEME_LA_PLAYA) ? 0 : (int32_t)(rc->tick_count / 4);
@@ -3121,45 +2889,63 @@ void render_world(RenderContext *rc, const GolfState *gs) {
     for (int32_t y = 0; y < h; ++y) {
         uint32_t *fb_row = &rc->framebuffer[y * w];
         int32_t  *db_row = &rc->depth_buffer[y * w];
-
         const uint32_t *bg_row = &s_bg_tile[((y - rc->camera_y) & 255) * 512];
-        int32_t rem = w;
-        int32_t dst_x = 0;
-        int32_t src_x = start_bx;
-        while (rem > 0) {
-            int32_t chunk = 512 - src_x;
-            if (chunk > rem) chunk = rem;
-            memcpy(&fb_row[dst_x], &bg_row[src_x], (size_t)chunk * sizeof(uint32_t));
-            dst_x += chunk;
-            rem -= chunk;
-            src_x = 0;
-        }
-        for (int32_t x = 0; x < w; ++x) db_row[x] = -999999;
 
-        if (have_cache) {
-            int32_t cy = y - dy_off;
-            if (cy >= 0 && cy < TERRAIN_CACHE_H) {
-                int32_t x0 = s_tcache_row_x0[cy];
-                int32_t x1 = s_tcache_row_x1[cy];
-                if (x0 <= x1) {
-                    int32_t sx0 = x0 + dx_off;
-                    int32_t sx1 = x1 + dx_off;
-                    if (sx0 < 0) sx0 = 0;
-                    if (sx1 >= w) sx1 = w - 1;
-                    if (sx0 <= sx1) {
-                        const uint32_t *cfb = &s_tcache_fb[cy * TERRAIN_CACHE_W - dx_off];
-                        const int32_t  *cdb = &s_tcache_db[cy * TERRAIN_CACHE_W - dx_off];
-                        for (int32_t sx = sx0; sx <= sx1; ++sx) {
-                            int32_t d = cdb[sx];
-                            if (d > -999999) {
-                                fb_row[sx] = cfb[sx];
-                                db_row[sx] = d;
-                            }
+        int32_t cy = y - dy_off;
+        if (have_cache && cy >= 0 && cy < TERRAIN_CACHE_H) {
+            int32_t solid_x0 = s_tcache_solid_x0[cy];
+            int32_t solid_x1 = s_tcache_solid_x1[cy];
+            if (solid_x0 <= solid_x1) {
+                int32_t s_lo = solid_x0 + dx_off;
+                int32_t s_hi = solid_x1 + dx_off;
+                if (s_lo < 0) s_lo = 0;
+                if (s_hi >= w) s_hi = w - 1;
+                if (s_lo <= s_hi) {
+                    /* Left exterior backdrop + depth clear */
+                    if (s_lo > 0) {
+                        fill_bg_span(fb_row, 0, s_lo, bg_row, start_bx);
+                        memcpy(db_row, s_clear_db_row, (size_t)s_lo * sizeof(int32_t));
+                    }
+                    /* Interior solid terrain: zero-branch memcpy for fb & db! */
+                    size_t run_len = (size_t)(s_hi - s_lo + 1);
+                    const uint32_t *cfb = &s_tcache_fb[cy * TERRAIN_CACHE_W + (s_lo - dx_off)];
+                    const int32_t  *cdb = &s_tcache_db[cy * TERRAIN_CACHE_W + (s_lo - dx_off)];
+                    memcpy(&fb_row[s_lo], cfb, run_len * sizeof(uint32_t));
+                    memcpy(&db_row[s_lo], cdb, run_len * sizeof(int32_t));
+                    /* Right exterior backdrop + depth clear */
+                    if (s_hi < w - 1) {
+                        int32_t rx = s_hi + 1;
+                        int32_t rcnt = w - rx;
+                        fill_bg_span(fb_row, rx, rcnt, bg_row, start_bx);
+                        memcpy(&db_row[rx], s_clear_db_row, (size_t)rcnt * sizeof(int32_t));
+                    }
+                    /* Patch ragged outer prefixes/suffixes if any */
+                    int32_t rx0 = s_tcache_row_x0[cy] + dx_off;
+                    int32_t rx1 = s_tcache_row_x1[cy] + dx_off;
+                    if (rx0 < 0) rx0 = 0;
+                    if (rx1 >= w) rx1 = w - 1;
+                    if (rx0 < s_lo) {
+                        const uint32_t *ecfb = &s_tcache_fb[cy * TERRAIN_CACHE_W - dx_off];
+                        const int32_t  *ecdb = &s_tcache_db[cy * TERRAIN_CACHE_W - dx_off];
+                        for (int32_t sx = rx0; sx < s_lo; ++sx) {
+                            int32_t d = ecdb[sx];
+                            if (d > -999999) { fb_row[sx] = ecfb[sx]; db_row[sx] = d; }
                         }
                     }
+                    if (rx1 > s_hi) {
+                        const uint32_t *ecfb = &s_tcache_fb[cy * TERRAIN_CACHE_W - dx_off];
+                        const int32_t  *ecdb = &s_tcache_db[cy * TERRAIN_CACHE_W - dx_off];
+                        for (int32_t sx = s_hi + 1; sx <= rx1; ++sx) {
+                            int32_t d = ecdb[sx];
+                            if (d > -999999) { fb_row[sx] = ecfb[sx]; db_row[sx] = d; }
+                        }
+                    }
+                    continue;
                 }
             }
         }
+        fill_bg_span(fb_row, 0, w, bg_row, start_bx);
+        memcpy(db_row, s_clear_db_row, (size_t)(w < 3840 ? w : 3840) * sizeof(int32_t));
     }
 
     if (!have_cache) {
@@ -3633,16 +3419,12 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const SpectatorEntity *sp = &gs->spectators[s_idx];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                uint32_t spec_shirts[5] = {
-                    COLOR_RGB(220, 70, 65), COLOR_RGB(60, 125, 225), COLOR_RGB(240, 195, 55),
-                    COLOR_RGB(165, 85, 210), COLOR_RGB(65, 190, 130)
-                };
-                SimPersonPose sp_pose = (sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING)
-                    ? PERSON_POSE_CELEBRATE : PERSON_POSE_IDLE;
-                draw_simgolf_person(rc, fx, fy, spec_shirts[sp->shirt_color_idx % 5],
-                                    COLOR_RGB(85, 90, 105), COLOR_RGB(240, 242, 245),
-                                    COLOR_RGB(238, 196, 160), sp_pose, (uint32_t)sp->anim_frame,
-                                    sp->facing_angle, false, false, 0, item->sort_key, true, 92);
+                int sv = (s_idx + sp->shirt_color_idx) & 3;
+                int bounce = ((sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) &&
+                              ((sp->anim_frame / 2) & 1)) ? -2 : 0;
+                bool flip = (sp->facing_angle >= 128);
+                blit_sim_sprite_ex(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), fx, fy + bounce,
+                                   item->sort_key, true, flip);
                 break;
             }
             case DRAWABLE_CADDY: {
@@ -3655,48 +3437,48 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     draw_rect(rc, fx - 1, fy - 16, 2, 6, COLOR_RGB(55, 60, 70));
                     draw_text(rc, fx - 18, fy - 28, "RIP CADDY", COLOR_RGB(255, 120, 120), true);
                 } else {
-                    SimPersonPose c_pose = PERSON_POSE_IDLE;
-                    if (gs->caddy.state == CADDY_STATE_FOLLOWING) c_pose = PERSON_POSE_WALK;
-                    else if (gs->caddy.state == CADDY_STATE_CELEBRATING) c_pose = PERSON_POSE_CELEBRATE;
-                    draw_simgolf_person(rc, fx, fy, COLOR_RGB(232, 236, 242), COLOR_RGB(115, 105, 88),
-                                        COLOR_RGB(40, 115, 65), COLOR_RGB(235, 192, 155),
-                                        c_pose, (uint32_t)gs->caddy.walk_anim_frame, gs->caddy.facing_angle,
-                                        false, true, 0, item->sort_key, true, 96);
+                    SimSpriteId cid = (gs->tee_gx & 1) ? SIM_SPR_CADDY_0 : SIM_SPR_CADDY_2;
+                    int bob = 0;
+                    if (gs->caddy.state == CADDY_STATE_FOLLOWING) {
+                        cid = SIM_SPR_CADDY_1;
+                        bob = ((gs->caddy.walk_anim_frame / 2) & 1) ? -2 : 0;
+                    } else if (gs->caddy.state == CADDY_STATE_CELEBRATING) {
+                        cid = SIM_SPR_CADDY_3;
+                        bob = (gs->caddy.walk_anim_frame & 1) ? -2 : 0;
+                    }
+                    bool flip = (gs->caddy.facing_angle >= 128);
+                    blit_sim_sprite_ex(rc, cid, fx, fy + bob, item->sort_key, true, flip);
                 }
                 break;
             }
             case DRAWABLE_GOLFER: {
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                SimPersonPose g_pose = PERSON_POSE_IDLE;
-                uint32_t g_frame = (uint32_t)gs->golfer.walk_anim_frame;
+                SimSpriteId gid = SIM_SPR_DANNY_0;
+                int bob = 0;
                 if (gs->golfer.state == GOLFER_STATE_WALKING) {
-                    g_pose = PERSON_POSE_WALK;
+                    gid = SIM_SPR_DANNY_3;
+                    bob = ((gs->golfer.walk_anim_frame / 2) & 1) ? -2 : 0;
                 } else if (gs->golfer.state == GOLFER_STATE_JUMPING) {
-                    g_pose = PERSON_POSE_CELEBRATE;
-                } else if (gs->golfer.state == GOLFER_STATE_DRINKING) {
-                    g_pose = PERSON_POSE_DRINK;
+                    gid = SIM_SPR_DANNY_2;
                 } else if (gs->golfer.state == GOLFER_STATE_SWINGING) {
-                    g_pose = PERSON_POSE_SWING;
-                    g_frame = (rc->tick_count / 5) % 4;
+                    gid = (((rc->tick_count / 5) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
                 }
 
                 /* For jumping golfer, drop shadow stays grounded on terrain below */
-                int shadow_sx = fx, shadow_sy = fy;
                 if (gs->golfer.state == GOLFER_STATE_JUMPING) {
+                    int shadow_sx = fx, shadow_sy = fy;
                     fixed ground_z = golf_get_ground_z_fixed(gs, gs->golfer.x, gs->golfer.y);
                     world_to_screen_fixed(gs->golfer.x, gs->golfer.y, ground_z, rc->camera_x, rc->camera_y, &shadow_sx, &shadow_sy);
-                    draw_drop_shadow(rc, shadow_sx, shadow_sy, 9, 4, 130);
+                    draw_drop_shadow(rc, shadow_sx, shadow_sy, 11, 5, 130);
                 }
-                draw_simgolf_person(rc, fx, fy, COLOR_RGB(215, 52, 48), COLOR_RGB(218, 202, 165),
-                                    COLOR_RGB(246, 248, 252), COLOR_RGB(242, 198, 162),
-                                    g_pose, g_frame, gs->golfer.facing_angle,
-                                    (g_pose != PERSON_POSE_DRINK), false, 0, item->sort_key,
-                                    (gs->golfer.state != GOLFER_STATE_JUMPING), 104);
-                draw_text(rc, fx - 24, fy + 6, "Danny", COLOR_RGB(140, 255, 160), true);
-                draw_mood_badge(rc, fx, fy - 34, gs->golfer_mood);
+                bool flip = (gs->golfer.facing_angle >= 128);
+                blit_sim_sprite_ex(rc, gid, fx, fy + bob, item->sort_key,
+                                   (gs->golfer.state != GOLFER_STATE_JUMPING), flip);
+                draw_text(rc, fx - 20, fy + 6, "Danny", COLOR_RGB(140, 255, 160), true);
+                draw_mood_badge(rc, fx, fy - 52 + bob, gs->golfer_mood);
                 if (gs->golfer_speech_timer > 0) {
-                    draw_speech_bubble(rc, fx, fy - 42, gs->golfer_speech, COLOR_RGB(255, 255, 255));
+                    draw_speech_bubble(rc, fx, fy - 60 + bob, gs->golfer_speech, COLOR_RGB(255, 255, 255));
                 }
                 break;
             }
@@ -3704,17 +3486,18 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const RivalGolfer *rv = &gs->rivals[item->data];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                SimPersonPose r_pose = PERSON_POSE_IDLE;
-                if (rv->state == RIVAL_STATE_WALKING) r_pose = PERSON_POSE_WALK;
-                else if (rv->state == RIVAL_STATE_AIMING) r_pose = PERSON_POSE_SWING;
-                draw_simgolf_person(rc, fx, fy, rv->shirt_color, COLOR_RGB(198, 185, 152),
-                                    rv->hat_color, COLOR_RGB(238, 194, 158),
-                                    r_pose, (uint32_t)rv->walk_frame, rv->facing_angle,
-                                    true, false, 0, item->sort_key, true, 100);
-                if (fx >= 20 && fx < rc->width - 20 && fy >= 40 && fy < rc->height - 40) {
-                    draw_mood_badge(rc, fx, fy - 34, rv->mood);
+                int rv_idx = item->data & 3;
+                SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + rv_idx);
+                if (rv->state == RIVAL_STATE_AIMING) {
+                    rid = (rv_idx == 2) ? SIM_SPR_RIVAL_2 : SIM_SPR_RIVAL_0;
+                }
+                int bob = (rv->state == RIVAL_STATE_WALKING && ((rv->walk_frame / 2) & 1)) ? -2 : 0;
+                bool flip = (rv->facing_angle >= 128) ^ (item->data == 4);
+                blit_sim_sprite_ex(rc, rid, fx, fy + bob, item->sort_key, true, flip);
+                if (fx >= 20 && fx < rc->width - 20 && fy >= 56 && fy < rc->height - 40) {
+                    draw_mood_badge(rc, fx, fy - 52 + bob, rv->mood);
                     if (rv->speech_timer > 0) {
-                        draw_speech_bubble(rc, fx, fy - 42, rv->speech_text, COLOR_RGB(255, 240, 175));
+                        draw_speech_bubble(rc, fx, fy - 60 + bob, rv->speech_text, COLOR_RGB(255, 240, 175));
                     }
                 }
                 break;
@@ -3762,26 +3545,11 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             case DRAWABLE_BEV_CART: {
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                draw_drop_shadow(rc, fx, fy, 22, 10, 140);
-                blit_sprite_depth(rc, fx - SPRITE_BEV_CART_W / 2, fy - SPRITE_BEV_CART_H + 4,
-                                  SPRITE_BEV_CART_W, SPRITE_BEV_CART_H, s_sprite_bev_cart, item->sort_key);
-                
+                blit_sim_sprite(rc, SIM_SPR_BEV_CART, fx, fy + 2, item->sort_key, true);
+
                 /* Floating speech bubble when whistling or selling drinks */
                 if (gs->bev_cart.speech_timer > 0) {
-                    const char *bmsg = "COLD DRINKS!";
-                    int bub_w = 124;
-                    int bub_h = 22;
-                    int bub_x = fx - bub_w / 2;
-                    int bub_y = fy - SPRITE_BEV_CART_H - 26;
-                    /* White speech bubble with dark border */
-                    draw_rect(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(255, 255, 255));
-                    draw_rect_border(rc, bub_x, bub_y, bub_w, bub_h, COLOR_RGB(35, 45, 55));
-                    /* Speech pointer downward to cart */
-                    for (int dy = 0; dy < 5; ++dy) {
-                        draw_rect(rc, fx - 2 + dy / 2, bub_y + bub_h + dy, 5 - dy, 1, COLOR_RGB(255, 255, 255));
-                    }
-                    int b_tx = bub_x + (bub_w - (int)strlen(bmsg) * 8) / 2;
-                    draw_text(rc, b_tx, bub_y + 7, bmsg, COLOR_RGB(220, 20, 70), false);
+                    draw_speech_bubble(rc, fx, fy - 56, "COLD DRINKS!", COLOR_RGB(255, 215, 225));
                 }
                 break;
             }
@@ -3842,32 +3610,28 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 } else if (gs->theme == THEME_VALKENVANIA) {
                     render_ash_williams(rc, fx, fy, gs->carl.state, rc->tick_count, item->sort_key);
                 } else {
-                    const uint32_t *carl_spr = s_sprite_carl_walk[gs->carl.anim_frame % 4];
-                    
+                    SimSpriteId carl_id = SIM_SPR_CARL_0;
                     switch (gs->carl.state) {
                         case CARL_STATE_APPROACHING:
                         case CARL_STATE_LEAVING:
-                            carl_spr = s_sprite_carl_walk[gs->carl.anim_frame % 4];
+                            carl_id = SIM_SPR_CARL_0;
                             break;
                         case CARL_STATE_DYNAMITE_PLANT:
-                            carl_spr = s_sprite_carl_plant[gs->carl.anim_frame % 2];
-                            break;
                         case CARL_STATE_DYNAMITE_PLUNGE:
-                            carl_spr = s_sprite_carl_plunge[gs->carl.anim_frame % 2];
+                            carl_id = SIM_SPR_CARL_1;
                             break;
                         case CARL_STATE_HOSE_SPRAY:
-                            carl_spr = s_sprite_carl_hose[gs->carl.anim_frame % 2];
+                            carl_id = SIM_SPR_CARL_2;
                             break;
                         case CARL_STATE_CELEBRATING:
-                            carl_spr = s_sprite_carl_celebrate[gs->carl.anim_frame % 2];
+                            carl_id = SIM_SPR_CARL_3;
                             break;
                         default:
                             break;
                     }
-                    
-                    draw_drop_shadow(rc, fx, fy, 10, 5, 135);
-                    blit_sprite_depth(rc, fx - SPRITE_CARL_W / 2, fy - SPRITE_CARL_H + 4,
-                                      SPRITE_CARL_W, SPRITE_CARL_H, carl_spr, item->sort_key);
+                    int cbob = (gs->carl.state == CARL_STATE_APPROACHING || gs->carl.state == CARL_STATE_LEAVING) &&
+                               ((gs->carl.anim_frame / 2) & 1) ? -2 : 0;
+                    blit_sim_sprite(rc, carl_id, fx, fy + cbob, item->sort_key, true);
                     
                     int hole_sx = FROM_FIXED(FMUL(TO_FIXED(gs->carl.target_gx) - TO_FIXED(gs->carl.target_gy), TO_FIXED(TILE_HALF_W))) + rc->camera_x + TILE_HALF_W;
                     int hole_sy = FROM_FIXED(FMUL(TO_FIXED(gs->carl.target_gx) + TO_FIXED(gs->carl.target_gy), TO_FIXED(TILE_HALF_H))) -
@@ -3957,7 +3721,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     }
                     
                     if (cmsg != NULL) {
-                        draw_speech_bubble(rc, fx, fy - SPRITE_CARL_H - 6, cmsg, COLOR_RGB(255, 240, 140));
+                        draw_speech_bubble(rc, fx, fy - 54, cmsg, COLOR_RGB(255, 240, 140));
                     }
                 }
                 break;
@@ -3978,16 +3742,27 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const ShackKidEntity *kid = &gs->shack_kids[item->data];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                SimPersonPose k_pose = PERSON_POSE_IDLE;
-                if (kid->state == SHACK_KID_WALKING) k_pose = PERSON_POSE_WALK;
-                else if (kid->state == SHACK_KID_FIGHTING) k_pose = PERSON_POSE_FIGHT;
-                else if (kid->state == SHACK_KID_PICKING_UP) k_pose = PERSON_POSE_CELEBRATE;
-                draw_simgolf_person(rc, fx, fy, kid->shirt_color, COLOR_RGB(95, 100, 118),
-                                    kid->hat_color, COLOR_RGB(238, 196, 160),
-                                    k_pose, (uint32_t)kid->anim_frame, 64,
-                                    false, false, 0, item->sort_key, true, 88);
+                int kv = item->data & 3;
+                int jostle_x = 0, bob = 0;
+                SimSpriteId kid_id = (SimSpriteId)(SIM_SPR_SHACK_KID_0 + kv);
+                bool flip = (kv & 1) == 1;
+                if (kid->state == SHACK_KID_FIGHTING) {
+                    int jab = (kid->anim_frame / 4) & 1;
+                    kid_id = jab ? SIM_SPR_SHACK_KID_1 : SIM_SPR_SHACK_KID_3;
+                    jostle_x = jab ? -2 : 2;
+                    bob = jab ? -1 : 0;
+                    flip = (kid->partner_idx >= 0 && kid->partner_idx < item->data);
+                } else if (kid->state == SHACK_KID_WALKING) {
+                    bob = ((kid->anim_frame / 2) & 1) ? -2 : 0;
+                } else if (kid->state == SHACK_KID_PICKING_UP) {
+                    kid_id = SIM_SPR_SHACK_KID_3;
+                }
+                blit_sim_sprite_ex(rc, kid_id, fx + jostle_x, fy + bob, item->sort_key, true, flip);
+                if (kid->state == SHACK_KID_FIGHTING && ((kid->anim_frame / 6) % 2 == 0)) {
+                    draw_text(rc, fx - 18, fy - 48, "*POW!*", COLOR_RGB(255, 235, 80), true);
+                }
                 if (gs->shack_quote_timer <= 0 && kid->speech_timer > 0 && kid->speech_text[0]) {
-                    draw_speech_bubble(rc, fx, fy - 34, kid->speech_text, COLOR_RGB(255, 235, 165));
+                    draw_speech_bubble(rc, fx, fy - 52, kid->speech_text, COLOR_RGB(255, 235, 165));
                 }
                 break;
             }
@@ -3995,13 +3770,15 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const FestivalGoerEntity *fg = &gs->festival_goers[item->data];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                SimPersonPose f_pose = fg->dancing ? PERSON_POSE_DANCE : PERSON_POSE_WALK;
-                draw_simgolf_person(rc, fx, fy, fg->shirt_color, COLOR_RGB(70, 72, 88),
-                                    fg->hat_color, COLOR_RGB(236, 192, 154),
-                                    f_pose, (uint32_t)fg->anim_frame, 64,
-                                    false, false, fg->glow_color, item->sort_key, true, 92);
+                int fv = item->data & 3;
+                int bounce = fg->dancing ? (((fg->anim_frame / 4) & 1) ? -3 : 0) : (((fg->anim_frame / 3) & 1) ? -1 : 0);
+                if (fg->dancing) {
+                    draw_circle_filled(rc, fx, fy - 24 + bounce, 14, fg->glow_color, 34);
+                }
+                blit_sim_sprite_ex(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + fv),
+                                   fx, fy + bounce, item->sort_key, true, ((item->data & 1) != 0));
                 if (fg->speech_timer > 0 && fg->speech_text[0]) {
-                    draw_speech_bubble(rc, fx, fy - 36, fg->speech_text, COLOR_RGB(210, 255, 235));
+                    draw_speech_bubble(rc, fx, fy - 54 + bounce, fg->speech_text, COLOR_RGB(210, 255, 235));
                 }
                 break;
             }
@@ -4749,14 +4526,12 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     draw_rect(rc, sign_x + 68, sign_y + 2, 2, 2, COLOR_RGB(220, 195, 60));
     draw_text(rc, sign_x + 5, sign_y + 5, "BUSHWOOD", COLOR_RGB(255, 235, 140), true);
 
-    /* 7. Foreground Golfer on Left */
-    draw_drop_shadow(rc, x_off + 284, horizon_shift + 555, 14, 6, 140);
-    blit_sprite_depth(rc, x_off + 270, horizon_shift + 520, SPRITE_GOLFER_W, SPRITE_GOLFER_H, s_sprite_golfer, 999999);
+    /* 7. Foreground Golfer on Left (Realistic SimSprite!) */
+    blit_sim_sprite(rc, SIM_SPR_DANNY_0, x_off + 284, horizon_shift + 558, 999999, true);
     draw_text(rc, x_off + 252, horizon_shift + 563, "CHAMPION", COLOR_RGB(255, 235, 110), true);
 
-    /* 8. Foreground Beverage Cart Girl on Right */
-    draw_drop_shadow(rc, x_off + 733, horizon_shift + 556, 26, 10, 140);
-    blit_sprite_depth(rc, x_off + 710, horizon_shift + 520, SPRITE_BEV_CART_W, SPRITE_BEV_CART_H, s_sprite_bev_cart, 999999);
+    /* 8. Foreground Beverage Cart Girl on Right (Realistic SimSprite!) */
+    blit_sim_sprite(rc, SIM_SPR_BEV_CART, x_off + 733, horizon_shift + 556, 999999, true);
 
     const char *bev_msg = "COLD DRINKS!";
     int bub_w = 126, bub_h = 22;
@@ -4839,7 +4614,7 @@ void render_splash_screen(RenderContext *rc, uint32_t tick_count) {
     int ntx = cx - (int)strlen(note_text) * 8 / 2;
     draw_text(rc, ntx, rc->height - 74, note_text, COLOR_RGB(255, 225, 130), true);
 
-    const char *keys_hint = "In Game: D-PAD / L-Stick Aim | L1/R1 Clubs | [A] Swing | [1-5] Shape | SELECT Build";
+    const char *keys_hint = "Desktop: Edge Scroll | Click Map to Aim | F11 Fullscreen | [1-5] Shape | TAB Build";
     int ktx = cx - (int)strlen(keys_hint) * 8 / 2;
     draw_text(rc, ktx, rc->height - 54, keys_hint, COLOR_RGB(165, 195, 215), false);
     draw_text(rc, rc->width - 120, rc->height - 18, "v" DUFFER_VERSION, COLOR_RGB(135, 165, 195), false);

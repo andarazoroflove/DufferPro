@@ -585,8 +585,19 @@ static void init_caddy_shack_crew(GolfState *gs) {
         ShackKidEntity *k = &gs->shack_kids[i];
         int ox = (i % 3) - 1;
         int oy = (i / 3) + 1;
-        k->x = TO_FIXED(cx + ox) + FIXED_HALF + (int32_t)(core_rand() % 12000) - 6000;
-        k->y = TO_FIXED(cy + oy) + FIXED_HALF + (int32_t)(core_rand() % 12000) - 6000;
+        int kx = cx + ox;
+        int ky = cy + oy;
+        if (kx < 1) kx = 1;
+        if (kx >= GRID_W - 1) kx = GRID_W - 2;
+        if (ky < 1) ky = 1;
+        if (ky >= GRID_H - 1) ky = GRID_H - 2;
+        uint8_t ks = gs->grid[kx][ky].surface;
+        if (ks == SURF_FAIRWAY || ks == SURF_TEE || ks == SURF_GREEN || ks == SURF_WATER) {
+            kx = cx;
+            ky = cy;
+        }
+        k->x = TO_FIXED(kx) + FIXED_HALF + (int32_t)(core_rand() % 10000) - 5000;
+        k->y = TO_FIXED(ky) + FIXED_HALF + (int32_t)(core_rand() % 10000) - 5000;
         k->target_x = k->x;
         k->target_y = k->y;
         k->current_z = z_home;
@@ -645,6 +656,56 @@ static void init_festival_goers(GolfState *gs) {
     }
 }
 
+static bool is_playing_surface(uint8_t s) {
+    return (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN ||
+            s == SURF_SAND || s == SURF_BRIDGE);
+}
+
+static bool is_safe_caddy_shack_tile(const GolfState *gs, int csx, int csy) {
+    if (csx < 2 || csx >= GRID_W - 3 || csy < 2 || csy >= GRID_H - 3) return false;
+    if (gs->grid[csx][csy].surface != SURF_ROUGH) return false;
+    if (gs->grid[csx][csy].feature != FEAT_NONE) return false;
+
+    /* 5x5 playing-surface clearance so Caddy Shack is NEVER on or touching hole 1 */
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = csx + dx;
+            int ny = csy + dy;
+            if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) continue;
+            if (is_playing_surface(gs->grid[nx][ny].surface)) return false;
+        }
+    }
+
+    /* 3x3 landmark & water clearance */
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = csx + dx;
+            int ny = csy + dy;
+            if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) continue;
+            uint8_t s = gs->grid[nx][ny].surface;
+            uint8_t f = gs->grid[nx][ny].feature;
+            if (s == SURF_WATER || f == FEAT_CLUBHOUSE || f == FEAT_SNACK_SHACK) return false;
+        }
+    }
+
+    /* Tee-to-pin flight corridor exclusion (>= 6 tiles perpendicular clearance) */
+    int32_t vx = gs->pin_gx - gs->tee_gx;
+    int32_t vy = gs->pin_gy - gs->tee_gy;
+    int32_t l2 = vx * vx + vy * vy;
+    if (l2 > 0) {
+        int32_t px = csx - gs->tee_gx;
+        int32_t py = csy - gs->tee_gy;
+        int32_t dot = px * vx + py * vy;
+        int32_t margin = l2 / 12;
+        if (dot >= -margin && dot <= l2 + margin) {
+            int32_t cross = px * vy - py * vx;
+            int32_t cross2 = cross * cross;
+            if (cross2 < 36 * l2) return false;
+        }
+    }
+    return true;
+}
+
 static void place_course_landmarks(GolfState *gs) {
     /* 1. Water Fountains in lakes (up to 3 spread out across water tiles) */
     int fountains_placed = 0;
@@ -657,46 +718,74 @@ static void place_course_landmarks(GolfState *gs) {
         }
     }
 
-    /* 2. Stand-alone Caddy Shack near Pro Shop / Clubhouse on EVERY board */
+    /* 2. Stand-alone Caddy Shack tucked behind/beside Pro Shop, NEVER on the 1st hole */
     gs->has_caddy_shack = false;
-    int chx = gs->has_clubhouse ? gs->clubhouse_gx : (gs->tee_gx - 5);
-    int chy = gs->has_clubhouse ? gs->clubhouse_gy : (gs->tee_gy - 3);
-    static const int cs_offsets[10][2] = {
-        { 5, 2 }, { 6, -1 }, { -4, 3 }, { 4, 5 }, { -3, -4 },
-        { 7, 1 }, { 3, -5 }, { -5, 1 }, { 2, 6 }, { 8, -2 }
+    int chx = gs->has_clubhouse ? gs->clubhouse_gx : (gs->tee_gx - 6);
+    int chy = gs->has_clubhouse ? gs->clubhouse_gy : (gs->tee_gy - 2);
+    int away_dir = (chx < gs->tee_gx) ? -1 : 1;
+    int cs_offsets[12][2] = {
+        { 0, 4 }, { 1, 4 }, { 2, 4 }, { -1, 4 },
+        { 0, 5 }, { 2, 5 }, { away_dir * 3, 2 }, { away_dir * 3, 3 },
+        { away_dir * 4, 1 }, { away_dir * 4, 3 }, { away_dir * 3, 0 }, { away_dir * 4, -1 }
     };
-    for (int attempt = 0; attempt < 10 && !gs->has_caddy_shack; ++attempt) {
+    int chosen_x = -1, chosen_y = -1;
+    for (int attempt = 0; attempt < 12; ++attempt) {
         int csx = chx + cs_offsets[attempt][0];
         int csy = chy + cs_offsets[attempt][1];
-        if (csx < 2 || csx >= GRID_W - 3 || csy < 2 || csy >= GRID_H - 3) continue;
-        uint8_t s = gs->grid[csx][csy].surface;
-        uint8_t f = gs->grid[csx][csy].feature;
-        bool near_tee = (abs(csx - gs->tee_gx) <= 2 && abs(csy - gs->tee_gy) <= 2);
-        bool near_pin = (abs(csx - gs->pin_gx) <= 2 && abs(csy - gs->pin_gy) <= 2);
-        if (!near_tee && !near_pin && s != SURF_GREEN && s != SURF_WATER && s != SURF_TEE &&
-            f != FEAT_CLUBHOUSE && f != FEAT_SNACK_SHACK) {
-            if (gs->grid[csx][csy].elevation == 0) gs->grid[csx][csy].elevation = ELEV_LOWLAND;
-            gs->grid[csx][csy].surface = SURF_CARTPATH;
-            gs->grid[csx][csy].feature = FEAT_CADDY_SHACK;
-            if (csx + 1 < GRID_W && gs->grid[csx + 1][csy].surface != SURF_TEE && gs->grid[csx + 1][csy].surface != SURF_GREEN) {
-                if (gs->grid[csx + 1][csy].elevation == 0) gs->grid[csx + 1][csy].elevation = gs->grid[csx][csy].elevation;
-                gs->grid[csx + 1][csy].feature = FEAT_NONE;
-            }
-            gs->caddy_shack_gx = csx;
-            gs->caddy_shack_gy = csy;
-            gs->has_caddy_shack = true;
+        if (is_safe_caddy_shack_tile(gs, csx, csy)) {
+            chosen_x = csx;
+            chosen_y = csy;
+            break;
         }
     }
-    if (!gs->has_caddy_shack) {
-        int csx = (gs->tee_gx + 5 < GRID_W - 3) ? gs->tee_gx + 5 : gs->tee_gx - 5;
-        int csy = (gs->tee_gy - 3 >= 4) ? gs->tee_gy - 3 : gs->tee_gy + 3;
-        if (gs->grid[csx][csy].elevation == 0) gs->grid[csx][csy].elevation = ELEV_LOWLAND;
-        gs->grid[csx][csy].surface = SURF_CARTPATH;
-        gs->grid[csx][csy].feature = FEAT_CADDY_SHACK;
-        gs->caddy_shack_gx = csx;
-        gs->caddy_shack_gy = csy;
-        gs->has_caddy_shack = true;
+    if (chosen_x < 0) {
+        /* Scan full map preferring behind tee / near clubhouse compound */
+        int best_score = 999999;
+        int ref_x = chx + 1;
+        int ref_y = chy + 2;
+        for (int y = 2; y < GRID_H - 3; ++y) {
+            for (int x = 2; x < GRID_W - 3; ++x) {
+                if (!is_safe_caddy_shack_tile(gs, x, y)) continue;
+                int dist = abs(x - ref_x) + abs(y - ref_y);
+                int penalty = (y < gs->tee_gy) ? 20 : 0;
+                int score = dist + penalty;
+                if (score < best_score) {
+                    best_score = score;
+                    chosen_x = x;
+                    chosen_y = y;
+                }
+            }
+        }
     }
+    if (chosen_x < 0) {
+        /* Last-resort fallback strictly behind tee/clubhouse, away from hole 1 */
+        int csx = chx + 1;
+        int csy = chy + 4;
+        if (csy < gs->tee_gy + 3) csy = gs->tee_gy + 3;
+        if (csx < 2) csx = 2;
+        if (csx >= GRID_W - 3) csx = GRID_W - 4;
+        if (csy < 2) csy = 2;
+        if (csy >= GRID_H - 3) csy = GRID_H - 4;
+        if (is_playing_surface(gs->grid[csx][csy].surface)) {
+            csx = (away_dir < 0) ? 2 : (GRID_W - 4);
+        }
+        chosen_x = csx;
+        chosen_y = csy;
+    }
+    if (gs->grid[chosen_x][chosen_y].elevation == 0) gs->grid[chosen_x][chosen_y].elevation = ELEV_LOWLAND;
+    gs->grid[chosen_x][chosen_y].surface = SURF_CARTPATH;
+    gs->grid[chosen_x][chosen_y].feature = FEAT_CADDY_SHACK;
+    if (chosen_x + 1 < GRID_W &&
+        !is_playing_surface(gs->grid[chosen_x + 1][chosen_y].surface) &&
+        gs->grid[chosen_x + 1][chosen_y].surface != SURF_WATER) {
+        if (gs->grid[chosen_x + 1][chosen_y].elevation == 0) {
+            gs->grid[chosen_x + 1][chosen_y].elevation = gs->grid[chosen_x][chosen_y].elevation;
+        }
+        gs->grid[chosen_x + 1][chosen_y].feature = FEAT_NONE;
+    }
+    gs->caddy_shack_gx = chosen_x;
+    gs->caddy_shack_gy = chosen_y;
+    gs->has_caddy_shack = true;
     init_caddy_shack_crew(gs);
 
     /* 3. Expanded Burning Man Festival Plaza & Rave Tents on La Playa */
@@ -744,11 +833,21 @@ static void place_course_landmarks(GolfState *gs) {
         if (sx >= 2 && sx < GRID_W - 3 && sy >= 4 && sy < GRID_H - 4) {
             uint8_t s = gs->grid[sx][sy].surface;
             uint8_t f = gs->grid[sx][sy].feature;
-            if ((s == SURF_ROUGH || s == SURF_FAIRWAY) && f == FEAT_NONE) {
+            bool clear_tee_green = true;
+            for (int oy = -1; oy <= 1 && clear_tee_green; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    uint8_t ns = gs->grid[sx + ox][sy + oy].surface;
+                    if (ns == SURF_TEE || ns == SURF_GREEN) {
+                        clear_tee_green = false;
+                        break;
+                    }
+                }
+            }
+            if (s == SURF_ROUGH && f == FEAT_NONE && clear_tee_green) {
                 if (gs->grid[sx][sy].elevation == 0) gs->grid[sx][sy].elevation = ELEV_LOWLAND;
                 gs->grid[sx][sy].surface = SURF_CARTPATH;
                 gs->grid[sx][sy].feature = FEAT_SNACK_SHACK;
-                if (sx + 1 < GRID_W && gs->grid[sx + 1][sy].surface != SURF_WATER)
+                if (sx + 1 < GRID_W && gs->grid[sx + 1][sy].surface == SURF_ROUGH)
                     gs->grid[sx + 1][sy].surface = SURF_CARTPATH;
                 snack_placed = true;
             }
@@ -1247,10 +1346,6 @@ void golf_generate_hole_keep_theme(GolfState *gs, uint32_t seed) {
     gs->initial_ch_gy = gs->clubhouse_gy;
     gs->initial_has_ch = gs->has_clubhouse;
     
-    /* 12. Place SimGolf Landmarks (Snack Shack, Fountains, Lighthouse, TV Tower) & Initialize Rivals */
-    place_course_landmarks(gs);
-    init_rivals(gs);
-
     golf_update_autotile_masks(gs);
     golf_recalc_hole_stats(gs);
     golf_reset_ball_to_tee(gs);
@@ -2474,7 +2569,8 @@ static void update_caddy_shack(GolfState *gs) {
                     int ny = gs->caddy_shack_gy + (int)(core_rand() % 4) - 1;
                     if (nx < 1) nx = 1; if (nx >= GRID_W - 1) nx = GRID_W - 2;
                     if (ny < 1) ny = 1; if (ny >= GRID_H - 1) ny = GRID_H - 2;
-                    if (gs->grid[nx][ny].surface != SURF_WATER) {
+                    uint8_t ns = gs->grid[nx][ny].surface;
+                    if (ns != SURF_WATER && ns != SURF_FAIRWAY && ns != SURF_TEE && ns != SURF_GREEN) {
                         k->target_x = TO_FIXED(nx) + (int32_t)(core_rand() % FIXED_ONE);
                         k->target_y = TO_FIXED(ny) + (int32_t)(core_rand() % FIXED_ONE);
                         k->state = SHACK_KID_WALKING;

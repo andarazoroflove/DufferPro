@@ -3,6 +3,7 @@ from collections import deque
 from PIL import Image, ImageDraw
 
 ARTIFACT_DIR = r"C:\Users\adam\.gemini\antigravity\brain\1c635384-03d5-4087-b256-c838f707f215"
+SPRITE_SRC_DIR = r"c:\Users\adam\code\Duffer\assets\sprites_src"
 OUT_PNG_DIR = r"c:\Users\adam\code\Duffer\assets\sprites"
 OUT_HEADER = r"c:\Users\adam\code\Duffer\src\sim_sprites.h"
 OUT_SOURCE = r"c:\Users\adam\code\Duffer\src\sim_sprites.c"
@@ -134,6 +135,47 @@ SPRITE_SPECS = [
     ("SIM_SPR_VALK_BUSH_1", "thorny_ivy_mushroom_bush_sprite_1797621968756.jpg",   "valk_bush_1.png",        42,  34,  0.50, 0.85),
     ("SIM_SPR_VALK_BUSH_2", "simgolf_spooky_pumpkin_patch_1797621969891.jpg",      "valk_bush_2.png",        44,  34,  0.50, 0.84),
     ("SIM_SPR_VALK_BUSH_3", "briar_thicket_sprite_1797621969838.jpg",              "valk_bush_3.png",        42,  34,  0.50, 0.85),
+
+    # 32 Realistic SimGolf 2.5D People Sprites (4x Variants Per Character Type)
+    ("SIM_SPR_DANNY_0",         "danny_0.png",      "danny_0.png",         40, 48, 0.50, 0.94),
+    ("SIM_SPR_DANNY_1",         "danny_1.png",      "danny_1.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_DANNY_2",         "danny_2.png",      "danny_2.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_DANNY_3",         "danny_3.png",      "danny_3.png",         40, 48, 0.50, 0.94),
+
+    ("SIM_SPR_CADDY_0",         "caddy_0.png",      "caddy_0.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_CADDY_1",         "caddy_1.png",      "caddy_1.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_CADDY_2",         "caddy_2.png",      "caddy_2.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_CADDY_3",         "caddy_3.png",      "caddy_3.png",         42, 48, 0.50, 0.94),
+
+    ("SIM_SPR_RIVAL_0",         "rival_0.png",      "rival_0.png",         40, 48, 0.50, 0.94),
+    ("SIM_SPR_RIVAL_1",         "rival_1.png",      "rival_1.png",         40, 48, 0.50, 0.94),
+    ("SIM_SPR_RIVAL_2",         "rival_2.png",      "rival_2.png",         42, 48, 0.50, 0.94),
+    ("SIM_SPR_RIVAL_3",         "rival_3.png",      "rival_3.png",         40, 48, 0.50, 0.94),
+
+    ("SIM_SPR_SPEC_0",          "spec_0.png",       "spec_0.png",          38, 46, 0.50, 0.94),
+    ("SIM_SPR_SPEC_1",          "spec_1.png",       "spec_1.png",          38, 46, 0.50, 0.94),
+    ("SIM_SPR_SPEC_2",          "spec_2.png",       "spec_2.png",          38, 46, 0.50, 0.94),
+    ("SIM_SPR_SPEC_3",          "spec_3.png",       "spec_3.png",          38, 46, 0.50, 0.94),
+
+    ("SIM_SPR_SHACK_KID_0",     "shack_kid_0.png",  "shack_kid_0.png",     38, 46, 0.50, 0.94),
+    ("SIM_SPR_SHACK_KID_1",     "shack_kid_1.png",  "shack_kid_1.png",     40, 46, 0.50, 0.94),
+    ("SIM_SPR_SHACK_KID_2",     "shack_kid_2.png",  "shack_kid_2.png",     38, 46, 0.50, 0.94),
+    ("SIM_SPR_SHACK_KID_3",     "shack_kid_3.png",  "shack_kid_3.png",     40, 46, 0.50, 0.94),
+
+    ("SIM_SPR_FESTIVAL_GOER_0", "festival_0.png",   "festival_0.png",      40, 48, 0.50, 0.94),
+    ("SIM_SPR_FESTIVAL_GOER_1", "festival_1.png",   "festival_1.png",      40, 48, 0.50, 0.94),
+    ("SIM_SPR_FESTIVAL_GOER_2", "festival_2.png",   "festival_2.png",      40, 48, 0.50, 0.94),
+    ("SIM_SPR_FESTIVAL_GOER_3", "festival_3.png",   "festival_3.png",      40, 48, 0.50, 0.94),
+
+    ("SIM_SPR_CARL_0",          "carl_0.png",       "carl_0.png",          40, 48, 0.50, 0.94),
+    ("SIM_SPR_CARL_1",          "carl_1.png",       "carl_1.png",          42, 48, 0.50, 0.94),
+    ("SIM_SPR_CARL_2",          "carl_2.png",       "carl_2.png",          42, 48, 0.50, 0.94),
+    ("SIM_SPR_CARL_3",          "carl_3.png",       "carl_3.png",          42, 48, 0.50, 0.94),
+
+    ("SIM_SPR_BEV_CART",        "bev_cart.png",     "bev_cart.png",        64, 54, 0.50, 0.84),
+    ("SIM_SPR_RANGER",          "ranger.png",       "ranger.png",          64, 54, 0.50, 0.84),
+    ("SIM_SPR_ASH",             "ash.png",          "ash.png",             42, 48, 0.50, 0.94),
+    ("SIM_SPR_ZOMBIE",          "zombie.png",       "zombie.png",          40, 46, 0.50, 0.94),
 ]
 
 BASE_ALIASES = [
@@ -251,11 +293,41 @@ def chroma_key_magenta(img):
 
 def process_sprite(spec):
     sym, src_name, dst_name, max_w, max_h, ax_frac, ay_frac = spec
-    src_path = os.path.join(ARTIFACT_DIR, src_name)
+    src_local = os.path.join(SPRITE_SRC_DIR, src_name)
     dst_path = os.path.join(OUT_PNG_DIR, dst_name)
+    if os.path.exists(src_local):
+        src_path = src_local
+    elif os.path.exists(dst_path):
+        # Fast reuse of already keyed & resized scenery PNGs
+        final_rgba = Image.open(dst_path).convert("RGBA")
+        tw, th = final_rgba.size
+        ra_b = bytearray(final_rgba.split()[3].tobytes())
+        opaque_rgb = final_rgba.convert("RGB")
+        q_img = opaque_rgb.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        pal_raw = q_img.getpalette() or []
+        palette_argb = [0x00000000] * 256
+        for idx in range(min(255, len(pal_raw) // 3)):
+            pr, pg, pb = pal_raw[idx * 3], pal_raw[idx * 3 + 1], pal_raw[idx * 3 + 2]
+            palette_argb[idx + 1] = (0xFF << 24) | (pr << 16) | (pg << 8) | pb
+        q_bytes = q_img.tobytes()
+        out_indices = bytearray(tw * th)
+        for i in range(tw * th):
+            if ra_b[i] != 0:
+                out_indices[i] = q_bytes[i] + 1
+        return {
+            "sym": sym, "w": tw, "h": th,
+            "anchor_x": int(round(tw * ax_frac)), "anchor_y": int(round(th * ay_frac)),
+            "palette": palette_argb, "pixels": bytes(out_indices), "alphas": bytes(ra_b),
+            "preview_img": final_rgba,
+        }
+    else:
+        src_path = os.path.join(ARTIFACT_DIR, src_name)
 
     raw = Image.open(src_path)
-    keyed = chroma_key_magenta(raw)
+    if raw.mode == "RGBA" and raw.getextrema()[3][0] < 250:
+        keyed = raw
+    else:
+        keyed = chroma_key_magenta(raw)
 
     # Trim transparent margins cleanly (ignore stray single-pixel dust with low alpha)
     alpha_band = keyed.split()[3]
@@ -387,6 +459,35 @@ def main():
     sheet_path = os.path.join(OUT_PNG_DIR, "preview_sheet_all.png")
     sheet.save(sheet_path)
     print(f"Saved preview sheet: {sheet_path}")
+
+    # Dedicated 2x magnified People Sprites Preview Sheet (last 32 entries)
+    people = [sp for sp in sprites if sp["sym"] != "SIM_SPR_CADDY_SHACK" and any(sp["sym"].startswith(p) for p in (
+        "SIM_SPR_DANNY_", "SIM_SPR_CADDY_", "SIM_SPR_RIVAL_", "SIM_SPR_SPEC_",
+        "SIM_SPR_SHACK_KID_", "SIM_SPR_FESTIVAL_GOER_", "SIM_SPR_CARL_",
+        "SIM_SPR_BEV_CART", "SIM_SPR_RANGER", "SIM_SPR_ASH", "SIM_SPR_ZOMBIE"
+    ))]
+    if people:
+        p_cell_w, p_cell_h = 152, 134
+        p_cols = 4
+        p_rows = (len(people) + p_cols - 1) // p_cols
+        psheet = Image.new("RGBA", (p_cell_w * p_cols, (p_cell_h + 24) * p_rows), (52, 128, 62, 255))
+        pdraw = ImageDraw.Draw(psheet)
+        for i, sp in enumerate(people):
+            r_idx = i // p_cols
+            c_idx = i % p_cols
+            x0 = c_idx * p_cell_w
+            y0 = r_idx * (p_cell_h + 24)
+            bg = (58, 136, 68, 255) if ((r_idx + c_idx) % 2 == 0) else (196, 178, 132, 255)
+            pdraw.rectangle([x0, y0, x0 + p_cell_w, y0 + p_cell_h], fill=bg)
+            pdraw.rectangle([x0, y0 + p_cell_h, x0 + p_cell_w, y0 + p_cell_h + 24], fill=(18, 24, 34, 255))
+            up = sp["preview_img"].resize((sp["w"] * 2, sp["h"] * 2), Image.Resampling.NEAREST)
+            ox = x0 + (p_cell_w - up.width) // 2
+            oy = y0 + (p_cell_h - up.height) // 2
+            psheet.paste(up, (ox, oy), up)
+            pdraw.text((x0 + 6, y0 + p_cell_h + 6), f"{sp['sym'][8:]} {sp['w']}x{sp['h']}", fill=(245, 245, 245, 255))
+        psheet_path = os.path.join(OUT_PNG_DIR, "preview_sheet_people.png")
+        psheet.save(psheet_path)
+        print(f"Saved people preview sheet: {psheet_path}")
 
     # Write lightweight C header src/sim_sprites.h + compiled arrays src/sim_sprites.c
     total_bytes = 0

@@ -338,6 +338,20 @@ static void do_splash_select_toggle(void) {
     golf_audio_play_sfx(SFX_UI_CLICK);
 }
 
+static bool s_is_fullscreen = false;
+
+static void toggle_fullscreen(SDL_Window *window) {
+    if (s_is_handheld || !window) return;
+    s_is_fullscreen = !s_is_fullscreen;
+    if (s_is_fullscreen) {
+        SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    } else {
+        SDL_SetWindowFullscreen(window, 0);
+        SDL_SetWindowSize(window, DEFAULT_SCREEN_W, DEFAULT_SCREEN_H);
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
+}
+
 static void do_splash_confirm(void) {
     if (s_splash_choice == 0) {
         golf_audio_stop_intro_music();
@@ -348,6 +362,8 @@ static void do_splash_confirm(void) {
             render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
             render_pan_camera(&s_render_ctx, 0, 70);
             sync_cam_float();
+            s_cam_vx = 0.0f;
+            s_cam_vy = 0.0f;
             s_free_cam = true;
         }
     } else {
@@ -365,6 +381,8 @@ static void do_setup_confirm(void) {
         render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
         render_pan_camera(&s_render_ctx, 0, 70);
         sync_cam_float();
+        s_cam_vx = 0.0f;
+        s_cam_vy = 0.0f;
         s_free_cam = true;
     }
 }
@@ -757,7 +775,8 @@ int main(int argc, char *argv[]) {
     s_fb_w = DEFAULT_SCREEN_W;
     s_fb_h = DEFAULT_SCREEN_H;
     s_is_handheld = false;
-    Uint32 window_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    s_is_fullscreen = true;
+    Uint32 window_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_RESIZABLE;
 
 #if !defined(_WIN32) && !defined(__APPLE__)
     const char *vdriver = getenv("SDL_VIDEODRIVER");
@@ -765,6 +784,7 @@ int main(int argc, char *argv[]) {
     if ((vdriver && (strcmp(vdriver, "kmsdrm") == 0 || strcmp(vdriver, "fbcon") == 0)) ||
         (SDL_GetCurrentDisplayMode(0, &dm) == 0 && (dm.w <= 1024 || dm.h <= 768))) {
         s_is_handheld = true;
+        s_is_fullscreen = true;
         s_fb_w = SCREEN_W;
         s_fb_h = SCREEN_H;
         win_w = SCREEN_W;
@@ -794,6 +814,13 @@ int main(int argc, char *argv[]) {
 
     if (!s_is_handheld) {
         SDL_SetWindowMinimumSize(window, 800, 600);
+        SDL_GetWindowSize(window, &win_w, &win_h);
+        if (win_w < 800) win_w = 800;
+        if (win_h < 600) win_h = 600;
+        if (win_w > 3840) win_w = 3840;
+        if (win_h > 2160) win_h = 2160;
+        s_fb_w = win_w;
+        s_fb_h = win_h;
     }
 
     bool vsync_ok = true;
@@ -1108,7 +1135,10 @@ int main(int argc, char *argv[]) {
                                 if (s_game_state.has_tee) {
                                     render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
                                     render_pan_camera(&s_render_ctx, 0, 70);
-                                    s_free_cam = false;
+                                    sync_cam_float();
+                                    s_cam_vx = 0.0f;
+                                    s_cam_vy = 0.0f;
+                                    s_free_cam = true;
                                 }
                             } else if (btn == 4) {
                                 if (s_game_state.mode == MODE_PLAY) { golf_change_club(&s_game_state, -1); golf_audio_play_sfx(AUDIO_EVT_TERRAIN_SCULPT); }
@@ -1127,7 +1157,10 @@ int main(int argc, char *argv[]) {
                                 if (s_game_state.has_tee) {
                                     render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
                                     render_pan_camera(&s_render_ctx, 0, 70);
-                                    s_free_cam = false;
+                                    sync_cam_float();
+                                    s_cam_vx = 0.0f;
+                                    s_cam_vy = 0.0f;
+                                    s_free_cam = true;
                                 }
                             }
                         }
@@ -1147,6 +1180,13 @@ int main(int argc, char *argv[]) {
                 }
 
                 case SDL_KEYDOWN:
+                    if (!s_is_handheld &&
+                        (event.key.keysym.sym == SDLK_F11 ||
+                         ((event.key.keysym.sym == SDLK_RETURN || event.key.keysym.sym == SDLK_KP_ENTER) &&
+                          (event.key.keysym.mod & KMOD_ALT)))) {
+                        toggle_fullscreen(window);
+                        break;
+                    }
                     if (s_game_state.mode == MODE_SPLASH) {
                         if (event.key.keysym.sym == SDLK_LEFT || event.key.keysym.sym == SDLK_RIGHT ||
                             event.key.keysym.sym == SDLK_UP || event.key.keysym.sym == SDLK_DOWN) {
@@ -1320,7 +1360,10 @@ int main(int argc, char *argv[]) {
                             if (s_game_state.has_tee) {
                                 render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
                                 render_pan_camera(&s_render_ctx, 0, 70);
-                                s_free_cam = false;
+                                sync_cam_float();
+                                s_cam_vx = 0.0f;
+                                s_cam_vy = 0.0f;
+                                s_free_cam = true;
                             }
                             break;
 
@@ -1333,7 +1376,11 @@ int main(int argc, char *argv[]) {
                             golf_randomize_hole(&s_game_state, SDL_GetTicks() ^ (uint32_t)rand());
                             if (s_game_state.has_tee) {
                                 render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
-                                s_free_cam = false;
+                                render_pan_camera(&s_render_ctx, 0, 70);
+                                sync_cam_float();
+                                s_cam_vx = 0.0f;
+                                s_cam_vy = 0.0f;
+                                s_free_cam = true;
                             }
                             break;
 
@@ -1468,7 +1515,10 @@ int main(int argc, char *argv[]) {
                             if (s_game_state.has_tee) {
                                 render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
                                 render_pan_camera(&s_render_ctx, 0, 70);
-                                s_free_cam = false;
+                                sync_cam_float();
+                                s_cam_vx = 0.0f;
+                                s_cam_vy = 0.0f;
+                                s_free_cam = true;
                             }
                         } else if ((mx >= cx + 20 && mx <= cx + 250 && my >= btn_y && my <= btn_y + 46) || my >= btn_y - 10) {
                             s_game_state.mode = MODE_SETUP;
@@ -1530,7 +1580,10 @@ int main(int argc, char *argv[]) {
                                 if (s_game_state.has_tee) {
                                     render_center_camera_on(&s_render_ctx, s_game_state.tee_gx, s_game_state.tee_gy, s_game_state.grid[s_game_state.tee_gx][s_game_state.tee_gy].elevation);
                                     render_pan_camera(&s_render_ctx, 0, 70);
-                                    s_free_cam = false;
+                                    sync_cam_float();
+                                    s_cam_vx = 0.0f;
+                                    s_cam_vy = 0.0f;
+                                    s_free_cam = true;
                                 }
                             }
                         }
@@ -1695,13 +1748,28 @@ int main(int argc, char *argv[]) {
         }
 
         /* Camera Tracking in Play Mode (only locks during active shot / ball flight / walking / aiming focus) */
+        bool in_action = (s_game_state.ball.state == BALL_IN_FLIGHT ||
+                          s_game_state.ball.state == BALL_ROLLING ||
+                          s_game_state.golfer.state == GOLFER_STATE_WALKING ||
+                          s_game_state.golfer.state == GOLFER_STATE_JUMPING ||
+                          s_game_state.swing.state != SWING_STATE_READY);
+
+        /* Always allow desktop mouse edge-scrolling to break camera lock when not mid-shot */
+        const int EDGE_PX = 40;
+        if (!in_action && !s_is_handheld && s_mouse_has_moved && !s_rbutton_down &&
+            (s_game_state.mode == MODE_PLAY || s_game_state.mode == MODE_BUILD) &&
+            (SDL_GetWindowFlags(window) & (SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_INPUT_FOCUS))) {
+            int mx_chk = 0, my_chk = 0;
+            SDL_GetMouseState(&mx_chk, &my_chk);
+            if (mx_chk >= 0 && mx_chk < s_fb_w && my_chk >= 0 && my_chk < s_fb_h &&
+                (mx_chk < EDGE_PX || mx_chk > s_fb_w - 1 - EDGE_PX ||
+                 my_chk < EDGE_PX || my_chk > s_fb_h - 1 - EDGE_PX)) {
+                s_free_cam = true;
+            }
+        }
+
         bool tracking_locked = false;
         if (s_game_state.mode == MODE_PLAY) {
-            bool in_action = (s_game_state.ball.state == BALL_IN_FLIGHT ||
-                              s_game_state.ball.state == BALL_ROLLING ||
-                              s_game_state.golfer.state == GOLFER_STATE_WALKING ||
-                              s_game_state.golfer.state == GOLFER_STATE_JUMPING ||
-                              s_game_state.swing.state != SWING_STATE_READY);
             if (in_action) {
                 s_free_cam = false;
             }
@@ -1746,27 +1814,26 @@ int main(int argc, char *argv[]) {
             float target_vx = 0.0f;
             float target_vy = 0.0f;
             float zoom_scale = (s_zoom_level == 1) ? 0.78f : ((s_zoom_level == 2) ? 0.60f : 1.0f);
-            float max_spd = 820.0f * zoom_scale;
+            float max_spd = 900.0f * zoom_scale;
 
             if (!s_is_handheld && s_mouse_has_moved && !s_rbutton_down &&
-                (SDL_GetWindowFlags(window) & SDL_WINDOW_MOUSE_FOCUS)) {
+                (SDL_GetWindowFlags(window) & (SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_INPUT_FOCUS))) {
                 int mx_now = 0, my_now = 0;
                 SDL_GetMouseState(&mx_now, &my_now);
-                const int EDGE_PX = 34;
                 if (mx_now >= 0 && mx_now < s_fb_w && my_now >= 0 && my_now < s_fb_h) {
                     if (mx_now < EDGE_PX) {
                         float t = (float)(EDGE_PX - mx_now) / (float)EDGE_PX;
-                        target_vx += max_spd * (0.25f + 0.75f * t * t);
+                        target_vx += max_spd * (0.28f + 0.72f * t * t);
                     } else if (mx_now > s_fb_w - 1 - EDGE_PX) {
                         float t = (float)(mx_now - (s_fb_w - 1 - EDGE_PX)) / (float)EDGE_PX;
-                        target_vx -= max_spd * (0.25f + 0.75f * t * t);
+                        target_vx -= max_spd * (0.28f + 0.72f * t * t);
                     }
                     if (my_now < EDGE_PX) {
                         float t = (float)(EDGE_PX - my_now) / (float)EDGE_PX;
-                        target_vy += max_spd * (0.25f + 0.75f * t * t);
+                        target_vy += max_spd * (0.28f + 0.72f * t * t);
                     } else if (my_now > s_fb_h - 1 - EDGE_PX) {
                         float t = (float)(my_now - (s_fb_h - 1 - EDGE_PX)) / (float)EDGE_PX;
-                        target_vy -= max_spd * (0.25f + 0.75f * t * t);
+                        target_vy -= max_spd * (0.28f + 0.72f * t * t);
                     }
                 }
             }

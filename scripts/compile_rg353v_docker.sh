@@ -22,6 +22,7 @@ SRCS=(
     "src/sim_sprites.c"
     "src/ui_font.c"
     "src/gpu_render.c"
+    "src/links3d_render.c"
     "src/golf_audio.c"
 )
 

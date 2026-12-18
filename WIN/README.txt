@@ -1,16 +1,18 @@
-DUFFER PRO - Portable Windows Edition
-=====================================
+DUFFER PRO 3.0 (v0.85-noonan) - Portable Windows Edition
+=========================================================
 
 Run duffer_pro.exe from anywhere in this folder.
 Keep SDL2.dll and the assets/ folder alongside duffer_pro.exe.
 
-Controls Highlights (SimGolf Browse-First Flow):
-- Browse Course by default: move mouse to the screen edges (or right-drag / WASD) to pan smoothly across the hole.
-- Click anywhere on the course to place your aim target & enter Shooting Mode, or click AIM SHOT.
-- Right-click (tap) or click BROWSE / press ESC to exit Shooting Mode back to free scrolling.
-- Click the Caddy Shack (separate building near the Pro Shop on every board) or press 'K' in Play mode for Caddyshack quotes & gumball antics!
-- Custom Audio Overrides:
-  Drop your own WAV files into assets\audio\ to override music/quotes:
-  * im_alright.wav   (replaces intro screen theme)
-  * lounge_bushwood.wav / lounge_valkenvania.wav / rave_laplaya.wav
-  * quote_coke_1.wav .. quote_coke_8.wav (custom Caddy Shack voice clips)
+Gameplay & Controls Highlights:
+- 1:1 Sid Meier's SimGolf Tycoon Mode ("SIMGOLF CAREER" or "9-HOLE RESORT"):
+  * Manage Green Fees ($20-$250), watch paying guests & thought bubbles, hire Greenskeepers (weed trimming) & Course Marshals, build 16 Resort Facilities & Landmarks across 5 Architect Tabs, auto-route holes 1->9, and upgrade Power / Accuracy / Imagination / Putting via Skill Shots!
+  * Edge-scroll (or Right-Drag / WASD) smoothly across the 96x96 isometric resort.
+- 3D PGA 2K / Microsoft Links Behind-The-Player Hole Mode:
+  * Click "PLAY 3D HOLE >>" (or press V / Tab) to step behind your golfer in full 3D perspective!
+  * Click directly on the 3D fairway/green to aim, set Power % (25%-105%, W/S or slider), select Club (Q/E or </>), shape shots (Draw/Fade/Lob/Punch), dial Backspin/Topspin (Z/X), inspect landing zone with SCOUT CAM, read 3D contoured putting break beads, and swing via 3-Click Meter or AUTO-SWING.
+  * Click "<< OVERVIEW / PLACE TEE" (top-left, or press T) at any time to jump back to the isometric SimGolf overview with Place Tee active!
+- Save / Load / Fullscreen / Quit:
+  * Ctrl+S: Save Resort & Tycoon Career   |   Ctrl+L: Load Saved Resort
+  * F11: Toggle Fullscreen                |   Esc: Back / Quit
+  * Click the Caddy Shack (or press K) for Caddyshack quotes & gumball antics!

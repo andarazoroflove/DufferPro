@@ -58,6 +58,18 @@ typedef struct {
     HoleInfo holes[MAX_HOLES];
 } SaveHeaderV2;
 
+typedef struct {
+    uint32_t magic; /* 0x53475459 "SGTY" */
+    int32_t green_fee;
+    int32_t is_career_mode;
+    int32_t skill_power;
+    int32_t skill_accuracy;
+    int32_t skill_imagination;
+    int32_t skill_putting;
+    int32_t skill_points;
+    int32_t tournaments_won;
+} SaveTycoonExt;
+
 bool golf_save_exists(const char *path) {
     if (!path || !path[0]) return false;
     FILE *fp = fopen(path, "rb");
@@ -124,6 +136,20 @@ bool golf_save_course(const GolfState *gs, const char *path) {
             return false;
         }
     }
+#if !defined(GBA_BUILD)
+    SaveTycoonExt ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.magic = 0x53475459u;
+    ext.green_fee = gs->green_fee;
+    ext.is_career_mode = gs->is_career_mode ? 1 : 0;
+    ext.skill_power = gs->skill_power;
+    ext.skill_accuracy = gs->skill_accuracy;
+    ext.skill_imagination = gs->skill_imagination;
+    ext.skill_putting = gs->skill_putting;
+    ext.skill_points = gs->skill_points;
+    ext.tournaments_won = gs->tournaments_won;
+    fwrite(&ext, sizeof(ext), 1, fp);
+#endif
     fclose(fp);
     return true;
 }
@@ -193,6 +219,19 @@ bool golf_load_course(GolfState *gs, const char *path) {
             gs->locked_elevation[x][y] = gs->grid[x][y].elevation;
         }
     }
+#if !defined(GBA_BUILD)
+    SaveTycoonExt ext;
+    if (fread(&ext, sizeof(ext), 1, fp) == 1 && ext.magic == 0x53475459u) {
+        gs->green_fee = ext.green_fee;
+        gs->is_career_mode = ext.is_career_mode != 0;
+        gs->skill_power = ext.skill_power;
+        gs->skill_accuracy = ext.skill_accuracy;
+        gs->skill_imagination = ext.skill_imagination;
+        gs->skill_putting = ext.skill_putting;
+        gs->skill_points = ext.skill_points;
+        gs->tournaments_won = ext.tournaments_won;
+    }
+#endif
     fclose(fp);
 
     golf_update_autotile_masks(gs);

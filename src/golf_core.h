@@ -12,9 +12,9 @@
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.80-noonan"
-#define DUFFER_VERSION_NAME "0.80-noonan"
-#define DUFFER_SEMVER       "0.8.0"
+#define DUFFER_VERSION      "0.85-noonan"
+#define DUFFER_VERSION_NAME "0.85-noonan"
+#define DUFFER_SEMVER       "0.8.5"
 
 /* Grid Dimensions (compact on bare-metal GBA, 96x96 giant resort on desktop/handheld) */
 #if defined(GBA_BUILD)
@@ -100,6 +100,24 @@ typedef enum {
     FEAT_AUTUMN_TREE = 23,/* Explicit Crimson / Amber Autumn Maple/Oak */
     FEAT_TOMBSTONE = 24,  /* Explicit Cemetery Tombstone / Crypt */
     FEAT_THORN_BUSH = 25, /* Explicit Thorn Bramble / Briar Bush */
+    /* Authentic Sid Meier's SimGolf Resort Facilities & Landmarks */
+    FEAT_PRO_SHOP = 26,
+    FEAT_DRIVING_RANGE = 27,
+    FEAT_RESORT_HOTEL = 28,
+    FEAT_TENNIS_COURT = 29,
+    FEAT_MARINA = 30,
+    FEAT_POOL_CABANA = 31,
+    FEAT_WINDMILL = 32,
+    FEAT_GAZEBO = 33,
+    FEAT_CHAMP_STATUE = 34,
+    FEAT_CHAPEL = 35,
+    FEAT_STONEHENGE = 36,
+    FEAT_COVERED_BRIDGE = 37,
+    FEAT_CLOCK_TOWER = 38,
+    FEAT_HELIPAD = 39,
+    FEAT_GRANDSTAND = 40,
+    FEAT_WEEDS = 41,
+    FEAT_BALL_WASHER = 42,
     FEAT_COUNT
 } FeatureType;
 
@@ -135,13 +153,22 @@ typedef enum {
     MODE_BUILD
 } GameMode;
 
-/* Build Category Tabs for Design Mode */
+/* Build Category Tabs for SimGolf Resort & Course Architect */
 typedef enum {
     BUILD_CAT_TERRAIN = 0,
     BUILD_CAT_COURSE,
     BUILD_CAT_SCENERY,
+    BUILD_CAT_RESORT,
+    BUILD_CAT_LANDMARKS,
     BUILD_CAT_COUNT
 } BuildCategory;
+
+/* Active Hole View Camera Mode (SimGolf Isometric Overview vs PGA 2K / Links 3D View) */
+typedef enum {
+    PLAY_CAM_OVERVIEW_ISO = 0,
+    PLAY_CAM_LINKS_3D     = 1,
+    PLAY_CAM_SCOUT_3D     = 2
+} PlayCameraMode;
 
 /* Build Tools */
 typedef enum {
@@ -188,6 +215,27 @@ typedef enum {
     TOOL_TOMBSTONE,
     TOOL_THORN_BUSH,
     TOOL_LANDSCAPE_MIX,   /* Smart harmonious grove & garden brush */
+    /* SimGolf Resort Facilities, Landmarks & Staff Tools */
+    TOOL_PRO_SHOP,
+    TOOL_DRIVING_RANGE,
+    TOOL_RESORT_HOTEL,
+    TOOL_TENNIS_COURT,
+    TOOL_MARINA,
+    TOOL_POOL_CABANA,
+    TOOL_WINDMILL,
+    TOOL_GAZEBO,
+    TOOL_CHAMP_STATUE,
+    TOOL_CHAPEL,
+    TOOL_STONEHENGE,
+    TOOL_COVERED_BRIDGE,
+    TOOL_CLOCK_TOWER,
+    TOOL_HELIPAD,
+    TOOL_GRANDSTAND,
+    TOOL_BALL_WASHER,
+    TOOL_HIRE_GREENSKEEPER,
+    TOOL_HIRE_MARSHAL,
+    TOOL_HIRE_BEV_CART,
+    TOOL_AUTO_NEXT_HOLE,
     
     TOOL_COUNT
 } BuildTool;
@@ -609,6 +657,69 @@ typedef struct {
     fixed speed;            /* 0..30 mph in fixed units */
 } Wind;
 
+#if !defined(GBA_BUILD)
+#define MAX_SIM_GUESTS   14
+#define MAX_SIM_STAFF    10
+#define MAX_CASH_FLOATS  12
+
+typedef enum {
+    STAFF_GREENSKEEPER = 0,
+    STAFF_MARSHAL      = 1
+} SimStaffType;
+
+typedef struct {
+    bool active;
+    SimStaffType type;
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    int32_t target_gx, target_gy;
+    int32_t anim_frame;
+    int32_t timer;
+    uint8_t sprite_variant;
+    char speech_text[36];
+    int32_t speech_timer;
+} SimStaff;
+
+typedef enum {
+    GUEST_WALK_TO_TEE = 0,
+    GUEST_TEEING_OFF,
+    GUEST_PLAYING_HOLE,
+    GUEST_VISITING_FACILITY,
+    GUEST_LEAVING
+} SimGuestState;
+
+typedef struct {
+    bool active;
+    bool is_vip;
+    char name[20];
+    SimGuestState state;
+    int32_t hole_idx;
+    int32_t hole_strokes;
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    int32_t energy;         /* 0..100 (restored by benches) */
+    int32_t thirst;         /* 0..100 (satisfied by snack bar / bev cart / cabana) */
+    int32_t happiness;      /* 0..100 */
+    int32_t wallet;         /* Dollars ready to spend */
+    int32_t skill_len;      /* 1..10 */
+    int32_t skill_acc;      /* 1..10 */
+    int32_t skill_imag;     /* 1..10 */
+    int32_t timer;
+    int32_t anim_frame;
+    uint8_t sprite_idx;     /* 0..31 -> SIM_SPR_GUEST_0..31 */
+    char thought[56];
+    int32_t thought_timer;
+} SimGuest;
+
+typedef struct {
+    bool active;
+    fixed x, y, z;
+    int32_t amount;         /* +green / -red */
+    char label[28];
+    int32_t timer;          /* counts down from 90 */
+} CashFloat;
+#endif
+
 /* Full Game Simulation State */
 typedef struct {
     GolfTile grid[GRID_W][GRID_H];
@@ -680,7 +791,40 @@ typedef struct {
     EditPhase edit_phase;   /* Choosing item vs Placing on map */
     int32_t brush_size;     /* 1 or 2 */
     
-    /* Player in Play Mode */
+    /* Player in Play Mode + PGA 2K / Microsoft Links 3D Controls */
+    PlayCameraMode play_cam_mode;
+    int32_t target_power_pct; /* 25..105% adjustable distance/power slider */
+    int32_t shot_spin;        /* -2 (topspin) .. 0 .. +2 (max backspin) */
+    int32_t lie_quality_pct;  /* 55..100% carry efficiency from current lie */
+    bool is_career_mode;      /* True in 1:1 SimGolf Career / Tycoon progression */
+#if !defined(GBA_BUILD)
+    /* 1:1 Sid Meier's SimGolf 4-Pillar Course Ratings & Resort Economy */
+    int32_t rating_length;       /* 0..100 */
+    int32_t rating_accuracy;     /* 0..100 */
+    int32_t rating_imagination;  /* 0..100 */
+    int32_t rating_scenery;      /* 0..100 */
+    int32_t green_fee;           /* $25..$250 per round */
+    int32_t monthly_upkeep;      /* Staff + turf maintenance */
+    int32_t revenue_today;
+    int32_t expenses_today;
+    int32_t guests_served;
+    int32_t tournaments_won;
+    int32_t weed_count;
+    int32_t weed_spawn_timer;
+    int32_t upkeep_timer;
+    int32_t guest_spawn_timer;
+    /* Player Golfer RPG Skill Progression (earned via SimGolf Skill Shots!) */
+    int32_t skill_power;         /* 1..10 */
+    int32_t skill_accuracy;      /* 1..10 */
+    int32_t skill_imagination;   /* 1..10 */
+    int32_t skill_putting;       /* 1..10 */
+    int32_t skill_points;        /* Unspent upgrade points */
+    SimGuest guests[MAX_SIM_GUESTS];
+    SimStaff staff[MAX_SIM_STAFF];
+    int32_t greenskeeper_count;
+    int32_t marshal_count;
+    CashFloat cash_floats[MAX_CASH_FLOATS];
+#endif
     ClubType current_club;
     ShotShape shot_shape;
     int32_t golfer_mood;    /* 0..100 */
@@ -813,5 +957,18 @@ bool golf_is_high_column(const GolfState *gs, int32_t gx, int32_t gy);
 const char *golf_get_tool_name(BuildTool tool);
 const char *golf_get_tool_category_name(BuildTool tool);
 const char *golf_get_surface_name(SurfaceType surf);
+
+/* 1:1 SimGolf Tycoon & PGA 2K / Microsoft Links 3D Controls */
+void golf_start_simgolf_career(GolfState *gs, uint32_t seed);
+bool golf_auto_route_next_hole(GolfState *gs);
+bool golf_hire_staff(GolfState *gs, int32_t staff_type);
+void golf_adjust_green_fee(GolfState *gs, int32_t delta);
+bool golf_upgrade_skill(GolfState *gs, int32_t skill_idx);
+void golf_set_target_power_pct(GolfState *gs, int32_t pct);
+void golf_set_shot_spin(GolfState *gs, int32_t spin);
+void golf_enter_links_3d_play(GolfState *gs);
+void golf_exit_to_overview_place_tee(GolfState *gs);
+int32_t golf_get_lie_quality_pct(SurfaceType surf);
+fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy);
 
 #endif /* GOLF_CORE_H */

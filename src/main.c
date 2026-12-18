@@ -8,9 +8,10 @@
 #include "golf_core.h"
 #include "golf_save.h"
 #include "gpu_render.h"
+#include "links3d_render.h"
 #include "golf_audio.h"
 
-/* Zoom presets (smoothly interpolated on GPU) */
+/* Zoom presets (smoothly interpolated on GPU in Isometric Overview) */
 static const float s_zoom_presets[5] = { 0.42f, 0.56f, 0.72f, 0.94f, 1.22f };
 
 static GolfState s_gs;
@@ -33,6 +34,11 @@ static int s_prev_mx = 0, s_prev_my = 0;
 /* Gamepad / Anbernic RG-353V */
 static SDL_GameController *s_ctrl = NULL;
 static int16_t s_lx = 0, s_ly = 0;
+
+static bool is_in_3d_view(void) {
+    return (s_gs.mode == MODE_PLAY &&
+            (s_gs.play_cam_mode == PLAY_CAM_LINKS_3D || s_gs.play_cam_mode == PLAY_CAM_SCOUT_3D));
+}
 
 static void dispatch_audio_events(void) {
     static int s_last_theme = -1;
@@ -81,27 +87,37 @@ static void center_on_tee(void) {
     s_free_cam = true;
 }
 
+/* hole_count == 0 -> SimGolf 1:1 Career Mode; 1 -> 1-Hole 3D PGA; 9 -> 9-Hole Resort + 3D PGA */
 static void start_course(int hole_count, bool sneak_on) {
     golf_audio_stop_intro_music();
     uint32_t seed = SDL_GetTicks() ^ ((uint32_t)rand() * 2654435761u);
     if (sneak_on) {
         golf_start_sneak_on(&s_gs);
         set_zoom_idx(2);
-        s_rc.show_minimap = false;
+        s_rc.show_minimap = true;
+        golf_enter_links_3d_play(&s_gs);
+    } else if (hole_count == 0) {
+        golf_start_simgolf_career(&s_gs, seed);
+        set_zoom_idx(2);
+        s_rc.zoom = s_zoom_presets[2];
+        s_rc.show_minimap = true;
+        golf_set_mode(&s_gs, MODE_PLAY);
+        s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+        s_gs.shooting_mode = false;
+        s_gs.aim_planted = false;
     } else if (hole_count == 9) {
         golf_generate_9hole_course(&s_gs, seed);
         set_zoom_idx(1);
         s_rc.zoom = s_zoom_presets[1];
         s_rc.show_minimap = true;
+        golf_enter_links_3d_play(&s_gs);
     } else {
         golf_generate_hole_keep_theme(&s_gs, seed);
         set_zoom_idx(2);
         s_rc.zoom = s_zoom_presets[2];
-        s_rc.show_minimap = false;
+        s_rc.show_minimap = true;
+        golf_enter_links_3d_play(&s_gs);
     }
-    golf_set_mode(&s_gs, MODE_PLAY);
-    s_gs.shooting_mode = false;
-    s_gs.aim_planted = false;
     s_gs.swing.state = SWING_STATE_READY;
     s_gs.swing.cursor_pos = s_gs.swing.sweetspot_center;
     golf_audio_set_theme((int)s_gs.theme);
@@ -124,7 +140,7 @@ static void do_load_course(void) {
         golf_audio_set_theme((int)s_gs.theme);
         set_zoom_idx(s_gs.hole_count > 1 ? 1 : 2);
         s_rc.zoom = s_zoom_target;
-        s_rc.show_minimap = (s_gs.hole_count > 1);
+        s_rc.show_minimap = true;
         center_on_tee();
         golf_set_banner(&s_gs, "COURSE LOADED!", 120);
         golf_audio_play_sfx(SFX_SWEETSPOT);
@@ -134,9 +150,14 @@ static void do_load_course(void) {
 }
 
 static void do_play_action(void) {
-    if (s_gs.hole_completed && s_gs.hole_count > 1) {
-        golf_advance_to_next_hole(&s_gs);
+    if (s_gs.hole_completed) {
+        if (s_gs.hole_count > 1) {
+            golf_advance_to_next_hole(&s_gs);
+        } else {
+            golf_replay_hole(&s_gs);
+        }
         center_on_tee();
+        if (!s_gs.course_completed) golf_enter_links_3d_play(&s_gs);
         golf_audio_play_sfx(SFX_UI_CLICK);
         return;
     }
@@ -146,38 +167,61 @@ static void do_play_action(void) {
         return;
     }
     if (s_gs.ball.state != BALL_IDLE) return;
-    if (!s_gs.shooting_mode) {
-        s_gs.shooting_mode = true;
-        s_gs.aim_planted = true;
+    if (!is_in_3d_view() && !s_gs.shooting_mode) {
+        golf_enter_links_3d_play(&s_gs);
         s_free_cam = false;
-        golf_audio_play_sfx(SFX_UI_CLICK);
+        dispatch_audio_events();
         return;
     }
     s_free_cam = false;
+    s_gs.shooting_mode = true;
     golf_swing_click(&s_gs);
     dispatch_audio_events();
 }
 
-static bool handle_hud_click(int mx, int my) {
-    int W = s_rc.width, H = s_rc.height;
-    int ry = 10;
+static bool is_instant_action_tool(BuildTool bt) {
+    return (bt == TOOL_HIRE_GREENSKEEPER || bt == TOOL_HIRE_MARSHAL ||
+            bt == TOOL_HIRE_BEV_CART     || bt == TOOL_AUTO_NEXT_HOLE);
+}
 
-    /* Top-right SAVE / BUILD / NEW strip */
-    if (my >= ry + 62 && my <= ry + 86) {
-        if (mx >= W - 206 && mx <= W - 148) { do_save_course(); return true; }
-        if (mx >= W - 142 && mx <= W - 80) {
-            golf_set_mode(&s_gs, (s_gs.mode == MODE_BUILD) ? MODE_PLAY : MODE_BUILD);
-            golf_audio_play_sfx(SFX_UI_CLICK);
-            return true;
+static bool handle_overview_hud_click(int mx, int my) {
+    int W = s_rc.width, H = s_rc.height;
+    int ry = 10, rw_p = 258, rx_p = W - rw_p - 12;
+
+    /* Top-right Sid Meier's SimGolf Tycoon Panel */
+    if (mx >= rx_p && mx <= rx_p + rw_p && my >= ry && my <= ry + 146) {
+        if (my >= ry + 10 && my <= ry + 34) {
+            if (mx >= rx_p + 126 && mx <= rx_p + 154) { golf_adjust_green_fee(&s_gs, -5); dispatch_audio_events(); return true; }
+            if (mx >= rx_p + 220 && mx <= rx_p + 250) { golf_adjust_green_fee(&s_gs,  5); dispatch_audio_events(); return true; }
         }
-        if (mx >= W - 74 && mx <= W - 22) {
-            s_gs.setup_hole_count = (s_gs.hole_count > 1) ? 9 : 1;
-            s_gs.mode = MODE_SETUP;
-            golf_audio_play_sfx(SFX_UI_CLICK);
-            return true;
+        if (my >= ry + 82 && my <= ry + 108) {
+            if (mx >= rx_p + 98  && mx <= rx_p + 132) { golf_upgrade_skill(&s_gs, 0); dispatch_audio_events(); return true; }
+            if (mx >= rx_p + 136 && mx <= rx_p + 170) { golf_upgrade_skill(&s_gs, 1); dispatch_audio_events(); return true; }
+            if (mx >= rx_p + 174 && mx <= rx_p + 208) { golf_upgrade_skill(&s_gs, 2); dispatch_audio_events(); return true; }
+            if (mx >= rx_p + 212 && mx <= rx_p + 248) { golf_upgrade_skill(&s_gs, 3); dispatch_audio_events(); return true; }
         }
+        if (my >= ry + 112 && my <= ry + 140) {
+            if (mx >= rx_p + 10  && mx <= rx_p + 64)  { do_save_course(); return true; }
+            if (mx >= rx_p + 68  && mx <= rx_p + 130) {
+                golf_set_mode(&s_gs, (s_gs.mode == MODE_BUILD) ? MODE_PLAY : MODE_BUILD);
+                s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+                golf_audio_play_sfx(SFX_UI_CLICK);
+                return true;
+            }
+            if (mx >= rx_p + 134 && mx <= rx_p + 198) {
+                golf_enter_links_3d_play(&s_gs);
+                dispatch_audio_events();
+                return true;
+            }
+            if (mx >= rx_p + 202 && mx <= rx_p + 250) {
+                s_gs.setup_hole_count = s_gs.is_career_mode ? 0 : ((s_gs.hole_count > 1) ? 9 : 1);
+                s_gs.mode = MODE_SETUP;
+                golf_audio_play_sfx(SFX_UI_CLICK);
+                return true;
+            }
+        }
+        return true;
     }
-    if (mx >= W - 216 && my <= ry + 94) return true;
 
     /* Minimap click jumps camera instantly */
     int32_t mgx = 0, mgy = 0;
@@ -188,9 +232,24 @@ static bool handle_hud_click(int mx, int my) {
         return true;
     }
 
-    int dock_h = 102, dock_y = H - dock_h;
+    int dock_h = 106, dock_y = H - dock_h;
+
+    /* Category tabs & PLAY 3D button sitting right above Build Dock */
+    if (s_gs.mode == MODE_BUILD && my >= dock_y - 36 && my <= dock_y - 2) {
+        int cat = gpu_build_cat_at_screen(&s_rc, mx, my);
+        if (cat >= 0) {
+            golf_set_build_category(&s_gs, (BuildCategory)cat);
+            golf_audio_play_sfx(SFX_UI_CLICK);
+            return true;
+        }
+        if (mx >= W - 234 && mx <= W - 20) {
+            golf_enter_links_3d_play(&s_gs);
+            dispatch_audio_events();
+            return true;
+        }
+    }
+
     if (my < dock_y - 4) {
-        /* Shot-shape pills above dock in Shooting Mode */
         if (s_gs.mode == MODE_PLAY && s_gs.shooting_mode && my >= dock_y - 36 && my <= dock_y - 6) {
             for (int s = 0; s < SHOT_SHAPE_COUNT; ++s) {
                 int sx = 244 + s * 98;
@@ -206,14 +265,14 @@ static bool handle_hud_click(int mx, int my) {
 
     /* Left command buttons */
     if (my >= dock_y + 10 && my <= dock_y + 42) {
-        if (mx >= 20 && mx <= 68) { golf_set_mode(&s_gs, (s_gs.mode == MODE_BUILD) ? MODE_PLAY : MODE_BUILD); golf_audio_play_sfx(SFX_UI_CLICK); return true; }
-        if (mx >= 72 && mx <= 122) { s_rc.show_leaderboard = !s_rc.show_leaderboard; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
+        if (mx >= 20 && mx <= 68)   { golf_set_mode(&s_gs, (s_gs.mode == MODE_BUILD) ? MODE_PLAY : MODE_BUILD); s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
+        if (mx >= 72 && mx <= 122)  { s_rc.show_leaderboard = !s_rc.show_leaderboard; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         if (mx >= 126 && mx <= 174) { s_rc.show_minimap = !s_rc.show_minimap; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         if (mx >= 178 && mx <= 226) { golf_audio_toggle_lounge_music(); s_rc.lounge_music_on = golf_audio_is_lounge_music_on(); return true; }
     }
-    if (my >= dock_y + 50 && my <= dock_y + 78) {
-        if (mx >= 20 && mx <= 60) { s_gs.sim_speed = 0; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
-        if (mx >= 64 && mx <= 104) { s_gs.sim_speed = 1; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
+    if (my >= dock_y + 52 && my <= dock_y + 82) {
+        if (mx >= 20 && mx <= 60)   { s_gs.sim_speed = 0; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
+        if (mx >= 64 && mx <= 104)  { s_gs.sim_speed = 1; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         if (mx >= 108 && mx <= 148) { s_gs.sim_speed = 2; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         if (mx >= 152 && mx <= 186) { set_zoom_idx(s_zoom_idx - 1); golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         if (mx >= 190 && mx <= 226) { set_zoom_idx(s_zoom_idx + 1); golf_audio_play_sfx(SFX_UI_CLICK); return true; }
@@ -222,13 +281,19 @@ static bool handle_hud_click(int mx, int my) {
     if (s_gs.mode == MODE_BUILD) {
         int32_t bt = gpu_build_tool_at_screen(&s_rc, &s_gs, mx, my);
         if (bt >= 0) {
-            golf_set_tool(&s_gs, (BuildTool)bt);
-            golf_audio_play_sfx(SFX_UI_CLICK);
+            if (is_instant_action_tool((BuildTool)bt)) {
+                golf_set_tool(&s_gs, (BuildTool)bt);
+                golf_build_apply_tool(&s_gs, s_gs.tee_gx, s_gs.tee_gy);
+                dispatch_audio_events();
+            } else {
+                golf_set_tool(&s_gs, (BuildTool)bt);
+                golf_audio_play_sfx(SFX_UI_CLICK);
+            }
             return true;
         }
-        if (mx >= W - 234 && mx <= W - 20 && my >= dock_y + 12 && my <= dock_y + 42) {
+        if (mx >= W - 234 && mx <= W - 20 && my >= dock_y + 10 && my <= dock_y + 40) {
             s_gs.harmonious_build = !s_gs.harmonious_build;
-            golf_set_banner(&s_gs, s_gs.harmonious_build ? "HARMONIOUS MIX: ON (Natural groves!)" : "HARMONIOUS MIX: OFF", 90);
+            golf_set_banner(&s_gs, s_gs.harmonious_build ? "HARMONIOUS MIX: ON (32-variant groves!)" : "HARMONIOUS MIX: OFF", 90);
             golf_audio_play_sfx(SFX_UI_CLICK);
             return true;
         }
@@ -238,19 +303,29 @@ static bool handle_hud_click(int mx, int my) {
             if (mx >= W - 88  && mx <= W - 20)  { s_gs.brush_size = 3; golf_audio_play_sfx(SFX_UI_CLICK); return true; }
         }
     } else if (!s_gs.shooting_mode && s_gs.ball.state == BALL_IDLE) {
-        if (s_gs.hole_count > 1 && my >= dock_y + 50 && my <= dock_y + 78) {
-            for (int h = 0; h < 9; ++h) {
+        int n_vis_h = (s_gs.hole_count > 1) ? s_gs.hole_count : 1;
+        if (my >= dock_y + 50 && my <= dock_y + 82) {
+            for (int h = 0; h < n_vis_h; ++h) {
                 int bx = 248 + h * 46;
                 if (mx >= bx && mx <= bx + 42) {
-                    golf_select_hole(&s_gs, h);
+                    if (s_gs.hole_count > 1) golf_select_hole(&s_gs, h);
                     center_on_tee();
                     golf_audio_play_sfx(SFX_UI_CLICK);
                     return true;
                 }
             }
+            if (s_gs.is_career_mode && s_gs.hole_count < MAX_HOLES) {
+                int nbx = 256 + n_vis_h * 46;
+                if (mx >= nbx && mx <= nbx + 148) {
+                    golf_auto_route_next_hole(&s_gs);
+                    dispatch_audio_events();
+                    return true;
+                }
+            }
         }
-        if (mx >= W - 196 && mx <= W - 22 && my >= dock_y + 20 && my <= dock_y + 72) {
-            do_play_action();
+        if (mx >= W - 244 && mx <= W - 22 && my >= dock_y + 18 && my <= dock_y + 78) {
+            golf_enter_links_3d_play(&s_gs);
+            dispatch_audio_events();
             return true;
         }
     } else {
@@ -337,7 +412,9 @@ int main(int argc, char *argv[]) {
                     }
                     break;
                 case SDL_MOUSEWHEEL:
-                    if (s_gs.mode == MODE_PLAY || s_gs.mode == MODE_BUILD) {
+                    if (is_in_3d_view()) {
+                        golf_set_target_power_pct(&s_gs, s_gs.target_power_pct + ((ev.wheel.y > 0) ? 3 : -3));
+                    } else if (s_gs.mode == MODE_PLAY || s_gs.mode == MODE_BUILD) {
                         set_zoom_idx(s_zoom_idx + ((ev.wheel.y > 0) ? 1 : -1));
                     }
                     break;
@@ -347,17 +424,22 @@ int main(int argc, char *argv[]) {
                     break;
                 case SDL_CONTROLLERBUTTONDOWN:
                     if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) { running = false; break; }
-                    if (s_gs.mode == MODE_SPLASH) { start_course(1, false); break; }
-                    if (s_gs.mode == MODE_SETUP) { start_course(s_gs.setup_hole_count == 9 ? 9 : 1, false); break; }
+                    if (s_gs.mode == MODE_SPLASH) { start_course(9, false); break; }
+                    if (s_gs.mode == MODE_SETUP)  { start_course(s_gs.setup_hole_count, false); break; }
                     if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) do_play_action();
-                    else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) { s_gs.shooting_mode = false; s_free_cam = true; }
-                    else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) golf_change_club(&s_gs, -1);
-                    else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) golf_change_club(&s_gs, 1);
+                    else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_B) {
+                        if (is_in_3d_view()) { golf_exit_to_overview_place_tee(&s_gs); center_on_tee(); dispatch_audio_events(); }
+                        else { s_gs.shooting_mode = false; s_free_cam = true; }
+                    } else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_Y) {
+                        if (is_in_3d_view()) { s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO; s_gs.shooting_mode = false; center_on_tee(); }
+                        else { golf_enter_links_3d_play(&s_gs); dispatch_audio_events(); }
+                    } else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER)  golf_change_club(&s_gs, 1);
+                    else if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) golf_change_club(&s_gs, -1);
                     break;
                 case SDL_KEYDOWN: {
                     SDL_Keycode sym = ev.key.keysym.sym;
                     Uint16 mod = ev.key.keysym.mod;
-                    if (sym == SDLK_ESCAPE) { running = false; break; } /* Clean quit on Esc */
+                    if (sym == SDLK_ESCAPE) { running = false; break; }
                     if (!s_is_handheld && (sym == SDLK_F11 || ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) && (mod & KMOD_ALT)))) {
                         toggle_fullscreen(window);
                         break;
@@ -366,24 +448,63 @@ int main(int argc, char *argv[]) {
                     if ((mod & KMOD_CTRL) && sym == SDLK_l) { do_load_course(); break; }
 
                     if (s_gs.mode == MODE_SPLASH) {
-                        if (sym == SDLK_1 || sym == SDLK_RETURN || sym == SDLK_SPACE) { s_gs.setup_hole_count = 1; s_gs.mode = MODE_SETUP; }
-                        else if (sym == SDLK_9) { s_gs.setup_hole_count = 9; s_gs.mode = MODE_SETUP; }
+                        if (sym == SDLK_c) { s_gs.setup_hole_count = 0; s_gs.mode = MODE_SETUP; }
+                        else if (sym == SDLK_9 || sym == SDLK_RETURN || sym == SDLK_SPACE) { s_gs.setup_hole_count = 9; s_gs.mode = MODE_SETUP; }
+                        else if (sym == SDLK_1) { s_gs.setup_hole_count = 1; s_gs.mode = MODE_SETUP; }
                         else if (sym == SDLK_s) start_course(1, true);
                         break;
                     }
                     if (s_gs.mode == MODE_SETUP) {
-                        if (sym == SDLK_RETURN || sym == SDLK_SPACE) start_course(s_gs.setup_hole_count == 9 ? 9 : 1, false);
+                        if (sym == SDLK_RETURN || sym == SDLK_SPACE) start_course(s_gs.setup_hole_count, false);
+                        else if (sym == SDLK_c || sym == SDLK_0) s_gs.setup_hole_count = 0;
                         else if (sym == SDLK_1) s_gs.setup_hole_count = 1;
                         else if (sym == SDLK_9) s_gs.setup_hole_count = 9;
                         else if (sym == SDLK_LEFT) golf_set_theme(&s_gs, (CourseTheme)((s_gs.theme + THEME_COUNT - 1) % THEME_COUNT));
                         else if (sym == SDLK_RIGHT) golf_set_theme(&s_gs, (CourseTheme)((s_gs.theme + 1) % THEME_COUNT));
                         break;
                     }
+                    if (is_in_3d_view()) {
+                        switch (sym) {
+                            case SDLK_v: case SDLK_TAB:
+                                golf_exit_to_overview_place_tee(&s_gs);
+                                center_on_tee();
+                                dispatch_audio_events();
+                                break;
+                            case SDLK_o:
+                                s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+                                s_gs.shooting_mode = false;
+                                s_gs.aim_planted = false;
+                                center_on_tee();
+                                break;
+                            case SDLK_c:
+                                s_gs.play_cam_mode = (s_gs.play_cam_mode == PLAY_CAM_SCOUT_3D) ? PLAY_CAM_LINKS_3D : PLAY_CAM_SCOUT_3D;
+                                golf_audio_play_sfx(SFX_UI_CLICK);
+                                break;
+                            case SDLK_SPACE: case SDLK_RETURN:
+                                if (!ev.key.repeat) do_play_action();
+                                break;
+                            case SDLK_q: golf_change_club(&s_gs, 1);  golf_audio_play_sfx(SFX_UI_CLICK); break;
+                            case SDLK_e: golf_change_club(&s_gs, -1); golf_audio_play_sfx(SFX_UI_CLICK); break;
+                            case SDLK_z: golf_set_shot_spin(&s_gs, s_gs.shot_spin - 1); dispatch_audio_events(); break;
+                            case SDLK_x: golf_set_shot_spin(&s_gs, s_gs.shot_spin + 1); dispatch_audio_events(); break;
+                            case SDLK_w: case SDLK_UP:   golf_set_target_power_pct(&s_gs, s_gs.target_power_pct + 3); break;
+                            case SDLK_s: case SDLK_DOWN: golf_set_target_power_pct(&s_gs, s_gs.target_power_pct - 3); break;
+                            case SDLK_a: case SDLK_LEFT:  golf_adjust_aim(&s_gs, -2); break;
+                            case SDLK_d: case SDLK_RIGHT: golf_adjust_aim(&s_gs,  2); break;
+                            case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5:
+                                golf_set_shot_shape(&s_gs, (ShotShape)(sym - SDLK_1));
+                                dispatch_audio_events();
+                                break;
+                            default: break;
+                        }
+                        break;
+                    }
                     switch (sym) {
-                        case SDLK_TAB: golf_set_mode(&s_gs, (s_gs.mode == MODE_PLAY) ? MODE_BUILD : MODE_PLAY); break;
+                        case SDLK_TAB: golf_set_mode(&s_gs, (s_gs.mode == MODE_PLAY) ? MODE_BUILD : MODE_PLAY); s_gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO; break;
+                        case SDLK_v: case SDLK_p: golf_enter_links_3d_play(&s_gs); dispatch_audio_events(); break;
                         case SDLK_SPACE: if (!ev.key.repeat) do_play_action(); break;
-                        case SDLK_q: golf_change_club(&s_gs, -1); break;
-                        case SDLK_e: golf_change_club(&s_gs, 1); break;
+                        case SDLK_q: golf_change_club(&s_gs, 1); break;
+                        case SDLK_e: golf_change_club(&s_gs, -1); break;
                         case SDLK_MINUS: set_zoom_idx(s_zoom_idx - 1); break;
                         case SDLK_EQUALS: set_zoom_idx(s_zoom_idx + 1); break;
                         case SDLK_h: case SDLK_HOME: center_on_tee(); break;
@@ -393,8 +514,12 @@ int main(int argc, char *argv[]) {
                         case SDLK_k: if (s_gs.has_caddy_shack) { golf_click_caddy_shack(&s_gs); dispatch_audio_events(); } break;
                         case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5:
                         case SDLK_6: case SDLK_7: case SDLK_8: case SDLK_9:
-                            if (s_gs.hole_count > 1) { golf_select_hole(&s_gs, (int)(sym - SDLK_1)); center_on_tee(); }
-                            else if (sym <= SDLK_5) golf_set_shot_shape(&s_gs, (ShotShape)(sym - SDLK_1));
+                            if (s_gs.mode == MODE_BUILD && sym <= SDLK_5) {
+                                golf_set_build_category(&s_gs, (BuildCategory)(sym - SDLK_1));
+                            } else if (s_gs.hole_count > 1 && (int)(sym - SDLK_1) < s_gs.hole_count) {
+                                golf_select_hole(&s_gs, (int)(sym - SDLK_1));
+                                center_on_tee();
+                            }
                             break;
                         default: break;
                     }
@@ -404,6 +529,17 @@ int main(int argc, char *argv[]) {
                     s_mouse_moved = true;
                     s_rc.mouse_sx = ev.motion.x;
                     s_rc.mouse_sy = ev.motion.y;
+                    if (is_in_3d_view()) {
+                        if (s_lbutton_down) {
+                            links3d_handle_click(&s_rc, &s_gs, ev.motion.x, ev.motion.y, true, NULL);
+                        }
+                        if (s_rbutton_down && abs(ev.motion.x - s_prev_mx) > 0) {
+                            golf_adjust_aim(&s_gs, (ev.motion.x - s_prev_mx) / 3);
+                        }
+                        s_prev_mx = ev.motion.x;
+                        s_prev_my = ev.motion.y;
+                        break;
+                    }
                     if (s_rbutton_down) {
                         s_rc.camera_x += (float)(ev.motion.x - s_prev_mx);
                         s_rc.camera_y += (float)(ev.motion.y - s_prev_my);
@@ -412,7 +548,8 @@ int main(int argc, char *argv[]) {
                     s_prev_mx = ev.motion.x;
                     s_prev_my = ev.motion.y;
                     s_rc.mouse_valid = gpu_screen_to_grid(&s_rc, &s_gs, ev.motion.x, ev.motion.y, &s_rc.mouse_gx, &s_rc.mouse_gy);
-                    if (s_lbutton_down && s_gs.mode == MODE_BUILD && s_rc.mouse_valid && ev.motion.y < s_rc.height - 108) {
+                    if (s_lbutton_down && s_gs.mode == MODE_BUILD && !is_instant_action_tool(s_gs.current_tool) &&
+                        s_rc.mouse_valid && ev.motion.y < s_rc.height - 144) {
                         golf_build_apply_tool(&s_gs, s_rc.mouse_gx, s_rc.mouse_gy);
                         dispatch_audio_events();
                     }
@@ -422,13 +559,14 @@ int main(int argc, char *argv[]) {
                     s_mouse_moved = true;
                     int mx = ev.button.x, my = ev.button.y;
                     if (s_gs.mode == MODE_SPLASH) {
-                        int cw = 248, ch = 68, gap = 22, sx = s_rc.width / 2 - (cw * 3 + gap * 2) / 2, sy = s_rc.height - 148;
-                        for (int i = 0; i < 3; ++i) {
+                        int cw = 236, ch = 72, gap = 18, sx = s_rc.width / 2 - (cw * 4 + gap * 3) / 2, sy = s_rc.height - 152;
+                        for (int i = 0; i < 4; ++i) {
                             int bx = sx + i * (cw + gap);
                             if (mx >= bx && mx <= bx + cw && my >= sy && my <= sy + ch) {
-                                if (i == 0) { s_gs.setup_hole_count = 1; s_gs.mode = MODE_SETUP; }
+                                if (i == 0)      { s_gs.setup_hole_count = 0; s_gs.mode = MODE_SETUP; }
                                 else if (i == 1) { s_gs.setup_hole_count = 9; s_gs.mode = MODE_SETUP; }
-                                else { start_course(1, true); }
+                                else if (i == 2) { s_gs.setup_hole_count = 1; s_gs.mode = MODE_SETUP; }
+                                else             { start_course(1, true); }
                                 golf_audio_play_sfx(SFX_UI_CLICK);
                                 break;
                             }
@@ -439,8 +577,9 @@ int main(int argc, char *argv[]) {
                         int pw = 920, ph = 668, px = s_rc.width / 2 - pw / 2, py = s_rc.height / 2 - ph / 2;
                         if (py < 12) py = 12;
                         if (my >= py + 66 && my <= py + 104) {
-                            if (mx >= px + 240 && mx <= px + 440) s_gs.setup_hole_count = 1;
-                            else if (mx >= px + 456 && mx <= px + 696) s_gs.setup_hole_count = 9;
+                            if (mx >= px + 230 && mx <= px + 444)      s_gs.setup_hole_count = 0;
+                            else if (mx >= px + 454 && mx <= px + 638) s_gs.setup_hole_count = 1;
+                            else if (mx >= px + 648 && mx <= px + 884) s_gs.setup_hole_count = 9;
                         }
                         for (int i = 0; i < 4; ++i) {
                             int ry = py + 132 + i * 48;
@@ -472,7 +611,7 @@ int main(int argc, char *argv[]) {
                             } else if (mx >= px + 394 && mx <= px + 578 && golf_save_exists(DEFAULT_SAVE_PATH)) {
                                 do_load_course();
                             } else if (mx >= px + 594 && mx <= px + 884) {
-                                start_course(s_gs.setup_hole_count == 9 ? 9 : 1, false);
+                                start_course(s_gs.setup_hole_count, false);
                             }
                         }
                         golf_audio_play_sfx(SFX_UI_CLICK);
@@ -483,7 +622,14 @@ int main(int argc, char *argv[]) {
                         s_rbutton_down = true; s_rmb_x = mx; s_rmb_y = my; s_prev_mx = mx; s_prev_my = my;
                     } else if (ev.button.button == SDL_BUTTON_LEFT) {
                         s_lbutton_down = true;
-                        if (!handle_hud_click(mx, my)) {
+                        if (is_in_3d_view()) {
+                            bool switched_iso = false;
+                            links3d_handle_click(&s_rc, &s_gs, mx, my, false, &switched_iso);
+                            if (switched_iso) center_on_tee();
+                            dispatch_audio_events();
+                            break;
+                        }
+                        if (!handle_overview_hud_click(mx, my)) {
                             if (s_gs.mode == MODE_BUILD) {
                                 int32_t gx = 0, gy = 0;
                                 if (gpu_screen_to_grid(&s_rc, &s_gs, mx, my, &gx, &gy)) {
@@ -499,11 +645,10 @@ int main(int argc, char *argv[]) {
                                 } else if (s_gs.ball.state == BALL_IDLE && s_gs.swing.state == SWING_STATE_READY) {
                                     fixed fx = 0, fy = 0;
                                     if (gpu_screen_to_world_fixed(&s_rc, &s_gs, mx, my, &fx, &fy)) {
-                                        s_gs.shooting_mode = true;
-                                        s_gs.aim_planted = true;
-                                        s_free_cam = false;
                                         golf_set_aim_target(&s_gs, fx, fy);
-                                        golf_audio_play_sfx(SFX_UI_CLICK);
+                                        golf_enter_links_3d_play(&s_gs);
+                                        s_free_cam = false;
+                                        dispatch_audio_events();
                                     }
                                 } else {
                                     do_play_action();
@@ -516,7 +661,7 @@ int main(int argc, char *argv[]) {
                 case SDL_MOUSEBUTTONUP:
                     if (ev.button.button == SDL_BUTTON_RIGHT) {
                         s_rbutton_down = false;
-                        if (s_gs.mode == MODE_PLAY && s_gs.shooting_mode &&
+                        if (!is_in_3d_view() && s_gs.mode == MODE_PLAY && s_gs.shooting_mode &&
                             abs(ev.button.x - s_rmb_x) < 5 && abs(ev.button.y - s_rmb_y) < 5) {
                             s_gs.shooting_mode = false; s_gs.aim_planted = false; s_free_cam = true;
                         }
@@ -534,8 +679,7 @@ int main(int argc, char *argv[]) {
         if (dt < 0.001f) dt = 0.001f;
         if (dt > 0.05f) dt = 0.05f;
 
-        /* Smooth GPU zoom interpolation anchored at screen center */
-        if (fabsf(s_rc.zoom - s_zoom_target) > 0.001f) {
+        if (!is_in_3d_view() && fabsf(s_rc.zoom - s_zoom_target) > 0.001f) {
             float old_z = s_rc.zoom;
             float new_z = old_z + (s_zoom_target - old_z) * (1.0f - expf(-10.0f * dt));
             float cx = (float)s_rc.width * 0.5f, cy = (float)s_rc.height * 0.5f;
@@ -557,60 +701,71 @@ int main(int argc, char *argv[]) {
                                           golf_get_water_proximity(&s_gs, ear_x, ear_y),
                                           golf_get_clubhouse_proximity(&s_gs, ear_x, ear_y));
 
-            /* Nice slow velvety edge scrolling + WASD + analog pan */
-            bool in_action = (s_gs.ball.state == BALL_IN_FLIGHT || s_gs.ball.state == BALL_ROLLING ||
-                              s_gs.golfer.state == GOLFER_STATE_WALKING || s_gs.swing.state != SWING_STATE_READY);
-            float tvx = 0.0f, tvy = 0.0f;
-            const int EDGE_PX = 48;
-            if (!s_is_handheld && !in_action && s_mouse_moved && !s_rbutton_down &&
-                (SDL_GetWindowFlags(window) & (SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_INPUT_FOCUS))) {
-                int mx = 0, my = 0;
-                SDL_GetMouseState(&mx, &my);
-                if (mx >= 0 && mx < s_rc.width && my >= 0 && my < s_rc.height) {
-                    if (mx < EDGE_PX) {
-                        float t = (float)(EDGE_PX - mx) / (float)EDGE_PX;
-                        tvx += 90.0f + 370.0f * t * t;
-                    } else if (mx > s_rc.width - 1 - EDGE_PX) {
-                        float t = (float)(mx - (s_rc.width - 1 - EDGE_PX)) / (float)EDGE_PX;
-                        tvx -= 90.0f + 370.0f * t * t;
-                    }
-                    if (my < EDGE_PX) {
-                        float t = (float)(EDGE_PX - my) / (float)EDGE_PX;
-                        tvy += 90.0f + 370.0f * t * t;
-                    } else if (my > s_rc.height - 1 - EDGE_PX) {
-                        float t = (float)(my - (s_rc.height - 1 - EDGE_PX)) / (float)EDGE_PX;
-                        tvy -= 90.0f + 370.0f * t * t;
+            if (is_in_3d_view()) {
+                /* Analog stick aim & power adjustment in 3D Links/PGA View */
+                static float s_stick_acc = 0.0f;
+                s_stick_acc += dt;
+                if (s_stick_acc >= 0.05f) {
+                    s_stick_acc = 0.0f;
+                    if (abs(s_lx) > 9000) golf_adjust_aim(&s_gs, (s_lx > 0) ? 2 : -2);
+                    if (abs(s_ly) > 9000) golf_set_target_power_pct(&s_gs, s_gs.target_power_pct + ((s_ly < 0) ? 2 : -2));
+                }
+            } else {
+                /* Velvety slow SimGolf edge scrolling + WASD + analog pan in Isometric Overview */
+                bool in_action = (s_gs.ball.state == BALL_IN_FLIGHT || s_gs.ball.state == BALL_ROLLING ||
+                                  s_gs.golfer.state == GOLFER_STATE_WALKING || s_gs.swing.state != SWING_STATE_READY);
+                float tvx = 0.0f, tvy = 0.0f;
+                const int EDGE_PX = 48;
+                if (!s_is_handheld && !in_action && s_mouse_moved && !s_rbutton_down &&
+                    (SDL_GetWindowFlags(window) & (SDL_WINDOW_MOUSE_FOCUS | SDL_WINDOW_INPUT_FOCUS))) {
+                    int mx = 0, my = 0;
+                    SDL_GetMouseState(&mx, &my);
+                    if (mx >= 0 && mx < s_rc.width && my >= 0 && my < s_rc.height) {
+                        if (mx < EDGE_PX) {
+                            float t = (float)(EDGE_PX - mx) / (float)EDGE_PX;
+                            tvx += 90.0f + 370.0f * t * t;
+                        } else if (mx > s_rc.width - 1 - EDGE_PX) {
+                            float t = (float)(mx - (s_rc.width - 1 - EDGE_PX)) / (float)EDGE_PX;
+                            tvx -= 90.0f + 370.0f * t * t;
+                        }
+                        if (my < EDGE_PX) {
+                            float t = (float)(EDGE_PX - my) / (float)EDGE_PX;
+                            tvy += 90.0f + 370.0f * t * t;
+                        } else if (my > s_rc.height - 1 - EDGE_PX) {
+                            float t = (float)(my - (s_rc.height - 1 - EDGE_PX)) / (float)EDGE_PX;
+                            tvy -= 90.0f + 370.0f * t * t;
+                        }
                     }
                 }
-            }
-            if (!s_is_handheld) {
-                const Uint8 *k = SDL_GetKeyboardState(NULL);
-                if (k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT])  tvx += 420.0f;
-                if (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) tvx -= 420.0f;
-                if (k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP])    tvy += 420.0f;
-                if (k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN])  tvy -= 420.0f;
-            }
-            if (abs(s_lx) > 7000) tvx -= ((float)s_lx / 32768.0f) * 380.0f;
-            if (abs(s_ly) > 7000) tvy -= ((float)s_ly / 32768.0f) * 380.0f;
+                if (!s_is_handheld) {
+                    const Uint8 *k = SDL_GetKeyboardState(NULL);
+                    if (k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT])  tvx += 420.0f;
+                    if (k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT]) tvx -= 420.0f;
+                    if (k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP])    tvy += 420.0f;
+                    if (k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN])  tvy -= 420.0f;
+                }
+                if (abs(s_lx) > 7000) tvx -= ((float)s_lx / 32768.0f) * 380.0f;
+                if (abs(s_ly) > 7000) tvy -= ((float)s_ly / 32768.0f) * 380.0f;
 
-            if (fabsf(tvx) > 1.0f || fabsf(tvy) > 1.0f) s_free_cam = true;
-            float rate = (fabsf(tvx) > fabsf(s_cam_vx) || fabsf(tvy) > fabsf(s_cam_vy)) ? 7.5f : 9.0f;
-            float k_lerp = 1.0f - expf(-rate * dt);
-            s_cam_vx += (tvx - s_cam_vx) * k_lerp;
-            s_cam_vy += (tvy - s_cam_vy) * k_lerp;
-            if (in_action) {
-                float tx, ty;
-                fixed fx = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.x : s_gs.ball.x;
-                fixed fy = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.y : s_gs.ball.y;
-                fixed fz = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.current_z : s_gs.ball.ground_z;
-                float orig_x = s_rc.camera_x, orig_y = s_rc.camera_y;
-                s_rc.camera_x = 0; s_rc.camera_y = 0;
-                gpu_world_to_screen_fixed(&s_rc, fx, fy, fz, &tx, &ty);
-                s_rc.camera_x = orig_x + (((float)s_rc.width * 0.5f - tx) - orig_x) * (1.0f - expf(-8.0f * dt));
-                s_rc.camera_y = orig_y + (((float)s_rc.height * 0.5f - ty) - orig_y) * (1.0f - expf(-8.0f * dt));
-            } else if (fabsf(s_cam_vx) > 0.5f || fabsf(s_cam_vy) > 0.5f) {
-                s_rc.camera_x += s_cam_vx * dt;
-                s_rc.camera_y += s_cam_vy * dt;
+                if (fabsf(tvx) > 1.0f || fabsf(tvy) > 1.0f) s_free_cam = true;
+                float rate = (fabsf(tvx) > fabsf(s_cam_vx) || fabsf(tvy) > fabsf(s_cam_vy)) ? 7.5f : 9.0f;
+                float k_lerp = 1.0f - expf(-rate * dt);
+                s_cam_vx += (tvx - s_cam_vx) * k_lerp;
+                s_cam_vy += (tvy - s_cam_vy) * k_lerp;
+                if (in_action) {
+                    float tx, ty;
+                    fixed fx = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.x : s_gs.ball.x;
+                    fixed fy = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.y : s_gs.ball.y;
+                    fixed fz = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.current_z : s_gs.ball.ground_z;
+                    float orig_x = s_rc.camera_x, orig_y = s_rc.camera_y;
+                    s_rc.camera_x = 0; s_rc.camera_y = 0;
+                    gpu_world_to_screen_fixed(&s_rc, fx, fy, fz, &tx, &ty);
+                    s_rc.camera_x = orig_x + (((float)s_rc.width * 0.5f - tx) - orig_x) * (1.0f - expf(-8.0f * dt));
+                    s_rc.camera_y = orig_y + (((float)s_rc.height * 0.5f - ty) - orig_y) * (1.0f - expf(-8.0f * dt));
+                } else if (fabsf(s_cam_vx) > 0.5f || fabsf(s_cam_vy) > 0.5f) {
+                    s_rc.camera_x += s_cam_vx * dt;
+                    s_rc.camera_y += s_cam_vy * dt;
+                }
             }
         }
 

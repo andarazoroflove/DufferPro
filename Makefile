@@ -4,8 +4,8 @@
 CC = gcc
 CFLAGS ?= -std=c99 -Wall -Wextra -O2
 
-SRCS = src/golf_core.c src/golf_save.c src/sim_sprites.c src/ui_font.c src/gpu_render.c src/golf_audio.c src/main.c
-OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/golf_audio.o src/main.o
+SRCS = src/golf_core.c src/golf_save.c src/sim_sprites.c src/ui_font.c src/gpu_render.c src/links3d_render.c src/golf_audio.c src/main.c
+OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/links3d_render.o src/golf_audio.o src/main.o
 
 ifeq ($(OS),Windows_NT)
     TARGET = build/duffer.exe

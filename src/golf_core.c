@@ -185,6 +185,61 @@ void golf_mark_all_chunks_dirty(GolfState *gs) {
     }
 }
 
+fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy) {
+    int32_t gw = active_gw(gs);
+    int32_t gh = active_gh(gs);
+    if (wx < 0.0f) wx = 0.0f;
+    if (wy < 0.0f) wy = 0.0f;
+    if (wx > (float)(gw - 1)) wx = (float)(gw - 1);
+    if (wy > (float)(gh - 1)) wy = (float)(gh - 1);
+
+    float sx = wx - 0.5f;
+    float sy = wy - 0.5f;
+    if (sx < 0.0f) sx = 0.0f;
+    if (sy < 0.0f) sy = 0.0f;
+    int32_t x0 = (int32_t)sx;
+    int32_t y0 = (int32_t)sy;
+    int32_t x1 = (x0 + 1 < gw) ? (x0 + 1) : x0;
+    int32_t y1 = (y0 + 1 < gh) ? (y0 + 1) : y0;
+    float fx = sx - (float)x0;
+    float fy = sy - (float)y0;
+    /* Smoothstep Hermite curve so golf hills roll organically without faceted creases */
+    fx = fx * fx * (3.0f - 2.0f * fx);
+    fy = fy * fy * (3.0f - 2.0f * fy);
+
+    float h00 = (float)gs->grid[x0][y0].elevation;
+    float h10 = (float)gs->grid[x1][y0].elevation;
+    float h01 = (float)gs->grid[x0][y1].elevation;
+    float h11 = (float)gs->grid[x1][y1].elevation;
+    if (gs->grid[x0][y0].surface == SURF_SAND)  h00 -= 0.28f;
+    if (gs->grid[x1][y0].surface == SURF_SAND)  h10 -= 0.28f;
+    if (gs->grid[x0][y1].surface == SURF_SAND)  h01 -= 0.28f;
+    if (gs->grid[x1][y1].surface == SURF_SAND)  h11 -= 0.28f;
+    if (gs->grid[x0][y0].surface == SURF_WATER) h00 = -0.35f;
+    if (gs->grid[x1][y0].surface == SURF_WATER) h10 = -0.35f;
+    if (gs->grid[x0][y1].surface == SURF_WATER) h01 = -0.35f;
+    if (gs->grid[x1][y1].surface == SURF_WATER) h11 = -0.35f;
+
+    float h0 = h00 + (h10 - h00) * fx;
+    float h1 = h01 + (h11 - h01) * fx;
+    float h  = (h0 + (h1 - h0) * fy) * (float)HEIGHT_STEP_PX;
+    return (fixed)(h * (float)FIXED_ONE);
+}
+
+int32_t golf_get_lie_quality_pct(SurfaceType surf) {
+    switch (surf) {
+        case SURF_TEE:      return 100;
+        case SURF_GREEN:    return 100;
+        case SURF_FAIRWAY:  return 98;
+        case SURF_CARTPATH: return 92;
+        case SURF_BRIDGE:   return 92;
+        case SURF_ROUGH:    return 80;
+        case SURF_SAND:     return 60;
+        case SURF_WATER:    return 30;
+        default:            return 85;
+    }
+}
+
 /* Elevation height step query */
 fixed golf_get_ground_z_fixed(const GolfState *gs, fixed fx, fixed fy) {
     int32_t gw = active_gw(gs);
@@ -313,10 +368,13 @@ void golf_recalc_course_rating(GolfState *gs) {
     int32_t water_tiles = 0;
     int32_t sand_tiles = 0;
     int32_t fairway_tiles = 0;
+    int32_t bridge_tiles = 0;
     int32_t tree_count = 0;
     int32_t fountain_count = 0;
     int32_t snack_count = 0;
     int32_t landmark_count = 0;
+    int32_t resort_count = 0;
+    int32_t weed_cnt = 0;
     int32_t elevation_diversity = 0;
     uint8_t elev_seen[MAX_ELEVATION_TIER + 1] = {0};
     
@@ -332,24 +390,34 @@ void golf_recalc_course_rating(GolfState *gs) {
             if (s == SURF_WATER) water_tiles++;
             if (s == SURF_SAND) sand_tiles++;
             if (s == SURF_FAIRWAY) fairway_tiles++;
+            if (s == SURF_BRIDGE) bridge_tiles++;
             
-            if (f == FEAT_PINE || f == FEAT_OAK || f == FEAT_PALM || f == FEAT_FLOWERING || f == FEAT_JOSHUA_TREE) {
+            if (f == FEAT_WEEDS) {
+                weed_cnt++;
+            } else if (f == FEAT_PINE || f == FEAT_OAK || f == FEAT_PALM || f == FEAT_FLOWERING ||
+                       f == FEAT_JOSHUA_TREE || f == FEAT_DESERT_PALM || f == FEAT_AUTUMN_TREE || f == FEAT_DEAD_TREE) {
                 scenery_score += 2;
                 tree_count++;
-            } else if (f == FEAT_FLOWERS || f == FEAT_BUSH) {
+            } else if (f == FEAT_FLOWERS || f == FEAT_BUSH || f == FEAT_DESERT_BUSH || f == FEAT_THORN_BUSH) {
                 scenery_score += 3;
-            } else if (f == FEAT_BENCH || f == FEAT_CART) {
+            } else if (f == FEAT_BENCH || f == FEAT_CART || f == FEAT_BALL_WASHER) {
                 scenery_score += 4;
             } else if (f == FEAT_FOUNTAIN) {
                 scenery_score += 8;
                 fountain_count++;
-            } else if (f == FEAT_SNACK_SHACK || f == FEAT_CADDY_SHACK) {
+            } else if (f == FEAT_SNACK_SHACK || f == FEAT_CADDY_SHACK || f == FEAT_POOL_CABANA) {
                 scenery_score += 10;
                 snack_count++;
-            } else if (f == FEAT_LIGHTHOUSE || f == FEAT_TV_TOWER || f == FEAT_FESTIVAL_TENT) {
-                scenery_score += 12;
+            } else if (f == FEAT_PRO_SHOP || f == FEAT_DRIVING_RANGE || f == FEAT_RESORT_HOTEL ||
+                       f == FEAT_TENNIS_COURT || f == FEAT_MARINA || f == FEAT_HELIPAD || f == FEAT_GRANDSTAND) {
+                scenery_score += 14;
+                resort_count++;
+            } else if (f == FEAT_LIGHTHOUSE || f == FEAT_TV_TOWER || f == FEAT_FESTIVAL_TENT ||
+                       f == FEAT_WINDMILL || f == FEAT_GAZEBO || f == FEAT_CHAMP_STATUE ||
+                       f == FEAT_CHAPEL || f == FEAT_STONEHENGE || f == FEAT_COVERED_BRIDGE || f == FEAT_CLOCK_TOWER) {
+                scenery_score += 14;
                 landmark_count++;
-            } else if (f == FEAT_ROCK) {
+            } else if (f == FEAT_ROCK || f == FEAT_DESERT_ROCK || f == FEAT_TOMBSTONE) {
                 scenery_score += 1;
             }
         }
@@ -360,7 +428,7 @@ void golf_recalc_course_rating(GolfState *gs) {
     }
     
     int32_t rating = 25; /* Baseline */
-    if (gs->has_clubhouse) rating += 25;
+    if (gs->has_clubhouse) rating += 22;
     if (gs->has_tee && gs->has_pin) rating += 10;
     
     rating += (scenery_score > 36) ? 36 : scenery_score;
@@ -368,14 +436,30 @@ void golf_recalc_course_rating(GolfState *gs) {
     if (water_tiles > 20) rating += 10;
     if (sand_tiles >= 8) rating += 10;
     if (fairway_tiles > 60) rating += 15;
+    rating += resort_count * 4 + landmark_count * 3 - weed_cnt * 3;
     
-    /* Normalize to 0..100 (maps to 0..5 stars) */
     if (rating > 100) rating = 100;
     if (rating < 10) rating = 10;
     gs->fun_rating = rating;
 
+#if !defined(GBA_BUILD)
+    gs->weed_count = weed_cnt;
+    int32_t r_len = 42 + (gs->hole_yards > 140 ? (gs->hole_yards / 10) : 12) + (gs->hole_count > 1 ? gs->hole_count * 2 : 0) + resort_count * 4;
+    int32_t r_acc = 38 + (sand_tiles > 30 ? 24 : sand_tiles * 3 / 4) + (tree_count > 60 ? 22 : tree_count / 3) + (water_tiles > 30 ? 14 : water_tiles / 3);
+    int32_t r_img = 34 + elevation_diversity + bridge_tiles * 4 + landmark_count * 8 + (gs->hole_count > 1 ? 14 : 4);
+    int32_t r_scn = 36 + (scenery_score > 48 ? 38 : scenery_score * 3 / 4) + fountain_count * 5 + landmark_count * 5 + resort_count * 4 - weed_cnt * 5;
+    if (r_len > 100) r_len = 100; if (r_len < 15) r_len = 15;
+    if (r_acc > 100) r_acc = 100; if (r_acc < 15) r_acc = 15;
+    if (r_img > 100) r_img = 100; if (r_img < 15) r_img = 15;
+    if (r_scn > 100) r_scn = 100; if (r_scn < 10) r_scn = 10;
+    gs->rating_length      = r_len;
+    gs->rating_accuracy    = r_acc;
+    gs->rating_imagination = r_img;
+    gs->rating_scenery     = r_scn;
+#endif
+
     /* SimGolf Guest Happiness Rating (0..100) */
-    int32_t happy = 52 + (fountain_count * 6) + (snack_count * 8) + (landmark_count * 5);
+    int32_t happy = 52 + (fountain_count * 5) + (snack_count * 7) + (landmark_count * 4) + (resort_count * 5) - (weed_cnt * 4);
     if (gs->has_clubhouse) happy += 12;
     happy += (scenery_score > 20) ? 10 : (scenery_score / 2);
     int32_t rival_sum = 0, rival_cnt = 0;
@@ -503,7 +587,7 @@ void golf_generate_terrain_scaled(GolfState *gs, uint32_t seed, int trees, int b
             gs->grid[x][y].surface = surf;
             gs->grid[x][y].feature = FEAT_NONE;
             gs->grid[x][y].autotile_mask = 0;
-            gs->grid[x][y].variant = (uint8_t)(core_rand() % 8);
+            gs->grid[x][y].variant = (uint8_t)(core_rand() % 32);
         }
     }
     
@@ -633,7 +717,7 @@ static void init_caddy_shack_crew(GolfState *gs) {
     };
     gs->gumball_knocked = false;
     gs->gumball_knock_timer = 0;
-    gs->shack_fight_cooldown = 160 + (int32_t)(core_rand() % 220);
+    gs->shack_fight_cooldown = 1800 + (int32_t)(core_rand() % 1800); /* 30..60s spaced background fights */
     gs->shack_quote_idx = 0;
     gs->shack_quote_timer = 0;
     gs->shack_quote_text[0] = '\0';
@@ -1134,7 +1218,7 @@ void golf_place_default_routing(GolfState *gs) {
     gs->bev_cart.state = BEV_STATE_DRIVING;
     gs->bev_cart.facing_angle = 192;
     gs->bev_cart.speed = 2200; /* gentle cart cruising speed */
-    gs->bev_cart.whistle_timer = 200 + (core_rand() % 250);
+    gs->bev_cart.whistle_timer = 2200 + (core_rand() % 1800); /* 36..66s spaced background call */
     gs->bev_cart.speech_timer = 0;
     gs->bev_cart.wait_timer = 0;
     
@@ -1142,7 +1226,7 @@ void golf_place_default_routing(GolfState *gs) {
     gs->gopher.state = GOPHER_STATE_HIDDEN;
     gs->gopher.timer = 0;
     gs->gopher.anim_frame = 0;
-    gs->gopher.pop_cooldown = 2400 + (core_rand() % 1200); /* Rare random pop-up (40-60s) */
+    gs->gopher.pop_cooldown = 5400 + (core_rand() % 3600); /* Rare random pop-up (90-150s) */
     gs->gopher.visible = false;
     gs->gopher.hole_count = 0;
     
@@ -1177,6 +1261,18 @@ void golf_place_default_routing(GolfState *gs) {
     place_course_landmarks(gs);
     init_rivals(gs);
 
+#if !defined(GBA_BUILD)
+    memset(gs->guests, 0, sizeof(gs->guests));
+    memset(gs->staff, 0, sizeof(gs->staff));
+    memset(gs->cash_floats, 0, sizeof(gs->cash_floats));
+    gs->greenskeeper_count = 0;
+    gs->marshal_count = 0;
+    golf_hire_staff(gs, 0);
+    gs->club_funds += 400;
+    gs->audio_event = AUDIO_EVT_NONE;
+    gs->green_fee = 60;
+    gs->guest_spawn_timer = 45;
+#endif
     golf_update_autotile_masks(gs);
     golf_mark_all_chunks_dirty(gs);
     golf_recalc_hole_stats(gs);
@@ -1438,6 +1534,18 @@ void golf_generate_hole_keep_theme(GolfState *gs, uint32_t seed) {
     gs->initial_ch_gy = gs->clubhouse_gy;
     gs->initial_has_ch = gs->has_clubhouse;
     
+#if !defined(GBA_BUILD)
+    memset(gs->guests, 0, sizeof(gs->guests));
+    memset(gs->staff, 0, sizeof(gs->staff));
+    memset(gs->cash_floats, 0, sizeof(gs->cash_floats));
+    gs->greenskeeper_count = 0;
+    gs->marshal_count = 0;
+    golf_hire_staff(gs, 0);
+    gs->club_funds += 400;
+    gs->audio_event = AUDIO_EVT_NONE;
+    gs->green_fee = 60;
+    gs->guest_spawn_timer = 45;
+#endif
     golf_update_autotile_masks(gs);
     golf_mark_all_chunks_dirty(gs);
     golf_recalc_hole_stats(gs);
@@ -1552,10 +1660,27 @@ void golf_init(GolfState *gs) {
     gs->aim_planted = false;
     gs->shooting_mode = false;
     gs->brush_size = 1;
-    gs->club_funds = 99300; /* Classic SimGolf starting treasury */
+    gs->club_funds = 100000; /* Classic Sid Meier's SimGolf $100,000 starting treasury */
     gs->tournament_purse = 60000;
     gs->sim_speed = 1;
     gs->shot_shape = SHOT_NORMAL;
+    gs->play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    gs->target_power_pct = 100;
+    gs->shot_spin = 0;
+    gs->lie_quality_pct = 100;
+    gs->is_career_mode = false;
+#if !defined(GBA_BUILD)
+    gs->green_fee = 65;
+    gs->monthly_upkeep = 420;
+    gs->skill_power = 3;
+    gs->skill_accuracy = 3;
+    gs->skill_imagination = 3;
+    gs->skill_putting = 3;
+    gs->skill_points = 2; /* Start with 2 SimGolf skill points ready to allocate! */
+    gs->weed_spawn_timer = 900;
+    gs->upkeep_timer = 1800;
+    gs->guest_spawn_timer = 90;
+#endif
     gs->golfer_mood = 68;
     gs->golfer_speech[0] = '\0';
     gs->golfer_speech_timer = 0;
@@ -1743,9 +1868,30 @@ void golf_set_mode(GolfState *gs, GameMode mode) {
 void golf_set_tool(GolfState *gs, BuildTool tool) {
     if (tool < TOOL_COUNT) {
         gs->current_tool = tool;
-        if (tool <= TOOL_BULLDOZE) gs->build_category = BUILD_CAT_TERRAIN;
-        else if (tool <= TOOL_CART) gs->build_category = BUILD_CAT_COURSE;
-        else gs->build_category = BUILD_CAT_SCENERY;
+        if (tool <= TOOL_BULLDOZE) {
+            gs->build_category = BUILD_CAT_TERRAIN;
+        } else if (tool == TOOL_TEE || tool == TOOL_PIN || tool == TOOL_BRIDGE ||
+                   tool == TOOL_COVERED_BRIDGE || tool == TOOL_BENCH ||
+                   tool == TOOL_BALL_WASHER || tool == TOOL_CART ||
+                   tool == TOOL_AUTO_NEXT_HOLE) {
+            gs->build_category = BUILD_CAT_COURSE;
+        } else if (tool == TOOL_CLUBHOUSE || tool == TOOL_PRO_SHOP ||
+                   tool == TOOL_DRIVING_RANGE || tool == TOOL_SNACK_SHACK ||
+                   tool == TOOL_RESORT_HOTEL || tool == TOOL_TENNIS_COURT ||
+                   tool == TOOL_MARINA || tool == TOOL_POOL_CABANA ||
+                   tool == TOOL_GRANDSTAND || tool == TOOL_HELIPAD ||
+                   tool == TOOL_CADDY_SHACK) {
+            gs->build_category = BUILD_CAT_RESORT;
+        } else if (tool == TOOL_WINDMILL || tool == TOOL_CHAPEL ||
+                   tool == TOOL_GAZEBO || tool == TOOL_STONEHENGE ||
+                   tool == TOOL_CHAMP_STATUE || tool == TOOL_LIGHTHOUSE ||
+                   tool == TOOL_CLOCK_TOWER || tool == TOOL_TV_TOWER ||
+                   tool == TOOL_HIRE_GREENSKEEPER || tool == TOOL_HIRE_MARSHAL ||
+                   tool == TOOL_HIRE_BEV_CART) {
+            gs->build_category = BUILD_CAT_LANDMARKS;
+        } else {
+            gs->build_category = BUILD_CAT_SCENERY;
+        }
     }
 }
 
@@ -1754,7 +1900,9 @@ void golf_set_build_category(GolfState *gs, BuildCategory cat) {
         gs->build_category = cat;
         if (cat == BUILD_CAT_TERRAIN) gs->current_tool = TOOL_FAIRWAY;
         else if (cat == BUILD_CAT_COURSE) gs->current_tool = TOOL_TEE;
-        else if (cat == BUILD_CAT_SCENERY) gs->current_tool = TOOL_PINE;
+        else if (cat == BUILD_CAT_SCENERY) gs->current_tool = TOOL_LANDSCAPE_MIX;
+        else if (cat == BUILD_CAT_RESORT) gs->current_tool = TOOL_CLUBHOUSE;
+        else if (cat == BUILD_CAT_LANDMARKS) gs->current_tool = TOOL_WINDMILL;
     }
 }
 
@@ -1848,21 +1996,21 @@ bool golf_lower_terrain(GolfState *gs, int32_t gx, int32_t gy, int32_t brush_siz
 }
 
 static uint8_t pick_harmonious_variant(const GolfState *gs, int32_t gx, int32_t gy) {
-    uint8_t used = 0;
+    uint32_t used = 0;
     int32_t gw = active_gw(gs);
     int32_t gh = active_gh(gs);
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
             if (dx == 0 && dy == 0) continue;
             int nx = gx + dx, ny = gy + dy;
             if (nx >= 0 && nx < gw && ny >= 0 && ny < gh && gs->grid[nx][ny].feature != FEAT_NONE) {
-                used |= (uint8_t)(1u << (gs->grid[nx][ny].variant & 7));
+                used |= (1u << (gs->grid[nx][ny].variant & 31u));
             }
         }
     }
-    uint8_t start = (uint8_t)(core_rand() & 7);
-    for (uint8_t i = 0; i < 8; ++i) {
-        uint8_t cand = (uint8_t)((start + i) & 7);
+    uint8_t start = (uint8_t)(core_rand() & 31u);
+    for (uint8_t i = 0; i < 32; ++i) {
+        uint8_t cand = (uint8_t)((start + i) & 31u);
         if ((used & (1u << cand)) == 0) return cand;
     }
     return start;
@@ -1979,11 +2127,16 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
             gs->tee_gx = gx;
             gs->tee_gy = gy;
             gs->has_tee = true;
+            if (gs->hole_count >= 1 && gs->current_hole >= 0 && gs->current_hole < gs->hole_count) {
+                gs->holes[gs->current_hole].tee_gx = gx;
+                gs->holes[gs->current_hole].tee_gy = gy;
+                gs->holes[gs->current_hole].active = true;
+            }
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     int tx = gx + dx;
                     int ty = gy + dy;
-                    if (tx >= 0 && tx < GRID_W && ty >= 0 && ty < GRID_H) {
+                    if (tx >= 0 && tx < gw && ty >= 0 && ty < gh) {
                         if (gs->grid[tx][ty].elevation == 0) gs->grid[tx][ty].elevation = ELEV_LOWLAND;
                         gs->grid[tx][ty].surface = SURF_TEE;
                         gs->grid[tx][ty].feature = FEAT_NONE;
@@ -1991,8 +2144,13 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
                 }
             }
             golf_recalc_hole_stats(gs);
+            if (gs->hole_count >= 1 && gs->current_hole >= 0 && gs->current_hole < gs->hole_count) {
+                gs->holes[gs->current_hole].par = gs->par;
+                gs->holes[gs->current_hole].yards = gs->hole_yards;
+            }
             golf_reset_ball_to_tee(gs);
             gs->audio_event = AUDIO_EVT_BUILD_PLACE;
+            set_banner(gs, "TEE BOX PLACED! CLICK 'PLAY HOLE (3D)' TO TEE OFF", 120);
             modified = true;
             break;
         }
@@ -2001,11 +2159,16 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
             gs->pin_gx = gx;
             gs->pin_gy = gy;
             gs->has_pin = true;
+            if (gs->hole_count >= 1 && gs->current_hole >= 0 && gs->current_hole < gs->hole_count) {
+                gs->holes[gs->current_hole].pin_gx = gx;
+                gs->holes[gs->current_hole].pin_gy = gy;
+                gs->holes[gs->current_hole].active = true;
+            }
             for (int dy = -2; dy <= 2; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
                     int tx = gx + dx;
                     int ty = gy + dy;
-                    if (tx >= 0 && tx < GRID_W && ty >= 0 && ty < GRID_H) {
+                    if (tx >= 0 && tx < gw && ty >= 0 && ty < gh) {
                         if (gs->grid[tx][ty].elevation == 0) gs->grid[tx][ty].elevation = ELEV_VALLEY;
                         gs->grid[tx][ty].surface = SURF_GREEN;
                         gs->grid[tx][ty].feature = FEAT_NONE;
@@ -2013,10 +2176,23 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
                 }
             }
             golf_recalc_hole_stats(gs);
+            if (gs->hole_count >= 1 && gs->current_hole >= 0 && gs->current_hole < gs->hole_count) {
+                gs->holes[gs->current_hole].par = gs->par;
+                gs->holes[gs->current_hole].yards = gs->hole_yards;
+            }
             gs->audio_event = AUDIO_EVT_BUILD_PLACE;
             modified = true;
             break;
         }
+
+        case TOOL_HIRE_GREENSKEEPER:
+            return golf_hire_staff(gs, 0);
+        case TOOL_HIRE_MARSHAL:
+            return golf_hire_staff(gs, 1);
+        case TOOL_HIRE_BEV_CART:
+            return golf_hire_staff(gs, 2);
+        case TOOL_AUTO_NEXT_HOLE:
+            return golf_auto_route_next_hole(gs);
         
         case TOOL_PINE:
         case TOOL_OAK:
@@ -2040,7 +2216,23 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
         case TOOL_DEAD_TREE:
         case TOOL_AUTUMN_TREE:
         case TOOL_TOMBSTONE:
-        case TOOL_THORN_BUSH: {
+        case TOOL_THORN_BUSH:
+        case TOOL_PRO_SHOP:
+        case TOOL_DRIVING_RANGE:
+        case TOOL_RESORT_HOTEL:
+        case TOOL_TENNIS_COURT:
+        case TOOL_MARINA:
+        case TOOL_POOL_CABANA:
+        case TOOL_WINDMILL:
+        case TOOL_GAZEBO:
+        case TOOL_CHAMP_STATUE:
+        case TOOL_CHAPEL:
+        case TOOL_STONEHENGE:
+        case TOOL_COVERED_BRIDGE:
+        case TOOL_CLOCK_TOWER:
+        case TOOL_HELIPAD:
+        case TOOL_GRANDSTAND:
+        case TOOL_BALL_WASHER: {
             FeatureType ft = FEAT_PINE;
             if (gs->current_tool == TOOL_OAK) ft = FEAT_OAK;
             else if (gs->current_tool == TOOL_PALM) ft = FEAT_PALM;
@@ -2064,8 +2256,30 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
             else if (gs->current_tool == TOOL_AUTUMN_TREE) ft = FEAT_AUTUMN_TREE;
             else if (gs->current_tool == TOOL_TOMBSTONE) ft = FEAT_TOMBSTONE;
             else if (gs->current_tool == TOOL_THORN_BUSH) ft = FEAT_THORN_BUSH;
-            
-            if (gs->grid[gx][gy].surface != SURF_WATER && gs->grid[gx][gy].surface != SURF_TEE && gs->grid[gx][gy].surface != SURF_GREEN) {
+            else if (gs->current_tool == TOOL_PRO_SHOP) ft = FEAT_PRO_SHOP;
+            else if (gs->current_tool == TOOL_DRIVING_RANGE) ft = FEAT_DRIVING_RANGE;
+            else if (gs->current_tool == TOOL_RESORT_HOTEL) ft = FEAT_RESORT_HOTEL;
+            else if (gs->current_tool == TOOL_TENNIS_COURT) ft = FEAT_TENNIS_COURT;
+            else if (gs->current_tool == TOOL_MARINA) ft = FEAT_MARINA;
+            else if (gs->current_tool == TOOL_POOL_CABANA) ft = FEAT_POOL_CABANA;
+            else if (gs->current_tool == TOOL_WINDMILL) ft = FEAT_WINDMILL;
+            else if (gs->current_tool == TOOL_GAZEBO) ft = FEAT_GAZEBO;
+            else if (gs->current_tool == TOOL_CHAMP_STATUE) ft = FEAT_CHAMP_STATUE;
+            else if (gs->current_tool == TOOL_CHAPEL) ft = FEAT_CHAPEL;
+            else if (gs->current_tool == TOOL_STONEHENGE) ft = FEAT_STONEHENGE;
+            else if (gs->current_tool == TOOL_COVERED_BRIDGE) ft = FEAT_COVERED_BRIDGE;
+            else if (gs->current_tool == TOOL_CLOCK_TOWER) ft = FEAT_CLOCK_TOWER;
+            else if (gs->current_tool == TOOL_HELIPAD) ft = FEAT_HELIPAD;
+            else if (gs->current_tool == TOOL_GRANDSTAND) ft = FEAT_GRANDSTAND;
+            else if (gs->current_tool == TOOL_BALL_WASHER) ft = FEAT_BALL_WASHER;
+
+            bool allow_water = (ft == FEAT_MARINA || ft == FEAT_COVERED_BRIDGE);
+            if ((allow_water || gs->grid[gx][gy].surface != SURF_WATER) &&
+                gs->grid[gx][gy].surface != SURF_TEE && gs->grid[gx][gy].surface != SURF_GREEN) {
+                if (ft == FEAT_COVERED_BRIDGE) {
+                    gs->grid[gx][gy].surface = SURF_BRIDGE;
+                    if (gs->grid[gx][gy].elevation == 0) gs->grid[gx][gy].elevation = ELEV_LOWLAND;
+                }
                 int32_t cost = golf_get_tool_cost(gs->current_tool);
                 bool is_scenery_mixable = (ft == FEAT_PINE || ft == FEAT_OAK || ft == FEAT_PALM ||
                                            ft == FEAT_FLOWERING || ft == FEAT_BUSH || ft == FEAT_FLOWERS ||
@@ -2201,13 +2415,18 @@ void golf_select_club(GolfState *gs, ClubType club) {
         }
         gs->current_club = club;
         gs->has_custom_club = true;
-        if (!gs->has_custom_aim) {
-            const ClubData *cd = golf_get_club_data(gs->current_club);
-            gs->aim_distance_yds = cd->nominal_yards;
-            fixed dist_tiles = FDIV(TO_FIXED(gs->aim_distance_yds), TO_FIXED(YARDS_PER_TILE));
-            gs->aim_target_x = gs->ball.x + FMUL(dist_tiles, fixed_cos(gs->aim_angle));
-            gs->aim_target_y = gs->ball.y + FMUL(dist_tiles, fixed_sin(gs->aim_angle));
-        }
+        const ClubData *cd = golf_get_club_data(gs->current_club);
+        int32_t pct = (gs->target_power_pct >= 25 && gs->target_power_pct <= 105) ? gs->target_power_pct : 100;
+        int32_t p_bonus = 100;
+#if !defined(GBA_BUILD)
+        p_bonus = 96 + gs->skill_power * 2;
+#endif
+        gs->aim_distance_yds = (cd->nominal_yards * pct * p_bonus) / 10000;
+        if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
+        fixed dist_tiles = FDIV(TO_FIXED(gs->aim_distance_yds), TO_FIXED(YARDS_PER_TILE));
+        gs->aim_target_x = gs->ball.x + FMUL(dist_tiles, fixed_cos(gs->aim_angle));
+        gs->aim_target_y = gs->ball.y + FMUL(dist_tiles, fixed_sin(gs->aim_angle));
+        gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
     }
 }
 
@@ -2221,13 +2440,79 @@ void golf_change_club(GolfState *gs, int delta) {
 void golf_adjust_aim(GolfState *gs, int delta_angle) {
     gs->aim_angle = (uint8_t)(gs->aim_angle + delta_angle);
     gs->golfer.facing_angle = gs->aim_angle;
-    gs->has_custom_aim = false;
+    gs->has_custom_aim = true;
     
     const ClubData *club = golf_get_club_data(gs->current_club);
-    gs->aim_distance_yds = club->nominal_yards;
+    int32_t pct = (gs->target_power_pct >= 25 && gs->target_power_pct <= 105) ? gs->target_power_pct : 100;
+    int32_t p_bonus = 100;
+#if !defined(GBA_BUILD)
+    p_bonus = 96 + gs->skill_power * 2;
+#endif
+    gs->aim_distance_yds = (club->nominal_yards * pct * p_bonus) / 10000;
+    if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
     fixed dist_tiles = FDIV(TO_FIXED(gs->aim_distance_yds), TO_FIXED(YARDS_PER_TILE));
     gs->aim_target_x = gs->ball.x + FMUL(dist_tiles, fixed_cos(gs->aim_angle));
     gs->aim_target_y = gs->ball.y + FMUL(dist_tiles, fixed_sin(gs->aim_angle));
+}
+
+void golf_set_target_power_pct(GolfState *gs, int32_t pct) {
+    if (!gs) return;
+    if (pct < 25) pct = 25;
+    if (pct > 105) pct = 105;
+    gs->target_power_pct = pct;
+    const ClubData *club = golf_get_club_data(gs->current_club);
+    int32_t p_bonus = 100;
+#if !defined(GBA_BUILD)
+    p_bonus = 96 + gs->skill_power * 2;
+#endif
+    gs->aim_distance_yds = (club->nominal_yards * pct * p_bonus) / 10000;
+    if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
+    fixed dist_tiles = FDIV(TO_FIXED(gs->aim_distance_yds), TO_FIXED(YARDS_PER_TILE));
+    gs->aim_target_x = gs->ball.x + FMUL(dist_tiles, fixed_cos(gs->aim_angle));
+    gs->aim_target_y = gs->ball.y + FMUL(dist_tiles, fixed_sin(gs->aim_angle));
+    gs->has_custom_aim = true;
+}
+
+void golf_set_shot_spin(GolfState *gs, int32_t spin) {
+    if (!gs) return;
+    if (spin < -2) spin = -2;
+    if (spin > 2) spin = 2;
+    gs->shot_spin = spin;
+    gs->audio_event = AUDIO_EVT_UI_CLICK;
+}
+
+void golf_enter_links_3d_play(GolfState *gs) {
+    if (!gs) return;
+    gs->mode = MODE_PLAY;
+    gs->play_cam_mode = PLAY_CAM_LINKS_3D;
+    gs->shooting_mode = true;
+    gs->aim_planted = true;
+    gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
+    const ClubData *cd = golf_get_club_data(gs->current_club);
+    if (cd && cd->nominal_yards > 0 && gs->aim_distance_yds > 0) {
+        int32_t pct = (gs->aim_distance_yds * 100) / cd->nominal_yards;
+        if (pct < 25) pct = 25;
+        if (pct > 105) pct = 105;
+        gs->target_power_pct = pct;
+    } else {
+        gs->target_power_pct = 100;
+    }
+    gs->audio_event = AUDIO_EVT_UI_CLICK;
+    set_banner(gs, "3D PGA / LINKS VIEW - CLICK FAIRWAY TO AIM | SET POWER & SPIN", 90);
+}
+
+void golf_exit_to_overview_place_tee(GolfState *gs) {
+    if (!gs) return;
+    gs->play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    gs->shooting_mode = false;
+    gs->aim_planted = false;
+    gs->swing.state = SWING_STATE_READY;
+    gs->mode = MODE_BUILD;
+    gs->build_category = BUILD_CAT_COURSE;
+    gs->current_tool = TOOL_TEE;
+    gs->brush_size = 1;
+    gs->audio_event = AUDIO_EVT_UI_CLICK;
+    set_banner(gs, "OVERVIEW MODE: CLICK TO PLACE TEE  |  CLICK '3D PLAY' TO TEE OFF", 180);
 }
 
 void golf_set_aim_target(GolfState *gs, fixed target_fx, fixed target_fy) {
@@ -2253,6 +2538,14 @@ void golf_set_aim_target(GolfState *gs, fixed target_fx, fixed target_fy) {
         /* Auto-select optimal club unless player manually picked one */
         gs->current_club = recommend_club_for_distance(gs->aim_distance_yds, gs->ball.current_surf);
     }
+    const ClubData *cd_aim = golf_get_club_data(gs->current_club);
+    if (cd_aim && cd_aim->nominal_yards > 0) {
+        int32_t pct = (gs->aim_distance_yds * 100) / cd_aim->nominal_yards;
+        if (pct < 25) pct = 25;
+        if (pct > 105) pct = 105;
+        gs->target_power_pct = pct;
+    }
+    gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
 }
 
 static void launch_player_shot(GolfState *gs, fixed pwr, fixed acc) {
@@ -2290,12 +2583,20 @@ static void launch_player_shot(GolfState *gs, fixed pwr, fixed acc) {
         }
     }
 
+#if !defined(GBA_BUILD)
+    /* Apply SimGolf Player Skill bonuses + Shot Spin */
+    pwr = (pwr * (96 + gs->skill_power * 2)) / 100;
+    int32_t eff_sweet = gs->swing.sweetspot_width + gs->skill_accuracy * 260;
+#else
+    int32_t eff_sweet = gs->swing.sweetspot_width;
+#endif
     int32_t angle_dev = 0;
-    if (FABS(acc) > gs->swing.sweetspot_width) {
-        fixed dev = (acc > 0) ? (acc - gs->swing.sweetspot_width) : (acc + gs->swing.sweetspot_width);
+    if (FABS(acc) > eff_sweet) {
+        fixed dev = (acc > 0) ? (acc - eff_sweet) : (acc + eff_sweet);
         angle_dev = FROM_FIXED(FMUL(dev, TO_FIXED(10)));
     }
     uint8_t final_angle = (uint8_t)(gs->aim_angle + angle_dev);
+    gs->ball.spin_rate = TO_FIXED(gs->shot_spin);
 
     if (club->is_putter) {
         fixed target_yds = (gs->aim_distance_yds > 0) ? gs->aim_distance_yds : 10;
@@ -2776,7 +3077,7 @@ static void update_caddy_shack(GolfState *gs) {
             } else {
                 gs->audio_event = AUDIO_EVT_FIST_FIGHT;
             }
-            gs->shack_fight_cooldown = 520 + (int32_t)(core_rand() % 480);
+            gs->shack_fight_cooldown = 2200 + (int32_t)(core_rand() % 1800); /* 36..66s spaced */
         }
 
         for (int i = 0; i < MAX_SHACK_KIDS; ++i) {
@@ -2884,6 +3185,10 @@ static void update_festival_goers(GolfState *gs) {
         }
     }
 }
+
+#if !defined(GBA_BUILD)
+static void update_simgolf_tycoon(GolfState *gs);
+#endif
 
 void golf_tick(GolfState *gs) {
     if (gs->banner_timer > 0) gs->banner_timer--;
@@ -3108,6 +3413,15 @@ void golf_tick(GolfState *gs) {
                 fric = (fric * 105) / 100;
                 if (fric > 64200) fric = 64200;
             }
+            /* PGA 2K / Links Topspin (-2..-1) vs Backspin (+1..+2) bite on bounce */
+            int32_t sp_lvl = FROM_FIXED(gs->ball.spin_rate);
+            if (sp_lvl > 0 && (surf == SURF_GREEN || surf == SURF_FAIRWAY)) {
+                fric = (fric * (100 - sp_lvl * 22)) / 100;
+                rest = (rest * (100 - sp_lvl * 15)) / 100;
+            } else if (sp_lvl < 0) {
+                fric = (fric * (100 + (-sp_lvl) * 4)) / 100;
+                if (fric > 64400) fric = 64400;
+            }
             
             int32_t land_gx = FROM_FIXED(gs->ball.x);
             int32_t land_gy = FROM_FIXED(gs->ball.y);
@@ -3224,18 +3538,28 @@ void golf_tick(GolfState *gs) {
                     if (gs->strokes == 1) {
                         gs->audio_event = AUDIO_EVT_BIRDIE_FANFARE;
                         adjust_golfer_mood(gs, 25, "It's in the hole! Cinderella story!");
-                        set_banner(gs, "*** HOLE IN ONE! LEGENDARY! ***", 300);
+                        set_banner(gs, "*** HOLE IN ONE! +$25,000 & +3 SKILL PTS! ***", 300);
                         gs->club_funds += 25000;
+#if !defined(GBA_BUILD)
+                        gs->skill_points += 3;
+                        gs->tournaments_won++;
+#endif
                     } else if (rel <= -2) {
                         gs->audio_event = AUDIO_EVT_BIRDIE_FANFARE;
                         adjust_golfer_mood(gs, 20, "It's in the hole!");
-                        set_banner(gs, "*** EAGLE! MAGNIFICENT! ***", 300);
+                        set_banner(gs, "*** EAGLE! +$10,000 & +2 SKILL PTS! ***", 300);
                         gs->club_funds += 10000;
+#if !defined(GBA_BUILD)
+                        gs->skill_points += 2;
+#endif
                     } else if (rel == -1) {
                         gs->audio_event = AUDIO_EVT_BIRDIE_FANFARE;
                         adjust_golfer_mood(gs, 15, "So I got that goin' for me!");
-                        set_banner(gs, "** BIRDIE! EXCELLENT SHOT! **", 300);
+                        set_banner(gs, "** BIRDIE! +$5,000 & +1 SKILL PT! **", 300);
                         gs->club_funds += 5000;
+#if !defined(GBA_BUILD)
+                        gs->skill_points += 1;
+#endif
                     } else if (rel == 0) {
                         gs->audio_event = AUDIO_EVT_CUP_SINK;
                         adjust_golfer_mood(gs, 6, "Clean and shiny!");
@@ -3262,15 +3586,35 @@ void golf_tick(GolfState *gs) {
             gs->aim_planted = false;
             gs->ball.current_surf = golf_get_surface_at(gs, gs->ball.x, gs->ball.y);
             
-            /* Check gallery applause if ball settled close to the cup */
+            /* Check gallery applause & SimGolf Skill Shot rewards when ball settles */
             if (gs->has_pin) {
                 fixed pdx = (TO_FIXED(gs->pin_gx) + FIXED_HALF) - gs->ball.x;
                 fixed pdy = (TO_FIXED(gs->pin_gy) + FIXED_HALF) - gs->ball.y;
                 fixed pdist = fixed_sqrt(FMUL(pdx, pdx) + FMUL(pdy, pdy));
                 if (pdist < TO_FIXED(3)) {
                     gs->audio_event = AUDIO_EVT_APPLAUSE_GOLF;
+#if !defined(GBA_BUILD)
+                    int32_t sdx = FROM_FIXED(gs->ball.x) - gs->shot_origin_gx;
+                    int32_t sdy = FROM_FIXED(gs->ball.y) - gs->shot_origin_gy;
+                    if (sdx * sdx + sdy * sdy >= 144) {
+                        gs->skill_points++;
+                        gs->club_funds += 750;
+                        set_banner(gs, "SKILL SHOT: PIN-SEEKER APPROACH! (+$750 & +1 SKILL PT)", 150);
+                    }
+#endif
                 }
             }
+#if !defined(GBA_BUILD)
+            if (gs->ball.current_surf == SURF_FAIRWAY) {
+                int32_t sdx = FROM_FIXED(gs->ball.x) - gs->shot_origin_gx;
+                int32_t sdy = FROM_FIXED(gs->ball.y) - gs->shot_origin_gy;
+                if (sdx * sdx + sdy * sdy >= 1156) { /* >= 34 tiles (~240+ yds) bombed down the fairway! */
+                    gs->skill_points++;
+                    gs->club_funds += 500;
+                    set_banner(gs, "SKILL SHOT: CRUSHED FAIRWAY DRIVE! (+$500 & +1 SKILL PT)", 150);
+                }
+            }
+#endif
             
             /* Start golfer walking to ball */
             fixed gdx = gs->ball.x - gs->golfer.x;
@@ -3492,10 +3836,11 @@ void golf_tick(GolfState *gs) {
         if (gs->bev_cart.whistle_timer > 0) {
             gs->bev_cart.whistle_timer--;
             if (gs->bev_cart.whistle_timer == 0) {
-                gs->audio_event = AUDIO_EVT_BEV_WHISTLE;
-                gs->voice_cue = 103;
-                gs->bev_cart.speech_timer = 150; /* Show speech bubble for ~2.5 seconds */
-                gs->bev_cart.whistle_timer = 400 + (core_rand() % 400); /* Next whistle in 7..13 sec */
+                /* Alternate whistle OR voice line every 45..80s — never both overlapping! */
+                if (core_rand() & 1) gs->audio_event = AUDIO_EVT_BEV_WHISTLE;
+                else gs->voice_cue = 103;
+                gs->bev_cart.speech_timer = 150;
+                gs->bev_cart.whistle_timer = 2700 + (core_rand() % 2100);
             }
         }
         
@@ -4218,11 +4563,16 @@ void golf_tick(GolfState *gs) {
         }
     }
 
-    /* 12. Update Living AI Rival Golfers, Caddy Shack Crew & Desert Festival Crowd */
+    /* 12. Update Living AI Rival Golfers, Caddy Shack Crew, Festival Crowd & SimGolf Resort Tycoon */
     update_rivals(gs);
-    if (gs->mode == MODE_PLAY && gs->sim_speed > 0) {
-        update_caddy_shack(gs);
-        update_festival_goers(gs);
+    if ((gs->mode == MODE_PLAY || gs->mode == MODE_BUILD) && gs->sim_speed > 0) {
+        if (gs->mode == MODE_PLAY) {
+            update_caddy_shack(gs);
+            update_festival_goers(gs);
+        }
+#if !defined(GBA_BUILD)
+        update_simgolf_tycoon(gs);
+#endif
     }
 }
 
@@ -4235,8 +4585,22 @@ void golf_golfer_arrive_at_ball(GolfState *gs) {
     gs->golfer.state = GOLFER_STATE_READY;
     gs->golfer.walk_anim_frame = 0;
     gs->golfer.facing_angle = gs->aim_angle;
-    gs->shooting_mode = false;
-    gs->aim_planted = false;
+    gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
+    const ClubData *cd = golf_get_club_data(gs->current_club);
+    if (cd && cd->nominal_yards > 0 && gs->aim_distance_yds > 0) {
+        int32_t pct = (gs->aim_distance_yds * 100) / cd->nominal_yards;
+        if (pct < 25) pct = 25;
+        if (pct > 105) pct = 105;
+        gs->target_power_pct = pct;
+    }
+    /* Stay in 3D Behind-The-Player Links mode across shots until hole completion or explicit Overview exit! */
+    if (gs->play_cam_mode == PLAY_CAM_LINKS_3D && !gs->hole_completed) {
+        gs->shooting_mode = true;
+        gs->aim_planted = true;
+    } else {
+        gs->shooting_mode = false;
+        gs->aim_planted = false;
+    }
 
     gs->caddy.state = CADDY_STATE_READY;
     gs->caddy.facing_angle = gs->aim_angle;
@@ -4333,7 +4697,12 @@ const char *golf_get_tool_name(BuildTool tool) {
         "SNACK SHACK", "LIGHTHOUSE", "WCKS TV TOWER", "CLUBHOUSE",
         "CADDY SHACK", "FESTIVAL TENT", "JOSHUA TREE", "SAGUARO CACTUS",
         "DESERT PALM", "RED SANDSTONE", "AGAVE SCRUB", "GNARLED OAK",
-        "AUTUMN MAPLE", "TOMBSTONE", "THORN BRAMBLE", "HARMONIOUS MIX"
+        "AUTUMN MAPLE", "TOMBSTONE", "THORN BRAMBLE", "HARMONIOUS MIX",
+        "PRO SHOP & PUTT", "DRIVING RANGE", "RESORT HOTEL", "TENNIS COURT",
+        "MARINA & YACHT", "POOL CABANA", "LINKS WINDMILL", "GARDEN GAZEBO",
+        "CHAMP STATUE", "STONE CHAPEL", "STONEHENGE", "COVERED BRIDGE",
+        "CLOCK TOWER", "VIP HELIPAD", "GRANDSTAND", "BALL WASHER",
+        "HIRE GREENSKPR", "HIRE MARSHAL", "HIRE DRINK CART", "AUTO NEXT HOLE"
     };
     if (tool >= 0 && tool < TOOL_COUNT) return names[tool];
     return "UNKNOWN";
@@ -4341,25 +4710,53 @@ const char *golf_get_tool_name(BuildTool tool) {
 
 const char *golf_get_tool_category_name(BuildTool tool) {
     if (tool <= TOOL_BULLDOZE) return "TERRAIN";
-    if (tool <= TOOL_CART) return "COURSE";
+    if (tool <= TOOL_CART || tool == TOOL_COVERED_BRIDGE || tool == TOOL_BALL_WASHER || tool == TOOL_AUTO_NEXT_HOLE) return "COURSE";
+    if (tool == TOOL_PRO_SHOP || tool == TOOL_DRIVING_RANGE || tool == TOOL_RESORT_HOTEL ||
+        tool == TOOL_TENNIS_COURT || tool == TOOL_MARINA || tool == TOOL_POOL_CABANA ||
+        tool == TOOL_CLUBHOUSE || tool == TOOL_SNACK_SHACK || tool == TOOL_CADDY_SHACK ||
+        tool == TOOL_HELIPAD || tool == TOOL_GRANDSTAND) return "RESORT";
+    if (tool == TOOL_LIGHTHOUSE || tool == TOOL_WINDMILL || tool == TOOL_GAZEBO ||
+        tool == TOOL_CHAMP_STATUE || tool == TOOL_CHAPEL || tool == TOOL_STONEHENGE ||
+        tool == TOOL_CLOCK_TOWER || tool == TOOL_TV_TOWER ||
+        tool >= TOOL_HIRE_GREENSKEEPER) return "LANDMARKS";
     return "SCENERY";
 }
 
 int32_t golf_get_tool_cost(BuildTool tool) {
     switch (tool) {
-        case TOOL_CLUBHOUSE:     return 2500;
-        case TOOL_LIGHTHOUSE:    return 4000;
-        case TOOL_TV_TOWER:      return 3000;
-        case TOOL_SNACK_SHACK:   return 1500;
-        case TOOL_CADDY_SHACK:   return 900;
-        case TOOL_FESTIVAL_TENT: return 800;
-        case TOOL_FOUNTAIN:      return 600;
-        case TOOL_BRIDGE:        return 250;
-        case TOOL_CART:          return 150;
-        case TOOL_BENCH:         return 75;
-        case TOOL_LANDSCAPE_MIX: return 45;
-        case TOOL_BULLDOZE:      return 10;
-        default:                 return 25;
+        case TOOL_RESORT_HOTEL:       return 8500;
+        case TOOL_MARINA:             return 5500;
+        case TOOL_HELIPAD:            return 5000;
+        case TOOL_CHAPEL:             return 4500;
+        case TOOL_STONEHENGE:         return 4800;
+        case TOOL_LIGHTHOUSE:         return 4000;
+        case TOOL_WINDMILL:           return 3600;
+        case TOOL_AUTO_NEXT_HOLE:     return 3500;
+        case TOOL_DRIVING_RANGE:      return 3200;
+        case TOOL_TV_TOWER:           return 3000;
+        case TOOL_TENNIS_COURT:       return 2800;
+        case TOOL_POOL_CABANA:        return 2600;
+        case TOOL_CLUBHOUSE:          return 2500;
+        case TOOL_PRO_SHOP:           return 2200;
+        case TOOL_GRANDSTAND:         return 1900;
+        case TOOL_GAZEBO:             return 1600;
+        case TOOL_SNACK_SHACK:        return 1500;
+        case TOOL_CHAMP_STATUE:       return 1400;
+        case TOOL_CLOCK_TOWER:        return 1200;
+        case TOOL_CADDY_SHACK:        return 900;
+        case TOOL_FESTIVAL_TENT:      return 800;
+        case TOOL_COVERED_BRIDGE:     return 650;
+        case TOOL_FOUNTAIN:           return 600;
+        case TOOL_HIRE_MARSHAL:       return 500;
+        case TOOL_HIRE_BEV_CART:      return 450;
+        case TOOL_HIRE_GREENSKEEPER:  return 400;
+        case TOOL_BRIDGE:             return 250;
+        case TOOL_CART:               return 150;
+        case TOOL_BALL_WASHER:        return 90;
+        case TOOL_BENCH:              return 75;
+        case TOOL_LANDSCAPE_MIX:      return 45;
+        case TOOL_BULLDOZE:           return 10;
+        default:                      return 25;
     }
 }
 
@@ -4758,7 +5155,7 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
     gs->bev_cart.target_y = TO_FIXED(gs->holes[0].dogleg_gy) + FIXED_HALF;
     gs->bev_cart.state = BEV_STATE_DRIVING;
     gs->bev_cart.speed = 2200;
-    gs->bev_cart.whistle_timer = 320;
+    gs->bev_cart.whistle_timer = 2600;
 
     /* Gopher holes along Hole 1 & Hole 5 */
     gs->gopher.hole_count = 0;
@@ -4770,6 +5167,70 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
         gh->current_z = golf_get_ground_z_fixed(gs, TO_FIXED(gh->gx) + FIXED_HALF, TO_FIXED(gh->gy) + FIXED_HALF);
         gh->active = true;
     }
+
+    /* Place Authentic Sid Meier's SimGolf Country-Club Village & Landmarks */
+    {
+        static const uint8_t village_feats[10] = {
+            FEAT_PRO_SHOP, FEAT_DRIVING_RANGE, FEAT_RESORT_HOTEL, FEAT_TENNIS_COURT,
+            FEAT_POOL_CABANA, FEAT_CLOCK_TOWER, FEAT_WINDMILL, FEAT_CHAPEL,
+            FEAT_GAZEBO, FEAT_CHAMP_STATUE
+        };
+        int v_placed = 0;
+        for (int pass = 0; pass < 2 && v_placed < 10; ++pass) {
+            int r_min = (pass == 0) ? 4 : 12;
+            int r_max = (pass == 0) ? 14 : 42;
+            for (int y = 5; y < 91 && v_placed < 10; y += 4) {
+                for (int x = 5; x < 91 && v_placed < 10; x += 4) {
+                    int d = abs(x - gs->clubhouse_gx) + abs(y - gs->clubhouse_gy);
+                    if (d < r_min || d > r_max) continue;
+                    if (abs(x - gs->caddy_shack_gx) <= 2 && abs(y - gs->caddy_shack_gy) <= 2) continue;
+                    if (gs->grid[x][y].surface != SURF_ROUGH || gs->grid[x][y].feature != FEAT_NONE) continue;
+                    bool clear3 = true;
+                    for (int dy = -1; dy <= 1 && clear3; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            uint8_t ns = gs->grid[x + dx][y + dy].surface;
+                            if (ns == SURF_TEE || ns == SURF_GREEN || ns == SURF_FAIRWAY || ns == SURF_WATER) {
+                                clear3 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!clear3) continue;
+                    gs->grid[x][y].feature = village_feats[v_placed++];
+                }
+            }
+        }
+        /* Grandstand behind Hole 9 Championship Green & Ball Washers at Tees */
+        int g9x = gs->holes[8].pin_gx, g9y = gs->holes[8].pin_gy - 4;
+        if (g9x >= 4 && g9x < 92 && g9y >= 4 && g9y < 92 &&
+            gs->grid[g9x][g9y].surface == SURF_ROUGH && gs->grid[g9x][g9y].feature == FEAT_NONE) {
+            gs->grid[g9x][g9y].feature = FEAT_GRANDSTAND;
+        }
+        for (int h = 0; h < 9; ++h) {
+            int bwx = gs->holes[h].tee_gx + 3, bwy = gs->holes[h].tee_gy;
+            if (bwx >= 2 && bwx < 94 && bwy >= 2 && bwy < 94 &&
+                gs->grid[bwx][bwy].surface == SURF_ROUGH && gs->grid[bwx][bwy].feature == FEAT_NONE) {
+                if (abs(bwx - gs->caddy_shack_gx) > 2 || abs(bwy - gs->caddy_shack_gy) > 2) {
+                    gs->grid[bwx][bwy].feature = (h % 2 == 0) ? FEAT_BENCH : FEAT_BALL_WASHER;
+                }
+            }
+        }
+    }
+
+    /* Initialize SimGolf Resort Staff & Paying Guests */
+    memset(gs->guests, 0, sizeof(gs->guests));
+    memset(gs->staff, 0, sizeof(gs->staff));
+    memset(gs->cash_floats, 0, sizeof(gs->cash_floats));
+    gs->greenskeeper_count = 0;
+    gs->marshal_count = 0;
+    golf_hire_staff(gs, 0); /* 1 starter Greenskeeper */
+    golf_hire_staff(gs, 1); /* 1 starter Course Marshal */
+    gs->club_funds += 900;  /* Refund starter staff sign-on */
+    gs->audio_event = AUDIO_EVT_NONE;
+    gs->green_fee = 85;
+    gs->guest_spawn_timer = 20;
+    gs->weed_spawn_timer = 720;
+    gs->upkeep_timer = 1800;
 
     /* Lock elevations & snapshot */
     for (int y = 0; y < 96; ++y) {
@@ -4790,9 +5251,552 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
     gs->initial_ch_gx = gs->clubhouse_gx;
     gs->initial_ch_gy = gs->clubhouse_gy;
     gs->initial_has_ch = gs->has_clubhouse;
-    set_banner(gs, "9-HOLE RESORT GENERATED! PAR 36", 180);
+    set_banner(gs, "9-HOLE SIMGOLF RESORT READY! PAR 36", 180);
+}
+
+/* ========================================================================= */
+/* 1:1 SID MEIER'S SIMGOLF RESORT TYCOON SIMULATION ENGINE                   */
+/* ========================================================================= */
+static void spawn_cash_float(GolfState *gs, fixed fx, fixed fy, int32_t amount, const char *label) {
+    int slot = 0;
+    int32_t min_t = 99999;
+    for (int i = 0; i < MAX_CASH_FLOATS; ++i) {
+        if (!gs->cash_floats[i].active) { slot = i; break; }
+        if (gs->cash_floats[i].timer < min_t) { min_t = gs->cash_floats[i].timer; slot = i; }
+    }
+    CashFloat *cf = &gs->cash_floats[slot];
+    cf->active = true;
+    cf->x = fx;
+    cf->y = fy;
+    cf->z = golf_get_ground_z_fixed(gs, fx, fy) + TO_FIXED(34);
+    cf->amount = amount;
+    strncpy(cf->label, label ? label : "RESORT", sizeof(cf->label) - 1);
+    cf->label[sizeof(cf->label) - 1] = '\0';
+    cf->timer = 95;
+}
+
+static bool find_feature_near(const GolfState *gs, uint8_t feat, int cx, int cy, int max_r, int *out_x, int *out_y) {
+    int gw = active_gw(gs), gh = active_gh(gs);
+    int best_d = 999999;
+    bool found = false;
+    for (int y = 1; y < gh - 1; ++y) {
+        for (int x = 1; x < gw - 1; ++x) {
+            if (gs->grid[x][y].feature == feat) {
+                int d = abs(x - cx) + abs(y - cy);
+                if (d <= max_r && d < best_d) {
+                    best_d = d;
+                    *out_x = x;
+                    *out_y = y;
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+bool golf_hire_staff(GolfState *gs, int32_t staff_type) {
+    if (!gs) return false;
+    if (staff_type == 2) {
+        gs->bev_cart.active = true;
+        gs->club_funds -= 450;
+        gs->expenses_today += 450;
+        gs->audio_event = AUDIO_EVT_CASH_REGISTER;
+        set_banner(gs, "HIRED DRINK CART ATTENDANT (-$450)", 120);
+        return true;
+    }
+    for (int i = 0; i < MAX_SIM_STAFF; ++i) {
+        if (!gs->staff[i].active) {
+            SimStaff *st = &gs->staff[i];
+            memset(st, 0, sizeof(*st));
+            st->active = true;
+            st->type = (staff_type == 1) ? STAFF_MARSHAL : STAFF_GREENSKEEPER;
+            int sx = gs->has_clubhouse ? (gs->clubhouse_gx + 2) : gs->tee_gx;
+            int sy = gs->has_clubhouse ? (gs->clubhouse_gy + 2) : gs->tee_gy;
+            if (sx >= active_gw(gs) - 1) sx = active_gw(gs) - 2;
+            if (sy >= active_gh(gs) - 1) sy = active_gh(gs) - 2;
+            st->x = TO_FIXED(sx) + FIXED_HALF;
+            st->y = TO_FIXED(sy) + FIXED_HALF;
+            st->current_z = golf_get_ground_z_fixed(gs, st->x, st->y);
+            st->target_x = st->x;
+            st->target_y = st->y;
+            st->target_gx = -1;
+            st->target_gy = -1;
+            st->sprite_variant = (uint8_t)(i & 7);
+            if (st->type == STAFF_MARSHAL) {
+                gs->marshal_count++;
+                gs->club_funds -= 500;
+                gs->expenses_today += 500;
+                set_banner(gs, "HIRED COURSE MARSHAL (-$500) - FASTER PACE OF PLAY!", 120);
+            } else {
+                gs->greenskeeper_count++;
+                gs->club_funds -= 400;
+                gs->expenses_today += 400;
+                set_banner(gs, "HIRED GREENSKEEPER (-$400) - TRIMS COURSE WEEDS!", 120);
+            }
+            gs->monthly_upkeep = 260 + gs->greenskeeper_count * 120 + gs->marshal_count * 150;
+            gs->audio_event = AUDIO_EVT_CASH_REGISTER;
+            return true;
+        }
+    }
+    set_banner(gs, "MAX COURSE STAFF ROSTER REACHED!", 90);
+    return false;
+}
+
+void golf_adjust_green_fee(GolfState *gs, int32_t delta) {
+    if (!gs) return;
+    gs->green_fee += delta;
+    if (gs->green_fee < 20) gs->green_fee = 20;
+    if (gs->green_fee > 250) gs->green_fee = 250;
+    gs->audio_event = AUDIO_EVT_UI_CLICK;
+}
+
+bool golf_upgrade_skill(GolfState *gs, int32_t skill_idx) {
+    if (!gs || gs->skill_points <= 0) return false;
+    int32_t *target = NULL;
+    const char *msg = NULL;
+    if (skill_idx == 0 && gs->skill_power < 10) { target = &gs->skill_power; msg = "POWER UPGRADED! LONGER DRIVES!"; }
+    else if (skill_idx == 1 && gs->skill_accuracy < 10) { target = &gs->skill_accuracy; msg = "ACCURACY UPGRADED! WIDER SWEETSPOT!"; }
+    else if (skill_idx == 2 && gs->skill_imagination < 10) { target = &gs->skill_imagination; msg = "IMAGINATION UPGRADED! SHARPER SHOT SHAPING!"; }
+    else if (skill_idx == 3 && gs->skill_putting < 10) { target = &gs->skill_putting; msg = "PUTTING UPGRADED! TRUE ROLL!"; }
+    if (!target) return false;
+    (*target)++;
+    gs->skill_points--;
+    gs->audio_event = AUDIO_EVT_SWEETSPOT;
+    set_banner(gs, msg, 120);
+    return true;
+}
+
+void golf_start_simgolf_career(GolfState *gs, uint32_t seed) {
+    /* Authentic 1:1 Sid Meier's SimGolf Career Start:
+     * 96x96 lush estate, $100,000 capital, Clubhouse, Pro Shop, Caddy Shack,
+     * 1 starter Greenskeeper, and Hole #1 open for paying guests — expand up to 9 holes! */
+    golf_generate_9hole_course(gs, seed);
+    gs->is_career_mode = true;
+    gs->club_funds = 100000;
+    gs->green_fee = 55;
+    gs->revenue_today = 0;
+    gs->expenses_today = 0;
+    gs->guests_served = 0;
+    /* Keep Hole 1 built & active; clear Holes 2..9 to scenic rough ready for expansion! */
+    HoleInfo h0 = gs->holes[0];
+    int gw = gs->grid_w, gh = gs->grid_h;
+    for (int y = 2; y < gh - 2; ++y) {
+        for (int x = 2; x < gw - 2; ++x) {
+            int d_t = abs(x - h0.tee_gx) + abs(y - h0.tee_gy);
+            int d_m = abs(x - h0.dogleg_gx) + abs(y - h0.dogleg_gy);
+            int d_p = abs(x - h0.pin_gx) + abs(y - h0.pin_gy);
+            int d_c = abs(x - gs->clubhouse_gx) + abs(y - gs->clubhouse_gy);
+            int d_s = abs(x - gs->caddy_shack_gx) + abs(y - gs->caddy_shack_gy);
+            if (d_t > 12 && d_m > 11 && d_p > 11 && d_c > 12 && d_s > 4) {
+                uint8_t s = gs->grid[x][y].surface;
+                if (s == SURF_FAIRWAY || s == SURF_GREEN || s == SURF_TEE || s == SURF_SAND || s == SURF_CARTPATH) {
+                    gs->grid[x][y].surface = SURF_ROUGH;
+                }
+            }
+        }
+    }
+    for (int h = 1; h < MAX_HOLES; ++h) {
+        gs->holes[h].active = false;
+        gs->holes[h].completed = false;
+    }
+    gs->hole_count = 1;
+    gs->current_hole = 0;
+    gs->total_par = h0.par;
+    golf_update_autotile_masks(gs);
+    golf_recalc_course_rating(gs);
+    golf_mark_all_chunks_dirty(gs);
+    golf_reset_ball_to_tee(gs);
+    set_banner(gs, "SIMGOLF CAREER: BUILD HOLES, SET GREEN FEES & HOST TOURNAMENTS!", 220);
+}
+
+bool golf_auto_route_next_hole(GolfState *gs) {
+    if (!gs || gs->grid_w < 64) return false;
+    if (gs->hole_count >= MAX_HOLES) {
+        set_banner(gs, "ALL 9 CHAMPIONSHIP HOLES ARE ALREADY OPEN!", 120);
+        return false;
+    }
+    int h = gs->hole_count;
+    static const int8_t sectors[9][2] = {
+        {0, 2}, {0, 1}, {0, 0}, {1, 0}, {2, 0}, {2, 1}, {2, 2}, {1, 2}, {1, 1}
+    };
+    int sx = sectors[h][0], sy = sectors[h][1];
+    int base_x = sx * 30 + 5, base_y = sy * 30 + 5;
+    int tx = base_x + 3, ty = base_y + 18;
+    int px = base_x + 21, py = base_y + 5;
+    int mx = (tx + px) / 2 + ((h & 1) ? 4 : -4);
+    int my = (ty + py) / 2;
+    /* Keep clear of Caddy Shack */
+    if (abs(tx - gs->caddy_shack_gx) < 6 && abs(ty - gs->caddy_shack_gy) < 6) ty -= 8;
+    if (abs(px - gs->caddy_shack_gx) < 6 && abs(py - gs->caddy_shack_gy) < 6) py -= 8;
+    if (tx < 6) tx = 6; if (tx > 89) tx = 89;
+    if (ty < 6) ty = 6; if (ty > 89) ty = 89;
+    if (px < 6) px = 6; if (px > 89) px = 89;
+    if (py < 6) py = 6; if (py > 89) py = 89;
+
+    int par = (h % 3 == 1) ? 3 : ((h % 4 == 2) ? 5 : 4);
+    stamp_corridor_segment(gs, tx, ty, mx, my, (par == 3) ? 2 : 3, SURF_FAIRWAY, true);
+    stamp_corridor_segment(gs, mx, my, px, py, (par == 3) ? 2 : 3, SURF_FAIRWAY, true);
+    stamp_disc(gs, tx, ty, 2, SURF_TEE, true, ELEV_LOWLAND);
+    stamp_disc(gs, px, py, 3, SURF_GREEN, true, ELEV_VALLEY);
+    stamp_disc(gs, px + 4, py + 2, 2, SURF_SAND, true, ELEV_LOWLAND);
+    if (h > 0) {
+        stamp_corridor_segment(gs, gs->holes[h - 1].pin_gx, gs->holes[h - 1].pin_gy, tx, ty, 0, SURF_CARTPATH, true);
+    }
+
+    HoleInfo *hi = &gs->holes[h];
+    hi->tee_gx = tx; hi->tee_gy = ty;
+    hi->pin_gx = px; hi->pin_gy = py;
+    hi->dogleg_gx = mx; hi->dogleg_gy = my;
+    hi->par = par;
+    fixed fdx = TO_FIXED(px - tx), fdy = TO_FIXED(py - ty);
+    hi->yards = FROM_FIXED(FMUL(fixed_sqrt(FMUL(fdx, fdx) + FMUL(fdy, fdy)), TO_FIXED(YARDS_PER_TILE)));
+    if (hi->yards < 135) hi->yards = 165;
+    hi->strokes = 0;
+    hi->completed = false;
+    hi->active = true;
+
+    gs->hole_count++;
+    gs->total_par = 0;
+    for (int i = 0; i < gs->hole_count; ++i) gs->total_par += gs->holes[i].par;
+    gs->club_funds -= 3500;
+    gs->expenses_today += 3500;
+    spawn_cash_float(gs, TO_FIXED(px), TO_FIXED(py), -3500, "NEW HOLE BUILT");
+    golf_update_autotile_masks(gs);
+    golf_recalc_course_rating(gs);
+    golf_mark_all_chunks_dirty(gs);
+    gs->audio_event = AUDIO_EVT_CASH_REGISTER;
+    set_banner(gs, "NEW CHAMPIONSHIP HOLE OPENED FOR GUESTS! (-$3,500)", 160);
+    return true;
+}
+
+static void update_simgolf_tycoon(GolfState *gs) {
+    static const char *guest_names[16] = {
+        "Gary Golf", "Sid M.", "B. Hogan", "A. Palmer", "P. Mickel", "N. Lopez",
+        "S. Seve", "J. Nick", "L. Trevino", "M. Wie", "F. Couples", "T. Watson",
+        "C. Montgomery", "V. Singh", "E. Els", "A. Sorenstam"
+    };
+    int gw = active_gw(gs), gh = active_gh(gs);
+    int steps = (gs->sim_speed >= 2) ? 2 : 1;
+
+    /* 1. Float cash popups upward */
+    for (int i = 0; i < MAX_CASH_FLOATS; ++i) {
+        if (gs->cash_floats[i].active) {
+            gs->cash_floats[i].z += TO_FIXED(1) / 2;
+            if (--gs->cash_floats[i].timer <= 0) gs->cash_floats[i].active = false;
+        }
+    }
+
+    for (int st_iter = 0; st_iter < steps; ++st_iter) {
+        /* 2. Periodic Weed Sprouting on Rough Edges (SimGolf Course Maintenance!) */
+        if (--gs->weed_spawn_timer <= 0) {
+            gs->weed_spawn_timer = 780 + (int32_t)(core_rand() % 620);
+            if (gs->weed_count < 18) {
+                for (int tries = 0; tries < 24; ++tries) {
+                    int wx = 3 + (int)(core_rand() % (gw - 6));
+                    int wy = 3 + (int)(core_rand() % (gh - 6));
+                    if (gs->grid[wx][wy].surface == SURF_ROUGH && gs->grid[wx][wy].feature == FEAT_NONE) {
+                        if (abs(wx - gs->caddy_shack_gx) <= 2 && abs(wy - gs->caddy_shack_gy) <= 2) continue;
+                        gs->grid[wx][wy].feature = FEAT_WEEDS;
+                        gs->weed_count++;
+                        golf_mark_chunk_dirty(gs, wx, wy);
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* 3. Monthly / Daily Staff Upkeep Tick */
+        if (--gs->upkeep_timer <= 0) {
+            gs->upkeep_timer = 3600; /* Every ~60s of sim time */
+            int32_t upk = 120 + gs->greenskeeper_count * 75 + gs->marshal_count * 90;
+            gs->monthly_upkeep = upk;
+            gs->club_funds -= upk;
+            gs->expenses_today += upk;
+            if (gs->has_clubhouse) {
+                spawn_cash_float(gs, TO_FIXED(gs->clubhouse_gx), TO_FIXED(gs->clubhouse_gy), -upk, "UPKEEP");
+            }
+        }
+
+        /* 4. Update Hired Greenskeepers (trim weeds!) & Course Marshals */
+        for (int i = 0; i < MAX_SIM_STAFF; ++i) {
+            SimStaff *sf = &gs->staff[i];
+            if (!sf->active) continue;
+            sf->anim_frame++;
+            if (sf->speech_timer > 0) sf->speech_timer--;
+
+            if (sf->type == STAFF_GREENSKEEPER) {
+                if (sf->target_gx < 0 || gs->grid[sf->target_gx][sf->target_gy].feature != FEAT_WEEDS) {
+                    int wx = -1, wy = -1;
+                    if (find_feature_near(gs, FEAT_WEEDS, FROM_FIXED(sf->x), FROM_FIXED(sf->y), 140, &wx, &wy)) {
+                        sf->target_gx = wx;
+                        sf->target_gy = wy;
+                        sf->target_x = TO_FIXED(wx) + FIXED_HALF;
+                        sf->target_y = TO_FIXED(wy) + FIXED_HALF;
+                    } else if (--sf->timer <= 0) {
+                        sf->timer = 160 + (int32_t)(core_rand() % 160);
+                        int rx = 4 + (int)(core_rand() % (gw - 8));
+                        int ry = 4 + (int)(core_rand() % (gh - 8));
+                        sf->target_x = TO_FIXED(rx) + FIXED_HALF;
+                        sf->target_y = TO_FIXED(ry) + FIXED_HALF;
+                    }
+                }
+                fixed dx = sf->target_x - sf->x, dy = sf->target_y - sf->y;
+                fixed dist = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+                fixed spd = 1900;
+                if (dist <= spd || dist == 0) {
+                    sf->x = sf->target_x;
+                    sf->y = sf->target_y;
+                    if (sf->target_gx >= 0 && gs->grid[sf->target_gx][sf->target_gy].feature == FEAT_WEEDS) {
+                        gs->grid[sf->target_gx][sf->target_gy].feature = FEAT_NONE;
+                        if (gs->weed_count > 0) gs->weed_count--;
+                        golf_mark_chunk_dirty(gs, sf->target_gx, sf->target_gy);
+                        golf_recalc_course_rating(gs);
+                        strncpy(sf->speech_text, "Weeds trimmed!", sizeof(sf->speech_text) - 1);
+                        sf->speech_timer = 90;
+                    }
+                    sf->target_gx = -1;
+                    sf->target_gy = -1;
+                } else {
+                    sf->x += FDIV(FMUL(dx, spd), dist);
+                    sf->y += FDIV(FMUL(dy, spd), dist);
+                }
+                sf->current_z = golf_get_ground_z_fixed(gs, sf->x, sf->y);
+            } else {
+                /* Course Marshal patrols active tees & fairways */
+                if (--sf->timer <= 0) {
+                    sf->timer = 200 + (int32_t)(core_rand() % 160);
+                    int h = (gs->hole_count > 1) ? (int)(core_rand() % gs->hole_count) : 0;
+                    int tx = (gs->hole_count > 1) ? gs->holes[h].tee_gx : gs->tee_gx;
+                    int ty = (gs->hole_count > 1) ? gs->holes[h].tee_gy : gs->tee_gy;
+                    sf->target_x = TO_FIXED(tx + 2) + FIXED_HALF;
+                    sf->target_y = TO_FIXED(ty) + FIXED_HALF;
+                    if ((core_rand() % 4) == 0) {
+                        strncpy(sf->speech_text, "Keep up the pace, folks!", sizeof(sf->speech_text) - 1);
+                        sf->speech_timer = 95;
+                    }
+                }
+                fixed dx = sf->target_x - sf->x, dy = sf->target_y - sf->y;
+                fixed dist = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+                fixed spd = 2400;
+                if (dist > spd) {
+                    sf->x += FDIV(FMUL(dx, spd), dist);
+                    sf->y += FDIV(FMUL(dy, spd), dist);
+                }
+                sf->current_z = golf_get_ground_z_fixed(gs, sf->x, sf->y);
+            }
+        }
+
+        /* 5. Spawn & Simulate Paying SimGolf Resort Guests */
+        int max_active_guests = 3 + gs->hole_count + (gs->fun_rating / 22);
+        if (max_active_guests > MAX_SIM_GUESTS) max_active_guests = MAX_SIM_GUESTS;
+        if (--gs->guest_spawn_timer <= 0) {
+            gs->guest_spawn_timer = 180 + (int32_t)(core_rand() % 180);
+            int cur_g = 0;
+            int free_slot = -1;
+            for (int i = 0; i < MAX_SIM_GUESTS; ++i) {
+                if (gs->guests[i].active) cur_g++;
+                else if (free_slot < 0) free_slot = i;
+            }
+            if (cur_g < max_active_guests && free_slot >= 0 && gs->has_tee) {
+                SimGuest *g = &gs->guests[free_slot];
+                memset(g, 0, sizeof(*g));
+                g->active = true;
+                int hx = -1, hy = -1;
+                bool has_vip_facility = find_feature_near(gs, FEAT_HELIPAD, 48, 48, 120, &hx, &hy) ||
+                                        find_feature_near(gs, FEAT_RESORT_HOTEL, 48, 48, 120, &hx, &hy);
+                g->is_vip = has_vip_facility && ((core_rand() % 3) == 0);
+                strncpy(g->name, guest_names[core_rand() % 16], sizeof(g->name) - 1);
+                g->state = GUEST_WALK_TO_TEE;
+                g->hole_idx = 0;
+                int start_x = gs->has_clubhouse ? (gs->clubhouse_gx + 2) : gs->tee_gx;
+                int start_y = gs->has_clubhouse ? (gs->clubhouse_gy + 2) : gs->tee_gy;
+                if (start_x >= gw - 1) start_x = gw - 2;
+                if (start_y >= gh - 1) start_y = gh - 2;
+                g->x = TO_FIXED(start_x) + FIXED_HALF;
+                g->y = TO_FIXED(start_y) + FIXED_HALF;
+                g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
+                int t0x = (gs->hole_count > 1) ? gs->holes[0].tee_gx : gs->tee_gx;
+                int t0y = (gs->hole_count > 1) ? gs->holes[0].tee_gy : gs->tee_gy;
+                g->target_x = TO_FIXED(t0x) + FIXED_HALF;
+                g->target_y = TO_FIXED(t0y) + FIXED_HALF;
+                g->energy = 85 + (int32_t)(core_rand() % 15);
+                g->thirst = 15 + (int32_t)(core_rand() % 25);
+                g->happiness = 72;
+                g->wallet = g->is_vip ? 450 : 180;
+                g->skill_len  = 3 + (int32_t)(core_rand() % 7);
+                g->skill_acc  = 3 + (int32_t)(core_rand() % 7);
+                g->skill_imag = 3 + (int32_t)(core_rand() % 7);
+                g->sprite_idx = (uint8_t)(core_rand() & 31u);
+            }
+        }
+
+        for (int i = 0; i < MAX_SIM_GUESTS; ++i) {
+            SimGuest *g = &gs->guests[i];
+            if (!g->active) continue;
+            g->anim_frame++;
+            if (g->thought_timer > 0) g->thought_timer--;
+
+            fixed dx = g->target_x - g->x, dy = g->target_y - g->y;
+            fixed dist = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+            fixed spd = 1850 + gs->marshal_count * 260;
+
+            if (dist > spd) {
+                g->x += FDIV(FMUL(dx, spd), dist);
+                g->y += FDIV(FMUL(dy, spd), dist);
+                g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
+                continue;
+            }
+            g->x = g->target_x;
+            g->y = g->target_y;
+            g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
+
+            if (g->timer > 0) {
+                g->timer--;
+                continue;
+            }
+
+            if (g->state == GUEST_WALK_TO_TEE) {
+                if (g->hole_idx == 0) {
+                    /* Pay Green Fee at 1st Tee! */
+                    int32_t fair_fee = 35 + (gs->fun_rating * 3) / 4 + gs->hole_count * 8;
+                    if (gs->green_fee > fair_fee + 45 && !g->is_vip) {
+                        strncpy(g->thought, "Green fee is too steep! I'm leaving!", sizeof(g->thought) - 1);
+                        g->thought_timer = 140;
+                        g->happiness -= 25;
+                        g->state = GUEST_LEAVING;
+                        g->timer = 90;
+                        continue;
+                    }
+                    int32_t fee = g->is_vip ? (gs->green_fee + 40) : gs->green_fee;
+                    gs->club_funds += fee;
+                    gs->revenue_today += fee;
+                    gs->guests_served++;
+                    spawn_cash_float(gs, g->x, g->y, fee, g->is_vip ? "VIP GREEN FEE" : "GREEN FEE");
+                    if (gs->green_fee <= fair_fee) {
+                        strncpy(g->thought, "Great value green fee! Let's play!", sizeof(g->thought) - 1);
+                        g->happiness += 8;
+                    } else {
+                        strncpy(g->thought, "Pricey round, hope the course delivers!", sizeof(g->thought) - 1);
+                    }
+                    g->thought_timer = 120;
+                }
+                /* Check for bench on tee to restore energy */
+                int bx = 0, by = 0;
+                if (g->energy < 55 && find_feature_near(gs, FEAT_BENCH, FROM_FIXED(g->x), FROM_FIXED(g->y), 5, &bx, &by)) {
+                    g->energy = 95;
+                    g->happiness += 8;
+                    strncpy(g->thought, "Nice bench by the tee — feeling rested!", sizeof(g->thought) - 1);
+                    g->thought_timer = 110;
+                }
+                g->state = GUEST_TEEING_OFF;
+                g->timer = 45;
+            } else if (g->state == GUEST_TEEING_OFF) {
+                int h = g->hole_idx;
+                int mx = (gs->hole_count > 1) ? gs->holes[h].dogleg_gx : ((gs->tee_gx + gs->pin_gx) / 2);
+                int my = (gs->hole_count > 1) ? gs->holes[h].dogleg_gy : ((gs->tee_gy + gs->pin_gy) / 2);
+                g->target_x = TO_FIXED(mx) + FIXED_HALF;
+                g->target_y = TO_FIXED(my) + FIXED_HALF;
+                g->state = GUEST_PLAYING_HOLE;
+                g->timer = 40;
+            } else if (g->state == GUEST_PLAYING_HOLE) {
+                int h = g->hole_idx;
+                int px = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
+                int py = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
+                if (abs(FROM_FIXED(g->x) - px) > 1 || abs(FROM_FIXED(g->y) - py) > 1) {
+                    /* Approach green */
+                    g->target_x = TO_FIXED(px) + FIXED_HALF;
+                    g->target_y = TO_FIXED(py) + FIXED_HALF;
+                    g->timer = 45;
+                } else {
+                    /* Finished hole! Evaluate SimGolf hole design & resort amenities */
+                    g->energy -= 14;
+                    g->thirst += 18;
+                    int fx = 0, fy = 0;
+                    if (gs->weed_count > 8 && (core_rand() % 3) == 0) {
+                        strncpy(g->thought, "Too many weeds! Hire a greenskeeper!", sizeof(g->thought) - 1);
+                        g->happiness -= 8;
+                    } else if (g->thirst > 60 && find_feature_near(gs, FEAT_SNACK_SHACK, px, py, 18, &fx, &fy)) {
+                        gs->club_funds += 18;
+                        gs->revenue_today += 18;
+                        g->thirst = 10;
+                        g->happiness += 10;
+                        spawn_cash_float(gs, g->x, g->y, 18, "SNACK BAR");
+                        strncpy(g->thought, "Cold burger & drink at the Snack Bar!", sizeof(g->thought) - 1);
+                    } else if (g->thirst > 70) {
+                        strncpy(g->thought, "I'm thirsty — needs a Snack Shack!", sizeof(g->thought) - 1);
+                        g->happiness -= 6;
+                    } else if (gs->rating_imagination >= 72 && (core_rand() & 1)) {
+                        strncpy(g->thought, "Brilliant risk-reward hole design!", sizeof(g->thought) - 1);
+                        g->happiness += 7;
+                    } else if (gs->rating_scenery >= 75) {
+                        strncpy(g->thought, "Gorgeous trees and landmarks!", sizeof(g->thought) - 1);
+                        g->happiness += 7;
+                    } else if (g->energy < 35) {
+                        strncpy(g->thought, "Getting tired — could use more benches!", sizeof(g->thought) - 1);
+                    } else {
+                        strncpy(g->thought, "Fun hole! Ready for the next tee!", sizeof(g->thought) - 1);
+                    }
+                    g->thought_timer = 130;
+                    if (g->happiness > 100) g->happiness = 100;
+                    if (g->happiness < 10) g->happiness = 10;
+
+                    if (g->hole_idx + 1 < gs->hole_count && gs->holes[g->hole_idx + 1].active) {
+                        g->hole_idx++;
+                        g->target_x = TO_FIXED(gs->holes[g->hole_idx].tee_gx) + FIXED_HALF;
+                        g->target_y = TO_FIXED(gs->holes[g->hole_idx].tee_gy) + FIXED_HALF;
+                        g->state = GUEST_WALK_TO_TEE;
+                        g->timer = 35;
+                    } else {
+                        /* Visit Pro Shop / Hotel / Marina before departing! */
+                        g->state = GUEST_VISITING_FACILITY;
+                        if (find_feature_near(gs, FEAT_PRO_SHOP, px, py, 95, &fx, &fy)) {
+                            g->target_x = TO_FIXED(fx) + FIXED_HALF;
+                            g->target_y = TO_FIXED(fy) + FIXED_HALF;
+                        } else if (gs->has_clubhouse) {
+                            g->target_x = TO_FIXED(gs->clubhouse_gx + 1) + FIXED_HALF;
+                            g->target_y = TO_FIXED(gs->clubhouse_gy + 2) + FIXED_HALF;
+                        }
+                        g->timer = 35;
+                    }
+                }
+            } else if (g->state == GUEST_VISITING_FACILITY) {
+                int fx = 0, fy = 0;
+                int32_t spend = 0;
+                const char *lbl = "PRO SHOP";
+                if (find_feature_near(gs, FEAT_RESORT_HOTEL, FROM_FIXED(g->x), FROM_FIXED(g->y), 30, &fx, &fy) && (core_rand() & 1)) {
+                    spend = g->is_vip ? 220 : 135;
+                    lbl = "RESORT HOTEL";
+                    strncpy(g->thought, "Booked a suite at the Resort Hotel!", sizeof(g->thought) - 1);
+                } else if (find_feature_near(gs, FEAT_PRO_SHOP, FROM_FIXED(g->x), FROM_FIXED(g->y), 20, &fx, &fy)) {
+                    spend = g->is_vip ? 85 : 42;
+                    lbl = "PRO SHOP";
+                    strncpy(g->thought, "Picked up new clubs at the Pro Shop!", sizeof(g->thought) - 1);
+                } else if (find_feature_near(gs, FEAT_MARINA, FROM_FIXED(g->x), FROM_FIXED(g->y), 40, &fx, &fy)) {
+                    spend = 95;
+                    lbl = "MARINA";
+                    strncpy(g->thought, "Chartering a sunset sail at the Marina!", sizeof(g->thought) - 1);
+                }
+                if (spend > 0) {
+                    gs->club_funds += spend;
+                    gs->revenue_today += spend;
+                    spawn_cash_float(gs, g->x, g->y, spend, lbl);
+                    g->thought_timer = 120;
+                }
+                g->state = GUEST_LEAVING;
+                g->timer = 60;
+            } else {
+                g->active = false;
+            }
+        }
+    }
 }
 #else
+void golf_start_simgolf_career(GolfState *gs, uint32_t seed) { golf_generate_hole_keep_theme(gs, seed); }
+bool golf_auto_route_next_hole(GolfState *gs) { (void)gs; return false; }
+bool golf_hire_staff(GolfState *gs, int32_t staff_type) { (void)gs; (void)staff_type; return false; }
+void golf_adjust_green_fee(GolfState *gs, int32_t delta) { (void)gs; (void)delta; }
+bool golf_upgrade_skill(GolfState *gs, int32_t skill_idx) { (void)gs; (void)skill_idx; return false; }
 void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
     golf_generate_hole_keep_theme(gs, seed);
 }

@@ -66,12 +66,13 @@ static WavClip s_wav_dog_bark;
 static const WavClip *s_active_quote = NULL;
 static uint32_t s_quote_pos = 0;
 
-/* Spaced Random Environmental One-Shot Timers (samples @ 44100 Hz) */
-static int32_t s_env_dog_timer = 44100 * 32;
-static int32_t s_env_werewolf_timer = 44100 * 22;
-static int32_t s_env_shore_timer = 44100 * 10;
-static int32_t s_env_wav_breeze_timer = 44100 * 14;
-static int32_t s_env_wav_bird_timer = 44100 * 9;
+/* Spaced Random Environmental One-Shot Timers (samples @ 44100 Hz) — 3x sparser, zero overlap */
+static int32_t s_env_dog_timer = 44100 * 110;
+static int32_t s_env_werewolf_timer = 44100 * 75;
+static int32_t s_env_shore_timer = 44100 * 38;
+static int32_t s_env_wav_breeze_timer = 44100 * 48;
+static int32_t s_env_wav_bird_timer = 44100 * 30;
+static int32_t s_env_busy_cooldown = 44100 * 12; /* Global non-overlap guard + post-clip quiet gap */
 static float s_rave_target_vol = 0.0f;
 static float s_rave_current_vol = 0.0f;
 static uint32_t s_rave_clock = 0;
@@ -1148,101 +1149,74 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             }
         }
         
-        /* 4d. Spaced High-Fidelity Environmental WAVs (Birds, Dog Bark, Werewolf, Shore, Breeze) */
+        /* 4d. Spaced High-Fidelity Environmental WAVs (-50% volume, 3x lower rate, strict zero-overlap guard) */
+        if (s_active_quote != NULL && s_env_busy_cooldown < AUDIO_SAMPLE_RATE * 8) {
+            s_env_busy_cooldown = AUDIO_SAMPLE_RATE * 8;
+        }
+        if (s_env_busy_cooldown > 0) {
+            s_env_busy_cooldown--;
+        }
         if (!s_intro_music_active && s_intro_music_vol < 0.05f) {
-            /* Bushwood distant dog bark every ~50-90s (soft, atmospheric) */
-            if (s_current_theme == 0 && s_wav_dog_bark.frame_count > 0) {
-                if (--s_env_dog_timer <= 0) {
-                    s_env_dog_timer = AUDIO_SAMPLE_RATE * 50 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 40));
-                    for (int sl = 0; sl < MAX_ACTIVE_VOICES; ++sl) {
-                        if (!s_voices[sl].active) {
-                            s_voices[sl].active = true;
-                            s_voices[sl].type = SFX_DOG_BARK;
-                            s_voices[sl].wav = &s_wav_dog_bark;
-                            s_voices[sl].sample_pos = 0;
-                            s_voices[sl].total_samples = s_wav_dog_bark.frame_count;
-                            s_voices[sl].volume = 0.12f;
-                            s_voices[sl].pan = ((s_audio_rand & 1) ? 0.55f : -0.55f);
-                            break;
-                        }
-                    }
-                }
-            }
-            /* Valkenvania spooky werewolf howl every ~30-55s */
-            if (s_current_theme == 2 && s_wav_werewolf[0].frame_count > 0) {
-                if (--s_env_werewolf_timer <= 0) {
-                    s_env_werewolf_timer = AUDIO_SAMPLE_RATE * 30 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 25));
-                    const WavClip *wc = (s_audio_rand & 1 && s_wav_werewolf[1].frame_count > 0) ? &s_wav_werewolf[1] : &s_wav_werewolf[0];
-                    for (int sl = 0; sl < MAX_ACTIVE_VOICES; ++sl) {
-                        if (!s_voices[sl].active) {
-                            s_voices[sl].active = true;
-                            s_voices[sl].type = SFX_WEREWOLF_HOWL;
-                            s_voices[sl].wav = wc;
-                            s_voices[sl].sample_pos = 0;
-                            s_voices[sl].total_samples = wc->frame_count;
-                            s_voices[sl].volume = 0.15f;
-                            s_voices[sl].pan = audio_noise() * 0.6f;
-                            break;
-                        }
-                    }
-                }
-            }
-            /* Soft spaced songbirds on Bushwood / La Playa every ~14-28s */
-            if (s_current_theme != 2 && s_wav_birds[0].frame_count > 0) {
-                if (--s_env_wav_bird_timer <= 0) {
-                    s_env_wav_bird_timer = AUDIO_SAMPLE_RATE * 14 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 14));
+            if (s_env_dog_timer > 0) s_env_dog_timer--;
+            if (s_env_werewolf_timer > 0) s_env_werewolf_timer--;
+            if (s_env_wav_bird_timer > 0) s_env_wav_bird_timer--;
+            if (s_env_wav_breeze_timer > 0) s_env_wav_breeze_timer--;
+            if (s_env_shore_timer > 0) s_env_shore_timer--;
+
+            /* Only fire ONE ambient clip at a time, with >=14s breathing silence after it finishes */
+            if (s_env_busy_cooldown <= 0) {
+                const WavClip *chosen_env = NULL;
+                GolfSfxType chosen_type = SFX_NONE;
+                float chosen_vol = 0.05f;
+                float chosen_pan = 0.0f;
+
+                if (s_current_theme == 0 && s_wav_dog_bark.frame_count > 0 && s_env_dog_timer <= 0) {
+                    s_env_dog_timer = AUDIO_SAMPLE_RATE * 150 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 120));
+                    chosen_env = &s_wav_dog_bark;
+                    chosen_type = SFX_DOG_BARK;
+                    chosen_vol = 0.055f;
+                    chosen_pan = ((s_audio_rand & 1) ? 0.55f : -0.55f);
+                } else if (s_current_theme == 2 && s_wav_werewolf[0].frame_count > 0 && s_env_werewolf_timer <= 0) {
+                    s_env_werewolf_timer = AUDIO_SAMPLE_RATE * 95 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 75));
+                    chosen_env = ((s_audio_rand & 1) && s_wav_werewolf[1].frame_count > 0) ? &s_wav_werewolf[1] : &s_wav_werewolf[0];
+                    chosen_type = SFX_WEREWOLF_HOWL;
+                    chosen_vol = 0.070f;
+                    chosen_pan = audio_noise() * 0.6f;
+                } else if (s_current_theme != 2 && s_wav_birds[0].frame_count > 0 && s_env_wav_bird_timer <= 0) {
+                    s_env_wav_bird_timer = AUDIO_SAMPLE_RATE * 44 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 42));
                     const WavClip *bc = &s_wav_birds[s_audio_rand % 3];
                     if (bc->frame_count > 0) {
-                        for (int sl = 0; sl < MAX_ACTIVE_VOICES; ++sl) {
-                            if (!s_voices[sl].active) {
-                                s_voices[sl].active = true;
-                                s_voices[sl].type = SFX_NONE;
-                                s_voices[sl].wav = bc;
-                                s_voices[sl].sample_pos = 0;
-                                s_voices[sl].total_samples = bc->frame_count;
-                                s_voices[sl].volume = (s_current_theme == 1) ? 0.09f : 0.13f;
-                                s_voices[sl].pan = audio_noise() * 0.7f;
-                                break;
-                            }
-                        }
+                        chosen_env = bc;
+                        chosen_vol = (s_current_theme == 1) ? 0.042f : 0.062f;
+                        chosen_pan = audio_noise() * 0.65f;
+                    }
+                } else if (s_wav_breeze.frame_count > 0 && s_env_wav_breeze_timer <= 0) {
+                    s_env_wav_breeze_timer = AUDIO_SAMPLE_RATE * 56 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 48));
+                    chosen_env = &s_wav_breeze;
+                    chosen_vol = 0.048f + s_ambient_wind_factor * 0.028f;
+                    chosen_pan = audio_noise() * 0.45f;
+                } else if (s_water_current_vol > 0.015f && (s_wav_shore.frame_count > 0 || s_wav_creek.frame_count > 0) && s_env_shore_timer <= 0) {
+                    s_env_shore_timer = AUDIO_SAMPLE_RATE * 40 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 34));
+                    const WavClip *wc = ((s_audio_rand & 1) && s_wav_creek.frame_count > 0) ? &s_wav_creek : &s_wav_shore;
+                    if (wc->frame_count > 0) {
+                        chosen_env = wc;
+                        chosen_vol = 0.048f + s_water_current_vol * 0.16f;
+                        chosen_pan = audio_noise() * 0.45f;
                     }
                 }
-            }
-            /* Gentle wind gusts every ~18-34s scaled softly by course wind */
-            if (s_wav_breeze.frame_count > 0) {
-                if (--s_env_wav_breeze_timer <= 0) {
-                    s_env_wav_breeze_timer = AUDIO_SAMPLE_RATE * 18 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 16));
+
+                if (chosen_env != NULL && chosen_env->frame_count > 0) {
                     for (int sl = 0; sl < MAX_ACTIVE_VOICES; ++sl) {
                         if (!s_voices[sl].active) {
                             s_voices[sl].active = true;
-                            s_voices[sl].type = SFX_NONE;
-                            s_voices[sl].wav = &s_wav_breeze;
+                            s_voices[sl].type = chosen_type;
+                            s_voices[sl].wav = chosen_env;
                             s_voices[sl].sample_pos = 0;
-                            s_voices[sl].total_samples = s_wav_breeze.frame_count;
-                            s_voices[sl].volume = 0.10f + s_ambient_wind_factor * 0.06f;
-                            s_voices[sl].pan = audio_noise() * 0.5f;
+                            s_voices[sl].total_samples = chosen_env->frame_count;
+                            s_voices[sl].volume = chosen_vol;
+                            s_voices[sl].pan = chosen_pan;
+                            s_env_busy_cooldown = (int32_t)chosen_env->frame_count + AUDIO_SAMPLE_RATE * 14;
                             break;
-                        }
-                    }
-                }
-            }
-            /* Shore water lapping & babbling creek every ~12-22s when close to water */
-            if (s_water_current_vol > 0.015f && (s_wav_shore.frame_count > 0 || s_wav_creek.frame_count > 0)) {
-                if (--s_env_shore_timer <= 0) {
-                    s_env_shore_timer = AUDIO_SAMPLE_RATE * 12 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 10));
-                    const WavClip *wc = ((s_audio_rand & 1) && s_wav_creek.frame_count > 0) ? &s_wav_creek : &s_wav_shore;
-                    if (wc->frame_count > 0) {
-                        for (int sl = 0; sl < MAX_ACTIVE_VOICES; ++sl) {
-                            if (!s_voices[sl].active) {
-                                s_voices[sl].active = true;
-                                s_voices[sl].type = SFX_NONE;
-                                s_voices[sl].wav = wc;
-                                s_voices[sl].sample_pos = 0;
-                                s_voices[sl].total_samples = wc->frame_count;
-                                s_voices[sl].volume = 0.10f + s_water_current_vol * 0.35f;
-                                s_voices[sl].pan = audio_noise() * 0.5f;
-                                break;
-                            }
                         }
                     }
                 }
@@ -1285,10 +1259,10 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         float duck_target = 1.0f;
         if (s_active_quote != NULL && s_active_quote->samples != NULL) {
             if (s_quote_pos < s_active_quote->frame_count) {
-                quote_l = ((float)s_active_quote->samples[s_quote_pos * 2 + 0] / 32768.0f) * 0.48f;
-                quote_r = ((float)s_active_quote->samples[s_quote_pos * 2 + 1] / 32768.0f) * 0.48f;
+                quote_l = ((float)s_active_quote->samples[s_quote_pos * 2 + 0] / 32768.0f) * 0.32f;
+                quote_r = ((float)s_active_quote->samples[s_quote_pos * 2 + 1] / 32768.0f) * 0.32f;
                 s_quote_pos++;
-                duck_target = 0.78f;
+                duck_target = 0.80f;
             } else {
                 s_active_quote = NULL;
                 s_quote_pos = 0;
@@ -1323,8 +1297,8 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         float course_gate = 1.0f - s_intro_music_vol;
         if (course_gate < 0.0f) course_gate = 0.0f;
 
-        /* La Playa Burning Man Pulsing Rave Music */
-        float rave_t = (s_current_theme == 1) ? ((0.09f + s_rave_target_vol * 0.20f) * course_gate) : 0.0f;
+        /* La Playa Burning Man Pulsing Rave Music (softened background level) */
+        float rave_t = (s_current_theme == 1) ? ((0.045f + s_rave_target_vol * 0.10f) * course_gate) : 0.0f;
         s_rave_current_vol += (rave_t - s_rave_current_vol) * 0.00008f;
         if (s_rave_current_vol > 0.001f && s_wav_rave.samples != NULL && s_wav_rave.frame_count > 0) {
             uint32_t f_idx = s_rave_clock % s_wav_rave.frame_count;
@@ -1333,8 +1307,8 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             s_rave_clock++;
         }
 
-        /* Bushwood / Valkenvania warm lounge music */
-        float l_target = (s_lounge_music_on && s_current_theme != 1) ? (0.20f * course_gate) : 0.0f;
+        /* Bushwood / Valkenvania warm lounge music (softened background level) */
+        float l_target = (s_lounge_music_on && s_current_theme != 1) ? (0.12f * course_gate) : 0.0f;
         s_lounge_vol += (l_target - s_lounge_vol) * 0.00008f;
         if (s_lounge_vol > 0.001f) {
             const WavClip *lclip = (s_current_theme == 2) ? &s_wav_lounge_valk : &s_wav_lounge_bushwood;
@@ -1351,12 +1325,12 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             s_lounge_clock++;
         }
         
-        /* Master Mix (Warm gentle 1-pole roll-off on ambient bed, soft SFX & blended voices) */
+        /* Master Mix (-50% background bed, warm gentle 1-pole roll-off) */
         bool have_env_wavs = (s_wav_breeze.frame_count > 0 && s_wav_birds[0].frame_count > 0);
-        float raw_env_l = have_env_wavs ? (water_sample * 0.12f + clubhouse_sample * 0.18f)
-                                        : (water_sample * 0.30f + clubhouse_sample * 0.25f + gurgle_left * 0.35f + breeze_left * 0.35f + bird_left * 0.30f);
-        float raw_env_r = have_env_wavs ? (water_sample * 0.12f + clubhouse_sample * 0.18f)
-                                        : (water_sample * 0.30f + clubhouse_sample * 0.25f + gurgle_right * 0.35f + breeze_right * 0.35f + bird_right * 0.30f);
+        float raw_env_l = have_env_wavs ? (water_sample * 0.05f + clubhouse_sample * 0.07f)
+                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_left * 0.16f + breeze_left * 0.16f + bird_left * 0.14f);
+        float raw_env_r = have_env_wavs ? (water_sample * 0.05f + clubhouse_sample * 0.07f)
+                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_right * 0.16f + breeze_right * 0.16f + bird_right * 0.14f);
         s_env_lp_l = s_env_lp_l * 0.82f + raw_env_l * 0.18f;
         s_env_lp_r = s_env_lp_r * 0.82f + raw_env_r * 0.18f;
         float left  = (s_env_lp_l + music_left) * s_duck_cur + sfx_mix_left + quote_l;
@@ -1573,6 +1547,16 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
         SDL_LockAudio();
     }
     
+    bool is_bg_npc_sfx = (sfx == SFX_FIST_FIGHT || sfx == SFX_GUMBALL_CRASH ||
+                          sfx == SFX_BEVERAGE_WHISTLE || sfx == SFX_GOPHER_CHUCKLE ||
+                          sfx == SFX_DOG_BARK || sfx == SFX_WEREWOLF_HOWL || sfx == SFX_ZOMBIE);
+    if (is_bg_npc_sfx && (s_active_quote != NULL || s_env_busy_cooldown > 0)) {
+        /* Suppress overlapping background NPC noises so sounds never collide */
+        if (s_audio_device != 0) SDL_UnlockAudioDevice(s_audio_device);
+        else SDL_UnlockAudio();
+        return;
+    }
+
     /* Find free voice slot or oldest voice */
     int best_slot = -1;
     uint32_t max_pos = 0;
@@ -1600,13 +1584,23 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
         if (v->wav) {
             v->total_samples = v->wav->frame_count;
             switch (sfx) {
-                case SFX_SWING_DRIVER:   v->volume = 0.78f; break;
-                case SFX_SWING_IRON:     v->volume = 0.72f; break;
-                case SFX_CUP_SINK:       v->volume = 0.80f; break;
-                case SFX_CARL_EXPLOSION: v->volume = 0.85f; break;
-                case SFX_SHOTGUN:        v->volume = 0.82f; break;
-                case SFX_UI_CLICK:       v->volume = 0.42f; break;
-                default:                 v->volume = 0.62f; break;
+                case SFX_SWING_DRIVER:     v->volume = 0.78f; break;
+                case SFX_SWING_IRON:       v->volume = 0.72f; break;
+                case SFX_CUP_SINK:         v->volume = 0.80f; break;
+                case SFX_CARL_EXPLOSION:   v->volume = 0.75f; break;
+                case SFX_SHOTGUN:          v->volume = 0.72f; break;
+                case SFX_UI_CLICK:         v->volume = 0.38f; break;
+                case SFX_FIST_FIGHT:
+                case SFX_GUMBALL_CRASH:
+                case SFX_BEVERAGE_WHISTLE:
+                case SFX_GOPHER_CHUCKLE:
+                case SFX_DOG_BARK:
+                case SFX_WEREWOLF_HOWL:
+                case SFX_ZOMBIE:
+                    v->volume = 0.24f;
+                    s_env_busy_cooldown = (int32_t)v->wav->frame_count + AUDIO_SAMPLE_RATE * 10;
+                    break;
+                default:                   v->volume = 0.54f; break;
             }
         } else {
             switch (sfx) {
@@ -1669,6 +1663,7 @@ void golf_audio_play_caddy_quote(int index) {
     else SDL_LockAudio();
     s_active_quote = &s_caddy_quotes[idx];
     s_quote_pos = 0;
+    s_env_busy_cooldown = (int32_t)s_caddy_quotes[idx].frame_count + AUDIO_SAMPLE_RATE * 10;
     if (s_audio_device != 0) SDL_UnlockAudioDevice(s_audio_device);
     else SDL_UnlockAudio();
 }
@@ -1678,8 +1673,11 @@ void golf_audio_play_voice_quote(GolfVoiceQuoteId quote_id) {
     if (s_voice_quotes[quote_id].samples == NULL) return;
     if (s_audio_device != 0) SDL_LockAudioDevice(s_audio_device);
     else SDL_LockAudio();
-    s_active_quote = &s_voice_quotes[quote_id];
-    s_quote_pos = 0;
+    if (s_active_quote == NULL && s_env_busy_cooldown <= 0) {
+        s_active_quote = &s_voice_quotes[quote_id];
+        s_quote_pos = 0;
+        s_env_busy_cooldown = (int32_t)s_voice_quotes[quote_id].frame_count + AUDIO_SAMPLE_RATE * 12;
+    }
     if (s_audio_device != 0) SDL_UnlockAudioDevice(s_audio_device);
     else SDL_UnlockAudio();
 }

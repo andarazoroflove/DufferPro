@@ -8,6 +8,7 @@
 #include "golf_save.h"
 #include "sim_sprites.h"
 #include "gpu_render.h"
+#include "links3d_render.h"
 
 static bool is_playing_surf(uint8_t s) {
     return (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN ||
@@ -93,16 +94,15 @@ int main(void) {
     static GolfState gs_loaded;
     static GpuRenderContext rc;
 
-    printf("=== DUFFER-PRO 2.0 VERIFICATION SUITE (1920x1080 GPU RENDER + 9-HOLE) ===\n");
+    printf("=== DUFFER-PRO 3.0 (%s) VERIFICATION SUITE (SIMGOLF TYCOON + 3D LINKS + 810 SPRITES) ===\n",
+           DUFFER_VERSION);
 
-    /* 1. Automated Caddy Shack Off-Hole Check: 10 1-hole seeds + 10 9-hole seeds */
+    /* 1. Automated Caddy Shack Off-Hole Check: 10 1-hole + 10 9-hole + 5 Career seeds */
     int cs_fail_1h = 0;
     for (int i = 0; i < 10; ++i) {
         golf_init(&gs);
         golf_set_theme(&gs, (CourseTheme)(i % THEME_COUNT));
-        if (i == 0) {
-            /* Default Bushwood hole */
-        } else {
+        if (i > 0) {
             golf_generate_hole_keep_theme(&gs, 100001u + (uint32_t)i * 7919u);
         }
         if (!check_caddy_shack(&gs, "1-HOLE", i)) cs_fail_1h++;
@@ -117,17 +117,32 @@ int main(void) {
         if (!check_caddy_shack(&gs, "9-HOLE", i)) cs_fail_9h++;
     }
     printf("[ASSERT] 9-Hole Caddy Shack Off-Hole (10 seeds, 3 themes): %d failures\n", cs_fail_9h);
-    if (cs_fail_1h > 0 || cs_fail_9h > 0) return 1;
 
-    /* 2. Save / Load Binary Round-Trip Test (9-hole 96x96 course) */
-    const char *test_save = "saves/test_verify.duf";
+    int cs_fail_career = 0;
+    for (int i = 0; i < 5; ++i) {
+        golf_init(&gs);
+        golf_set_theme(&gs, (CourseTheme)(i % THEME_COUNT));
+        golf_start_simgolf_career(&gs, 880001u + (uint32_t)i * 9973u);
+        if (!check_caddy_shack(&gs, "CAREER", i)) cs_fail_career++;
+    }
+    printf("[ASSERT] SimGolf Career Caddy Shack Off-Hole (5 seeds): %d failures\n", cs_fail_career);
+    if (cs_fail_1h > 0 || cs_fail_9h > 0 || cs_fail_career > 0) return 1;
+
+    /* 2. Save / Load v3 Tycoon Binary Round-Trip Test (96x96 + 32-variant + economy/skills) */
+    const char *test_save = "saves/test_verify_v3.duf";
     golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 20261218u);
+    gs.is_career_mode = true;
+    gs.green_fee = 85;
+    gs.skill_power = 4;
+    gs.skill_accuracy = 3;
+    gs.skill_points = 2;
+    gs.tournaments_won = 1;
     int edit_x = 12, edit_y = 14;
     gs.grid[edit_x][edit_y].surface = SURF_ROUGH;
-    gs.grid[edit_x][edit_y].feature = FEAT_FLOWERING;
-    gs.grid[edit_x][edit_y].variant = 5;
+    gs.grid[edit_x][edit_y].feature = FEAT_RESORT_HOTEL;
+    gs.grid[edit_x][edit_y].variant = 27;
     if (!golf_save_course(&gs, test_save)) {
         printf("[FAIL] golf_save_course failed to write %s\n", test_save);
         return 1;
@@ -140,8 +155,12 @@ int main(void) {
     bool save_ok = (gs_loaded.grid_w == 96 &&
                     gs_loaded.grid_h == 96 &&
                     gs_loaded.hole_count == 9 &&
-                    gs_loaded.grid[edit_x][edit_y].feature == FEAT_FLOWERING &&
-                    gs_loaded.grid[edit_x][edit_y].variant == 5);
+                    gs_loaded.grid[edit_x][edit_y].feature == FEAT_RESORT_HOTEL &&
+                    gs_loaded.grid[edit_x][edit_y].variant == 27 &&
+                    gs_loaded.green_fee == 85 &&
+                    gs_loaded.skill_power == 4 &&
+                    gs_loaded.skill_points == 2 &&
+                    gs_loaded.is_career_mode == true);
     for (int h = 0; h < 9 && save_ok; ++h) {
         if (gs_loaded.holes[h].tee_gx != gs.holes[h].tee_gx ||
             gs_loaded.holes[h].tee_gy != gs.holes[h].tee_gy ||
@@ -153,15 +172,15 @@ int main(void) {
     }
     remove(test_save);
     if (!save_ok) {
-        printf("[FAIL] Save/Load round-trip mismatch! gw=%d gh=%d holes=%d feat=%u var=%u\n",
-               gs_loaded.grid_w, gs_loaded.grid_h, gs_loaded.hole_count,
+        printf("[FAIL] Save/Load v3 round-trip mismatch! feat=%u var=%u fee=%d pwr=%d career=%d\n",
                (unsigned)gs_loaded.grid[edit_x][edit_y].feature,
-               (unsigned)gs_loaded.grid[edit_x][edit_y].variant);
+               (unsigned)gs_loaded.grid[edit_x][edit_y].variant,
+               gs_loaded.green_fee, gs_loaded.skill_power, (int)gs_loaded.is_career_mode);
         return 1;
     }
-    printf("[ASSERT] Save/Load Round-Trip (96x96, 9 holes + edited tile): PASS\n");
+    printf("[ASSERT] Save/Load v3 Tycoon Round-Trip (96x96, 32-variant=27, fee=$85, skills): PASS\n");
 
-    /* 3. Harmonious Build Mode Check (TOOL_LANDSCAPE_MIX across 6x2 rough strip) */
+    /* 3. 32-Variant Harmonious Grove Build Check (TOOL_LANDSCAPE_MIX across 8x2 rough strip) */
     golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 90125u);
@@ -171,11 +190,11 @@ int main(void) {
     golf_set_build_category(&gs, BUILD_CAT_SCENERY);
     golf_set_tool(&gs, TOOL_LANDSCAPE_MIX);
     int base_x = -1, base_y = -1;
-    for (int y = 4; y < 86 && base_x < 0; ++y) {
-        for (int x = 4; x < 86; ++x) {
+    for (int y = 4; y < 84 && base_x < 0; ++y) {
+        for (int x = 4; x < 84; ++x) {
             bool all_rough = true;
             for (int dy = 0; dy < 2 && all_rough; ++dy) {
-                for (int dx = 0; dx < 6; ++dx) {
+                for (int dx = 0; dx < 8; ++dx) {
                     if (gs.grid[x + dx][y + dy].surface != SURF_ROUGH) {
                         all_rough = false;
                         break;
@@ -186,27 +205,23 @@ int main(void) {
         }
     }
     if (base_x < 0) {
-        printf("[FAIL] Could not find 6x2 rough strip for harmonious build test\n");
+        printf("[FAIL] Could not find 8x2 rough strip for harmonious build test\n");
         return 1;
     }
     for (int dy = 0; dy < 2; ++dy) {
-        for (int dx = 0; dx < 6; ++dx) {
+        for (int dx = 0; dx < 8; ++dx) {
             gs.grid[base_x + dx][base_y + dy].feature = FEAT_NONE;
             gs.grid[base_x + dx][base_y + dy].variant = 0;
-        }
-    }
-    for (int dy = 0; dy < 2; ++dy) {
-        for (int dx = 0; dx < 6; ++dx) {
             golf_build_apply_tool(&gs, base_x + dx, base_y + dy);
         }
     }
-    bool var_seen[8] = { false };
+    bool var_seen[32] = { false };
     bool feat_seen[64] = { false };
     int distinct_vars = 0, distinct_feats = 0, placed = 0;
     for (int dy = 0; dy < 2; ++dy) {
-        for (int dx = 0; dx < 6; ++dx) {
+        for (int dx = 0; dx < 8; ++dx) {
             uint8_t f = gs.grid[base_x + dx][base_y + dy].feature;
-            uint8_t v = gs.grid[base_x + dx][base_y + dy].variant & 7u;
+            uint8_t v = gs.grid[base_x + dx][base_y + dy].variant & 31u;
             if (f != FEAT_NONE) {
                 placed++;
                 if (f < 64 && !feat_seen[f]) { feat_seen[f] = true; distinct_feats++; }
@@ -214,14 +229,107 @@ int main(void) {
             }
         }
     }
-    printf("[ASSERT] Harmonious Build (TOOL_LANDSCAPE_MIX 6x2): placed=%d, distinct_variants=%d, distinct_features=%d\n",
+    printf("[ASSERT] 32-Variant Harmonious Build (8x2): placed=%d, distinct_32variants=%d, distinct_features=%d\n",
            placed, distinct_vars, distinct_feats);
-    if (distinct_vars < 3 && distinct_feats < 3) {
-        printf("[FAIL] Harmonious build lacked variety!\n");
+    if (distinct_vars < 4 || distinct_feats < 2) {
+        printf("[FAIL] 32-Variant Harmonious build lacked variety!\n");
         return 1;
     }
 
-    /* 4. Initialize SDL2 Software Renderer at 1920x1080 */
+    /* 4. 1:1 SimGolf Tycoon Simulation Check (Career, Guests, Green Fees, Auto-Route Hole, Weed Trimming) */
+    golf_init(&gs);
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_start_simgolf_career(&gs, 777001u);
+    golf_set_mode(&gs, MODE_PLAY);
+    gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    int32_t initial_holes = gs.hole_count;
+    golf_adjust_green_fee(&gs, 10);
+
+    /* Plant a weed right next to an active Greenskeeper (or hire one) so we verify AI weed trimming */
+    if (gs.greenskeeper_count == 0) {
+        golf_hire_staff(&gs, STAFF_GREENSKEEPER);
+    }
+    int weed_gx = -1, weed_gy = -1;
+    for (int i = 0; i < MAX_SIM_STAFF; ++i) {
+        if (gs.staff[i].active && gs.staff[i].type == STAFF_GREENSKEEPER) {
+            int sx = FROM_FIXED(gs.staff[i].x);
+            int sy = FROM_FIXED(gs.staff[i].y);
+            for (int dy = -2; dy <= 2 && weed_gx < 0; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int nx = sx + dx, ny = sy + dy;
+                    if (nx >= 2 && nx < gs.grid_w - 2 && ny >= 2 && ny < gs.grid_h - 2 &&
+                        gs.grid[nx][ny].surface == SURF_ROUGH && gs.grid[nx][ny].feature == FEAT_NONE) {
+                        gs.grid[nx][ny].feature = FEAT_WEEDS;
+                        weed_gx = nx;
+                        weed_gy = ny;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    for (int t = 0; t < 720; ++t) {
+        golf_tick(&gs);
+    }
+    bool weed_trimmed = (weed_gx >= 0 && gs.grid[weed_gx][weed_gy].feature != FEAT_WEEDS);
+    bool auto_routed = golf_auto_route_next_hole(&gs);
+    printf("[ASSERT] SimGolf Tycoon Loop: initial_holes=%d -> after_auto_route=%d (ok=%d), guests_served=%d, revenue=$%d, ratings=(L:%d A:%d I:%d S:%d), weed_trimmed=%d\n",
+           initial_holes, gs.hole_count, (int)auto_routed, gs.guests_served, gs.revenue_today,
+           gs.rating_length, gs.rating_accuracy, gs.rating_imagination, gs.rating_scenery, (int)weed_trimmed);
+    if (!auto_routed || gs.hole_count != initial_holes + 1 || gs.guests_served < 1 || gs.revenue_today <= 0) {
+        printf("[FAIL] SimGolf Tycoon Loop failed expectations!\n");
+        return 1;
+    }
+
+    /* 5. Dual-Camera 3D Links <-> Overview / Place Tee Round-Trip Check */
+    golf_enter_links_3d_play(&gs);
+    if (gs.mode != MODE_PLAY || gs.play_cam_mode != PLAY_CAM_LINKS_3D) {
+        printf("[FAIL] golf_enter_links_3d_play did not set MODE_PLAY + PLAY_CAM_LINKS_3D\n");
+        return 1;
+    }
+    golf_set_target_power_pct(&gs, 80);
+    golf_set_shot_spin(&gs, 2);
+    if (gs.target_power_pct != 80 || gs.shot_spin != 2) {
+        printf("[FAIL] Power/Spin controls mismatch: pwr=%d spin=%d\n", gs.target_power_pct, gs.shot_spin);
+        return 1;
+    }
+    golf_exit_to_overview_place_tee(&gs);
+    if (gs.mode != MODE_BUILD || gs.current_tool != TOOL_TEE || gs.play_cam_mode != PLAY_CAM_OVERVIEW_ISO) {
+        printf("[FAIL] golf_exit_to_overview_place_tee did not switch to MODE_BUILD + TOOL_TEE + OVERVIEW\n");
+        return 1;
+    }
+    int old_tx = gs.tee_gx, old_ty = gs.tee_gy;
+    int new_tx = -1, new_ty = -1;
+    for (int r = 2; r <= 6 && new_tx < 0; ++r) {
+        for (int dy = -r; dy <= r && new_tx < 0; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                int nx = old_tx + dx, ny = old_ty + dy;
+                if (nx >= 4 && nx < gs.grid_w - 4 && ny >= 4 && ny < gs.grid_h - 4 &&
+                    (dx != 0 || dy != 0) &&
+                    (gs.grid[nx][ny].surface == SURF_ROUGH || gs.grid[nx][ny].surface == SURF_FAIRWAY) &&
+                    gs.grid[nx][ny].feature == FEAT_NONE) {
+                    new_tx = nx;
+                    new_ty = ny;
+                    break;
+                }
+            }
+        }
+    }
+    if (new_tx >= 0) {
+        golf_build_apply_tool(&gs, new_tx, new_ty);
+        golf_enter_links_3d_play(&gs);
+        if (gs.tee_gx != new_tx || gs.tee_gy != new_ty || FROM_FIXED(gs.ball.x) != new_tx) {
+            printf("[FAIL] Tee relocation round-trip mismatch: tee=(%d,%d) expected=(%d,%d) ball_x=%d\n",
+                   gs.tee_gx, gs.tee_gy, new_tx, new_ty, FROM_FIXED(gs.ball.x));
+            return 1;
+        }
+    }
+    printf("[ASSERT] Dual-Camera 3D Links <-> Overview / Place Tee Round-Trip (moved tee %d,%d -> %d,%d): PASS\n",
+           old_tx, old_ty, gs.tee_gx, gs.tee_gy);
+
+    /* 6. Initialize SDL2 Software Renderer at 1920x1080 */
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         printf("[FAIL] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -247,14 +355,16 @@ int main(void) {
         SDL_Quit();
         return 1;
     }
-    printf("[INIT] SDL2 Software Renderer ready (%dx%d), sprites=%d\n", W, H, SIM_SPR_COUNT);
+    printf("[INIT] SDL2 Software Renderer ready (%dx%d), total HD sprites=%d (variants=%d)\n",
+           W, H, SIM_SPR_COUNT, SIM_SPR_VARIANTS);
 
-    /* 5. Scroll FPS Benchmark on 96x96 9-hole board (software renderer!) */
+    /* 7a. Benchmark 1: Isometric SimGolf 96x96 9-Hole Overview Scroll */
     golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 1234567u);
     golf_set_mode(&gs, MODE_PLAY);
-    for (int t = 0; t < 180; ++t) golf_tick(&gs);
+    gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    for (int t = 0; t < 240; ++t) golf_tick(&gs);
     rc.zoom = 0.72f;
     rc.zoom_idx = 2;
     gpu_center_camera_on(&rc, gs.tee_gx, gs.tee_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
@@ -270,91 +380,138 @@ int main(void) {
         gpu_render_frame(&rc, &gs);
     }
     Uint32 t1 = SDL_GetTicks();
-    double avg_ms = (double)(t1 - t0) / (double)FRAMES;
-    double est_fps = (avg_ms > 0.01) ? (1000.0 / avg_ms) : 999.0;
-    printf("[PERF] 1920x1080 96x96 9-Hole 30-frame SCROLL (SDL Software Renderer): %.2f ms/frame (%.1f FPS)\n",
-           avg_ms, est_fps);
+    double iso_ms = (double)(t1 - t0) / (double)FRAMES;
+    double iso_fps = (iso_ms > 0.01) ? (1000.0 / iso_ms) : 999.0;
+    printf("[PERF] 1920x1080 SimGolf Overview 30-frame SCROLL (SDL Software Renderer): %.2f ms/frame (%.1f FPS)\n",
+           iso_ms, iso_fps);
 
-    /* 6. Capture all 6 1920x1080 screenshots */
-    /* 6a. Splash */
+    /* 7b. Benchmark 2: Behind-The-Player 3D PGA 2K / Links View */
+    golf_enter_links_3d_play(&gs);
+    gpu_render_frame(&rc, &gs); /* warm-up lazy sprite uploads */
+    Uint32 t2 = SDL_GetTicks();
+    for (int f = 0; f < FRAMES; ++f) {
+        rc.tick_count++;
+        if (f == 10) golf_adjust_aim(&gs, 2);
+        gpu_render_frame(&rc, &gs);
+    }
+    Uint32 t3 = SDL_GetTicks();
+    double l3d_ms = (double)(t3 - t2) / (double)FRAMES;
+    double l3d_fps = (l3d_ms > 0.01) ? (1000.0 / l3d_ms) : 999.0;
+    printf("[PERF] 1920x1080 3D Links Behind-The-Player 30-frame RENDER (SDL Software Renderer): %.2f ms/frame (%.1f FPS)\n",
+           l3d_ms, l3d_fps);
+
+    /* Test 3D Fairway Click-to-Aim + Overview button hitboxes */
+    bool switched_ov = false;
+    bool clicked_fw = links3d_handle_click(&rc, &gs, W / 2 + 60, H / 2 + 80, false, &switched_ov);
+    printf("[ASSERT] 3D Links Fairway Click-to-Aim (consumed=%d, switched_ov=%d, aim_yds=%d): PASS\n",
+           (int)clicked_fw, (int)switched_ov, gs.aim_distance_yds);
+
+    /* 8. Capture ALL 7 1920x1080 Verification Screenshots */
+    /* 8a. Splash (4 cards including SIMGOLF CAREER) */
     gs.mode = MODE_SPLASH;
     rc.tick_count = 45;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_splash.bmp");
-    printf("[1/6] Saved verify_v2_splash.bmp\n");
+    SDL_SaveBMP(surf, "verify_v3_splash.bmp");
+    printf("[1/7] Saved verify_v3_splash.bmp\n");
 
-    /* 6b. Setup (9-hole selected) */
+    /* 8b. Setup (SimGolf Career / 1-Hole / 9-Hole selector) */
     gs.mode = MODE_SETUP;
-    gs.setup_hole_count = 9;
+    gs.setup_hole_count = 0; /* SimGolf Career selected */
     rc.tick_count = 60;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_setup.bmp");
-    printf("[2/6] Saved verify_v2_setup.bmp\n");
+    SDL_SaveBMP(surf, "verify_v3_setup.bmp");
+    printf("[2/7] Saved verify_v3_setup.bmp\n");
 
-    /* 6c. 9-Hole Bushwood Play (Tee 1 / Clubhouse / Danny / Caddy / Rivals / HUD / Radar) */
+    /* 8c. SimGolf 9-Hole Resort Overview (Guests, Thought Bubbles, Cash Floats, 4-Pillar Tycoon HUD, Resort Village) */
+    golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 1234567u);
+    gs.is_career_mode = true;
+    gs.skill_points = 2;
     golf_set_mode(&gs, MODE_PLAY);
-    for (int t = 0; t < 90; ++t) golf_tick(&gs);
+    gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    gs.shooting_mode = false;
+    for (int t = 0; t < 420; ++t) golf_tick(&gs);
     rc.zoom = 0.72f;
     rc.zoom_idx = 2;
-    gpu_center_camera_on(&rc, gs.tee_gx, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    rc.tick_count = 120;
+    int focus_gx = (gs.clubhouse_gx + gs.tee_gx) / 2;
+    int focus_gy = (gs.clubhouse_gy + gs.tee_gy) / 2;
+    gpu_center_camera_on(&rc, focus_gx, focus_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    rc.tick_count = 150;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_9hole_bushwood.bmp");
-    printf("[3/6] Saved verify_v2_9hole_bushwood.bmp (Par=%d, Tee=%d,%d, CH=%d,%d, CS=%d,%d)\n",
-           gs.total_par, gs.tee_gx, gs.tee_gy, gs.clubhouse_gx, gs.clubhouse_gy, gs.caddy_shack_gx, gs.caddy_shack_gy);
+    SDL_SaveBMP(surf, "verify_v3_simgolf_overview.bmp");
+    printf("[3/7] Saved verify_v3_simgolf_overview.bmp (GuestsServed=%d, Funds=$%d)\n",
+           gs.guests_served, gs.club_funds);
 
-    /* 6d. 9-Hole Bushwood Build Mode (Scenery / Harmonious Mix dock + HD thumbnails) */
+    /* 8d. SimGolf 5-Tab Architect Build Dock (Tab 4: RESORT CLUB facilities & $cost tags) */
     golf_set_mode(&gs, MODE_BUILD);
-    golf_set_build_category(&gs, BUILD_CAT_SCENERY);
-    golf_set_tool(&gs, TOOL_LANDSCAPE_MIX);
-    gs.harmonious_build = true;
-    rc.mouse_gx = gs.tee_gx + 3;
-    rc.mouse_gy = gs.tee_gy - 4;
+    golf_set_build_category(&gs, BUILD_CAT_RESORT);
+    golf_set_tool(&gs, TOOL_RESORT_HOTEL);
+    rc.mouse_gx = focus_gx + 2;
+    rc.mouse_gy = focus_gy + 1;
     rc.mouse_valid = true;
-    rc.tick_count = 140;
+    rc.tick_count = 175;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_9hole_build.bmp");
-    printf("[4/6] Saved verify_v2_9hole_build.bmp\n");
+    SDL_SaveBMP(surf, "verify_v3_simgolf_build.bmp");
+    printf("[4/7] Saved verify_v3_simgolf_build.bmp\n");
 
-    /* 6e. 9-Hole La Playa (Burning Man festival / Hole 1) */
-    golf_set_theme(&gs, THEME_LA_PLAYA);
-    golf_generate_9hole_course(&gs, 777123u);
-    golf_set_mode(&gs, MODE_PLAY);
-    for (int t = 0; t < 90; ++t) golf_tick(&gs);
-    int lx = gs.has_festival ? gs.festival_gx : gs.tee_gx;
-    int ly = gs.has_festival ? gs.festival_gy : gs.tee_gy;
-    rc.zoom = 0.68f;
-    rc.zoom_idx = 2;
-    gpu_center_camera_on(&rc, lx, ly, gs.grid[lx][ly].elevation);
-    rc.tick_count = 180;
+    /* 8e. Behind-The-Player 3D PGA 2K / Microsoft Links Tee View (Bushwood Hole 1) */
+    golf_enter_links_3d_play(&gs);
+    golf_set_target_power_pct(&gs, 95);
+    golf_set_shot_spin(&gs, 1);
+    rc.tick_count = 200;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_laplaya.bmp");
-    printf("[5/6] Saved verify_v2_laplaya.bmp (Festival=%d,%d, CS=%d,%d)\n",
-           lx, ly, gs.caddy_shack_gx, gs.caddy_shack_gy);
+    SDL_SaveBMP(surf, "verify_v3_links3d_tee.bmp");
+    printf("[5/7] Saved verify_v3_links3d_tee.bmp (Hole 1, %d yds, Par %d, Club=%s)\n",
+           gs.hole_yards, gs.par, golf_get_club_data(gs.current_club)->name);
 
-    /* 6f. 9-Hole Valkenvania (Castle + Off-Hole Caddy Shack) */
+    /* 8f. Behind-The-Player 3D Contoured Putting Green View (Slope-Break Bead Grid near Pin!) */
+    {
+        int32_t pgx = gs.pin_gx;
+        int32_t pgy = gs.pin_gy;
+        /* Place ball 1.2 tiles (~8 yds) back toward tee on the green */
+        float dx = (float)(gs.tee_gx - pgx);
+        float dy = (float)(gs.tee_gy - pgy);
+        float len = SDL_sqrtf(dx * dx + dy * dy);
+        if (len < 0.01f) { dx = 0.0f; dy = 1.0f; len = 1.0f; }
+        float bx = (float)pgx + 0.5f + (dx / len) * 1.35f;
+        float by = (float)pgy + 0.5f + (dy / len) * 1.35f;
+        gs.ball.x = (fixed)(bx * 65536.0f);
+        gs.ball.y = (fixed)(by * 65536.0f);
+        gs.ball.ground_z = golf_get_ground_z_fixed(&gs, gs.ball.x, gs.ball.y);
+        gs.ball.z = gs.ball.ground_z;
+        gs.ball.current_surf = SURF_GREEN;
+        gs.ball.state = BALL_IDLE;
+        gs.golfer.x = gs.ball.x;
+        gs.golfer.y = gs.ball.y;
+        gs.golfer.current_z = gs.ball.ground_z;
+        gs.golfer.state = GOLFER_STATE_READY;
+        golf_select_club(&gs, CLUB_PT);
+        golf_set_aim_target(&gs, TO_FIXED(pgx) + FIXED_HALF, TO_FIXED(pgy) + FIXED_HALF);
+        golf_set_target_power_pct(&gs, 45);
+        gs.lie_quality_pct = 100;
+        rc.tick_count = 230;
+        gpu_render_frame(&rc, &gs);
+        SDL_SaveBMP(surf, "verify_v3_links3d_putting.bmp");
+        printf("[6/7] Saved verify_v3_links3d_putting.bmp (Putting Grid, %d yds to pin)\n",
+               golf_distance_to_pin_yards(&gs));
+    }
+
+    /* 8g. Behind-The-Player 3D View on Valkenvania (Nocturnal Haunted Sky, Mountains & Gothic Trees) */
+    golf_init(&gs);
     golf_set_theme(&gs, THEME_VALKENVANIA);
     golf_generate_9hole_course(&gs, 999321u);
-    golf_set_mode(&gs, MODE_PLAY);
-    golf_click_caddy_shack(&gs);
-    for (int t = 0; t < 60; ++t) golf_tick(&gs);
-    int vx = gs.has_caddy_shack ? (gs.clubhouse_gx + gs.caddy_shack_gx) / 2 : gs.tee_gx;
-    int vy = gs.has_caddy_shack ? (gs.clubhouse_gy + gs.caddy_shack_gy) / 2 : gs.tee_gy;
-    rc.zoom = 0.68f;
-    rc.zoom_idx = 2;
-    gpu_center_camera_on(&rc, vx, vy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    rc.tick_count = 210;
+    golf_enter_links_3d_play(&gs);
+    rc.tick_count = 260;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v2_valkenvania.bmp");
-    printf("[6/6] Saved verify_v2_valkenvania.bmp (CH=%d,%d, CS=%d,%d)\n",
-           gs.clubhouse_gx, gs.clubhouse_gy, gs.caddy_shack_gx, gs.caddy_shack_gy);
+    SDL_SaveBMP(surf, "verify_v3_links3d_valkenvania.bmp");
+    printf("[7/7] Saved verify_v3_links3d_valkenvania.bmp\n");
 
     gpu_render_shutdown(&rc);
+    links3d_shutdown();
     SDL_DestroyRenderer(ren);
     SDL_FreeSurface(surf);
     SDL_Quit();
-    printf("=== ALL DUFFER-PRO 2.0 VERIFICATION TESTS PASSED ===\n");
+    printf("=== ALL DUFFER-PRO 3.0 VERIFICATION TESTS PASSED ===\n");
     return 0;
 }

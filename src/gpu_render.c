@@ -1,4 +1,5 @@
 #include "gpu_render.h"
+#include "links3d_render.h"
 #include "sim_sprites.h"
 #include "ui_font.h"
 #include "golf_save.h"
@@ -116,37 +117,50 @@ static void build_soft_circle_textures(SDL_Renderer *renderer) {
     }
 }
 
-static bool upload_sprites(SDL_Renderer *renderer) {
-    if (!sim_sprites_load()) return false;
-    for (int i = 0; i < SIM_SPR_COUNT; ++i) {
-        const SimSprite *sp = sim_get_sprite((SimSpriteId)i);
-        if (!sp || sp->w <= 0 || sp->h <= 0) continue;
-        size_t n = (size_t)sp->w * (size_t)sp->h;
-        uint32_t *argb = (uint32_t *)malloc(n * sizeof(uint32_t));
-        if (!argb) return false;
-        for (size_t k = 0; k < n; ++k) {
-            uint8_t a = sp->alphas[k];
-            uint8_t idx = sp->pixels[k];
-            if (a == 0 || idx == 0) {
-                argb[k] = 0;
-            } else {
-                argb[k] = ((uint32_t)a << 24) | (sp->palette[idx] & 0x00FFFFFFu);
+SDL_Texture *gpu_get_shadow_texture(void) { return s_shadow_tex; }
+SDL_Texture *gpu_get_glow_texture(void)   { return s_glow_tex; }
+
+SDL_Texture *gpu_get_sprite_texture(SDL_Renderer *renderer, SimSpriteId id,
+                                    int32_t *out_w, int32_t *out_h,
+                                    int32_t *out_ax, int32_t *out_ay) {
+    if (id < 0 || id >= SIM_SPR_COUNT) return NULL;
+    if (!s_spr_tex[id] && renderer) {
+        const SimSprite *sp = sim_get_sprite(id);
+        if (sp && sp->w > 0 && sp->h > 0 && sp->pixels && sp->alphas && sp->palette) {
+            size_t n = (size_t)sp->w * (size_t)sp->h;
+            uint32_t *argb = (uint32_t *)malloc(n * sizeof(uint32_t));
+            if (argb) {
+                for (size_t k = 0; k < n; ++k) {
+                    uint8_t a = sp->alphas[k];
+                    uint8_t idx = sp->pixels[k];
+                    argb[k] = (a == 0 || idx == 0) ? 0u : (((uint32_t)a << 24) | (sp->palette[idx] & 0x00FFFFFFu));
+                }
+                SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                                     SDL_TEXTUREACCESS_STATIC, sp->w, sp->h);
+                if (tex) {
+                    SDL_UpdateTexture(tex, NULL, argb, sp->w * 4);
+                    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+                }
+                free(argb);
+                s_spr_tex[id] = tex;
+                s_spr_w[id]   = sp->w;
+                s_spr_h[id]   = sp->h;
+                s_spr_ax[id]  = sp->anchor_x;
+                s_spr_ay[id]  = sp->anchor_y;
             }
         }
-        SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-                                             SDL_TEXTUREACCESS_STATIC, sp->w, sp->h);
-        if (tex) {
-            SDL_UpdateTexture(tex, NULL, argb, sp->w * 4);
-            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-        }
-        free(argb);
-        s_spr_tex[i] = tex;
-        s_spr_w[i] = sp->w;
-        s_spr_h[i] = sp->h;
-        s_spr_ax[i] = sp->anchor_x;
-        s_spr_ay[i] = sp->anchor_y;
     }
-    return true;
+    if (out_w)  *out_w  = s_spr_w[id];
+    if (out_h)  *out_h  = s_spr_h[id];
+    if (out_ax) *out_ax = s_spr_ax[id];
+    if (out_ay) *out_ay = s_spr_ay[id];
+    return s_spr_tex[id];
+}
+
+static bool upload_sprites(SDL_Renderer *renderer) {
+    (void)renderer;
+    /* Load compact RLE sprite table; individual SDL_Textures upload lazily on first draw! */
+    return sim_sprites_load();
 }
 
 static void rebuild_bg_texture(SDL_Renderer *renderer, CourseTheme theme) {
@@ -211,6 +225,7 @@ bool gpu_render_init(GpuRenderContext *rc, SDL_Renderer *renderer, int32_t w, in
     build_soft_circle_textures(renderer);
     ui_font_init(renderer);
     upload_sprites(renderer);
+    links3d_init(renderer);
     invalidate_all_chunks();
     return true;
 }
@@ -222,6 +237,7 @@ void gpu_render_resize(GpuRenderContext *rc, int32_t w, int32_t h) {
 
 void gpu_render_shutdown(GpuRenderContext *rc) {
     (void)rc;
+    links3d_shutdown();
     for (int cy = 0; cy < MAX_CHUNKS_Y; ++cy) {
         for (int cx = 0; cx < MAX_CHUNKS_X; ++cx) {
             if (s_chunks[cx][cy].tex) {
@@ -626,13 +642,15 @@ static void draw_pill_button(SDL_Renderer *r, int x, int y, int w, int h, const 
 
 static void draw_sprite_scaled(const GpuRenderContext *rc, SimSpriteId id, float foot_sx, float foot_sy,
                                float scale, bool cast_shadow, bool flip_x) {
-    if (id < 0 || id >= SIM_SPR_COUNT || !s_spr_tex[id]) return;
-    int32_t sw = s_spr_w[id], sh = s_spr_h[id];
+    if (id < 0 || id >= SIM_SPR_COUNT) return;
+    int32_t sw = 0, sh = 0, sax = 0, say = 0;
+    SDL_Texture *tex = gpu_get_sprite_texture(rc->renderer, id, &sw, &sh, &sax, &say);
+    if (!tex || sw <= 0 || sh <= 0) return;
     float dw = (float)sw * scale;
     float dh = (float)sh * scale;
-    float dx = flip_x ? (foot_sx - (float)(sw - 1 - s_spr_ax[id]) * scale)
-                      : (foot_sx - (float)s_spr_ax[id] * scale);
-    float dy = foot_sy - (float)s_spr_ay[id] * scale;
+    float dx = flip_x ? (foot_sx - (float)(sw - 1 - sax) * scale)
+                      : (foot_sx - (float)sax * scale);
+    float dy = foot_sy - (float)say * scale;
 
     if (dx + dw < -16 || dy + dh < -16 || dx > (float)rc->width + 16 || dy > (float)rc->height + 16) return;
 
@@ -647,7 +665,7 @@ static void draw_sprite_scaled(const GpuRenderContext *rc, SimSpriteId id, float
     }
 
     SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
-    SDL_RenderCopyEx(rc->renderer, s_spr_tex[id], NULL, &dst, 0.0, NULL,
+    SDL_RenderCopyEx(rc->renderer, tex, NULL, &dst, 0.0, NULL,
                      flip_x ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
 }
 
@@ -705,7 +723,8 @@ static void draw_flagstick(const GpuRenderContext *rc, float fx, float fy, bool 
 typedef enum {
     GD_CLUBHOUSE, GD_BRIDGE, GD_FEATURE, GD_FLAG, GD_SPEC, GD_CADDY,
     GD_GOLFER, GD_RIVAL, GD_BALL, GD_BEV, GD_CARL, GD_SHACK_KID,
-    GD_FESTIVAL_GOER, GD_BURNING_MAN, GD_GOPHER, GD_GOPHER_HOLE, GD_RANGER
+    GD_FESTIVAL_GOER, GD_BURNING_MAN, GD_GOPHER, GD_GOPHER_HOLE, GD_RANGER,
+    GD_SIM_GUEST, GD_SIM_STAFF
 } GpuDrawType;
 
 typedef struct {
@@ -725,27 +744,45 @@ static int cmp_gdraw(const void *a, const void *b) {
     return (da->sort_key < db->sort_key) ? -1 : ((da->sort_key > db->sort_key) ? 1 : 0);
 }
 
-static SimSpriteId feature_to_sprite(CourseTheme theme, int feat, int variant) {
-    int v = variant & (SIM_SPR_VARIANTS - 1);
+SimSpriteId gpu_feature_to_sprite(FeatureType feat, uint8_t variant, CourseTheme theme) {
+    int v = (int)variant & (SIM_SPR_VARIANTS - 1);
     switch (feat) {
-        case FEAT_FOUNTAIN:      return (SimSpriteId)(SIM_SPR_FOUNTAIN_0 + v);
-        case FEAT_SNACK_SHACK:   return SIM_SPR_SNACK_SHACK;
-        case FEAT_LIGHTHOUSE:    return SIM_SPR_LIGHTHOUSE;
-        case FEAT_TV_TOWER:      return SIM_SPR_TV_TOWER;
-        case FEAT_CADDY_SHACK:   return SIM_SPR_CADDY_SHACK;
-        case FEAT_FESTIVAL_TENT: return (SimSpriteId)(SIM_SPR_FESTIVAL_TENT_0 + v);
-        case FEAT_JOSHUA_TREE:   return (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v);
-        case FEAT_CACTUS:        return (SimSpriteId)(SIM_SPR_CACTUS_0 + v);
-        case FEAT_DESERT_PALM:   return (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v);
-        case FEAT_DESERT_ROCK:   return (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v);
-        case FEAT_DESERT_BUSH:   return (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v);
-        case FEAT_DEAD_TREE:     return (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v);
-        case FEAT_AUTUMN_TREE:   return (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v);
-        case FEAT_TOMBSTONE:     return (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v);
-        case FEAT_THORN_BUSH:    return (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v);
-        case FEAT_FLOWERS:       return (SimSpriteId)(SIM_SPR_FLOWERS_0 + v);
-        case FEAT_BENCH:         return (SimSpriteId)(SIM_SPR_BENCH_0 + v);
-        case FEAT_CART:          return (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v);
+        case FEAT_CLUBHOUSE:      return (theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE;
+        case FEAT_FOUNTAIN:       return (SimSpriteId)(SIM_SPR_FOUNTAIN_0 + v);
+        case FEAT_SNACK_SHACK:    return SIM_SPR_SNACK_SHACK;
+        case FEAT_LIGHTHOUSE:     return SIM_SPR_LIGHTHOUSE;
+        case FEAT_TV_TOWER:       return SIM_SPR_TV_TOWER;
+        case FEAT_CADDY_SHACK:    return SIM_SPR_CADDY_SHACK;
+        case FEAT_PRO_SHOP:       return SIM_SPR_PRO_SHOP;
+        case FEAT_DRIVING_RANGE:  return SIM_SPR_DRIVING_RANGE;
+        case FEAT_RESORT_HOTEL:   return SIM_SPR_RESORT_HOTEL;
+        case FEAT_TENNIS_COURT:   return SIM_SPR_TENNIS_COURT;
+        case FEAT_MARINA:         return SIM_SPR_MARINA;
+        case FEAT_POOL_CABANA:    return SIM_SPR_POOL_CABANA;
+        case FEAT_WINDMILL:       return SIM_SPR_WINDMILL;
+        case FEAT_GAZEBO:         return SIM_SPR_GAZEBO;
+        case FEAT_CHAMP_STATUE:   return SIM_SPR_CHAMP_STATUE;
+        case FEAT_CHAPEL:         return SIM_SPR_CHAPEL;
+        case FEAT_STONEHENGE:     return SIM_SPR_STONEHENGE;
+        case FEAT_COVERED_BRIDGE: return SIM_SPR_COVERED_BRIDGE;
+        case FEAT_CLOCK_TOWER:    return SIM_SPR_CLOCK_TOWER;
+        case FEAT_HELIPAD:        return SIM_SPR_HELIPAD;
+        case FEAT_GRANDSTAND:     return SIM_SPR_GRANDSTAND;
+        case FEAT_WEEDS:          return SIM_SPR_WEEDS;
+        case FEAT_BALL_WASHER:    return SIM_SPR_BALL_WASHER;
+        case FEAT_FESTIVAL_TENT:  return (SimSpriteId)(SIM_SPR_FESTIVAL_TENT_0 + v);
+        case FEAT_JOSHUA_TREE:    return (SimSpriteId)(SIM_SPR_JOSHUA_TREE_0 + v);
+        case FEAT_CACTUS:         return (SimSpriteId)(SIM_SPR_CACTUS_0 + v);
+        case FEAT_DESERT_PALM:    return (SimSpriteId)(SIM_SPR_DESERT_PALM_0 + v);
+        case FEAT_DESERT_ROCK:    return (SimSpriteId)(SIM_SPR_DESERT_ROCK_0 + v);
+        case FEAT_DESERT_BUSH:    return (SimSpriteId)(SIM_SPR_DESERT_BUSH_0 + v);
+        case FEAT_DEAD_TREE:      return (SimSpriteId)(SIM_SPR_VALK_DEAD_TREE_0 + v);
+        case FEAT_AUTUMN_TREE:    return (SimSpriteId)(SIM_SPR_VALK_AUTUMN_0 + v);
+        case FEAT_TOMBSTONE:      return (SimSpriteId)(SIM_SPR_VALK_TOMBSTONE_0 + v);
+        case FEAT_THORN_BUSH:     return (SimSpriteId)(SIM_SPR_VALK_BUSH_0 + v);
+        case FEAT_FLOWERS:        return (SimSpriteId)(SIM_SPR_FLOWERS_0 + v);
+        case FEAT_BENCH:          return (SimSpriteId)(SIM_SPR_BENCH_0 + v);
+        case FEAT_CART:           return (SimSpriteId)(SIM_SPR_GOLF_CART_0 + v);
         default: break;
     }
     if (theme == THEME_LA_PLAYA) {
@@ -766,6 +803,10 @@ static SimSpriteId feature_to_sprite(CourseTheme theme, int feat, int variant) {
     if (feat == FEAT_FLOWERING) return (SimSpriteId)(SIM_SPR_FLOWERING_0 + v);
     if (feat == FEAT_BUSH)      return (SimSpriteId)(SIM_SPR_BUSH_LUSH_0 + v);
     return (SimSpriteId)(SIM_SPR_ROCK_GRANITE_0 + v);
+}
+
+static inline SimSpriteId feature_to_sprite(CourseTheme theme, int feat, int variant) {
+    return gpu_feature_to_sprite((FeatureType)feat, (uint8_t)variant, theme);
 }
 
 void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
@@ -867,7 +908,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 gpu_grid_to_screen(rc, x, y, t->elevation, &sx, &sy);
                 sy += (float)TILE_HALF_H * z;
                 if (sx > -cull_pad && sx < rc->width + cull_pad && sy > -cull_pad && sy < rc->height + cull_pad) {
-                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 16, GD_FEATURE, x, y, (t->feature << 8) | (t->variant & 7), sx, sy };
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 16, GD_FEATURE, x, y, (t->feature << 8) | (t->variant & 31), sx, sy };
                 }
             }
         }
@@ -937,6 +978,20 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         float sx, sy; gpu_world_to_screen_fixed(rc, gs->ranger.x, gs->ranger.y, gs->ranger.current_z, &sx, &sy);
         s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->ranger.x + gs->ranger.y, TO_FIXED(32))) + 12, GD_RANGER, 0, 0, 0, sx, sy };
     }
+#if !defined(GBA_BUILD)
+    for (int g_i = 0; g_i < MAX_SIM_GUESTS && s_gdraw_cnt < MAX_GDRAW; ++g_i) {
+        if (!gs->guests[g_i].active) continue;
+        float sx, sy;
+        gpu_world_to_screen_fixed(rc, gs->guests[g_i].x, gs->guests[g_i].y, gs->guests[g_i].current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->guests[g_i].x + gs->guests[g_i].y, TO_FIXED(32))) + 5, GD_SIM_GUEST, 0, 0, g_i, sx, sy };
+    }
+    for (int s_i = 0; s_i < MAX_SIM_STAFF && s_gdraw_cnt < MAX_GDRAW; ++s_i) {
+        if (!gs->staff[s_i].active) continue;
+        float sx, sy;
+        gpu_world_to_screen_fixed(rc, gs->staff[s_i].x, gs->staff[s_i].y, gs->staff[s_i].current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->staff[s_i].x + gs->staff[s_i].y, TO_FIXED(32))) + 5, GD_SIM_STAFF, 0, 0, s_i, sx, sy };
+    }
+#endif
 
     qsort(s_gdraw, (size_t)s_gdraw_cnt, sizeof(GpuDrawItem), cmp_gdraw);
 
@@ -952,7 +1007,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 break;
             case GD_FEATURE: {
                 int feat = it->data >> 8;
-                int var = it->data & 7;
+                int var = it->data & 31;
                 SimSpriteId sid = feature_to_sprite(gs->theme, feat, var);
                 draw_sprite_scaled(rc, sid, it->fx, it->fy, z, true, false);
                 if (feat == FEAT_FOUNTAIN) {
@@ -977,7 +1032,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_SPEC: {
                 const SpectatorEntity *sp = &gs->spectators[it->data];
-                int sv = (it->data + sp->shirt_color_idx) & 3;
+                int sv = (it->data * 3 + sp->shirt_color_idx) % 24;
                 float bob = ((sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) && ((sp->anim_frame / 2) & 1)) ? -4.0f * z : 0.0f;
                 draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), it->fx, it->fy + bob, z, true, sp->facing_angle >= 128);
                 break;
@@ -1080,9 +1135,50 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 draw_sprite_scaled(rc, SIM_SPR_RANGER, it->fx, it->fy, z, true, false);
                 ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 8 * z), "RANGER", 255, 232, 92, 255, true);
                 break;
+#if !defined(GBA_BUILD)
+            case GD_SIM_GUEST: {
+                const SimGuest *g = &gs->guests[it->data];
+                float bob = ((g->anim_frame / 6) & 1) ? -2.0f * z : 0.0f;
+                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)), it->fx, it->fy + bob, z, true, (it->data & 1) != 0);
+                if (z >= 0.52f) {
+                    ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 5 * z),
+                                          g->name, g->is_vip ? 255 : 210, g->is_vip ? 218 : 234, g->is_vip ? 92 : 252, 230, true);
+                }
+                if (g->thought_timer > 0 && g->thought[0]) {
+                    draw_speech_bubble_hd(rc, it->fx, it->fy - 102 * z + bob, g->thought, 255, 248, 198);
+                }
+                break;
+            }
+            case GD_SIM_STAFF: {
+                const SimStaff *sf = &gs->staff[it->data];
+                float bob = ((sf->anim_frame / 5) & 1) ? -2.0f * z : 0.0f;
+                SimSpriteId sid = (SimSpriteId)((sf->type == STAFF_MARSHAL ? SIM_SPR_STAFF_MARSHAL_0 : SIM_SPR_STAFF_GK_0) + (sf->sprite_variant & 7u));
+                draw_sprite_scaled(rc, sid, it->fx, it->fy + bob, z, true, false);
+                if (sf->speech_timer > 0 && sf->speech_text[0]) {
+                    draw_speech_bubble_hd(rc, it->fx, it->fy - 100 * z + bob, sf->speech_text, 172, 255, 196);
+                }
+                break;
+            }
+#endif
             default: break;
         }
     }
+
+#if !defined(GBA_BUILD)
+    /* Floating SimGolf Cashflow Popups (+$85 GREEN FEE, +$42 PRO SHOP, -$400 GREENSKEEPER) */
+    for (int i = 0; i < MAX_CASH_FLOATS; ++i) {
+        const CashFloat *cf = &gs->cash_floats[i];
+        if (!cf->active) continue;
+        float sx, sy;
+        gpu_world_to_screen_fixed(rc, cf->x, cf->y, cf->z, &sx, &sy);
+        char cbuf[48];
+        if (cf->amount >= 0) snprintf(cbuf, sizeof(cbuf), "+$%d %s", cf->amount, cf->label);
+        else                 snprintf(cbuf, sizeof(cbuf), "-$%d %s", -cf->amount, cf->label);
+        Uint8 alpha = (cf->timer < 25) ? (Uint8)(cf->timer * 10) : 255;
+        ui_font_draw_centered(rc->renderer, UI_FONT_MD, (int)sx, (int)sy, cbuf,
+                              cf->amount >= 0 ? 112 : 255, cf->amount >= 0 ? 255 : 112, 132, alpha, true);
+    }
+#endif
 
     /* 5. Glowing 3D Parabolic Trajectory Arc & Aim Reticle in Shooting Mode */
     if (gs->mode == MODE_PLAY && gs->shooting_mode && gs->ball.state == BALL_IDLE) {
@@ -1119,7 +1215,7 @@ static void get_minimap_rect(const GpuRenderContext *rc, int *mx, int *my, int *
     *mw = 188;
     *mh = 188;
     *mx = rc->width - *mw - 14;
-    *my = 112;
+    *my = 166;
 }
 
 bool gpu_minimap_hit_test(const GpuRenderContext *rc, const GolfState *gs, int32_t mx, int32_t my, int32_t *out_gx, int32_t *out_gy) {
@@ -1176,85 +1272,169 @@ static void draw_minimap(const GpuRenderContext *rc, const GolfState *gs) {
 /* ========================================================================= */
 static SimSpriteId tool_thumb_sprite(BuildTool t, CourseTheme theme) {
     switch (t) {
-        case TOOL_PINE:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_CACTUS_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_DEAD_TREE_0 : SIM_SPR_PINE_0);
-        case TOOL_OAK:           return (theme == THEME_LA_PLAYA) ? SIM_SPR_JOSHUA_TREE_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_0 : SIM_SPR_OAK_0);
-        case TOOL_PALM:          return SIM_SPR_DESERT_PALM_0;
-        case TOOL_FLOWERING:     return SIM_SPR_FLOWERING_0;
-        case TOOL_BUSH:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_BUSH_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_BUSH_0 : SIM_SPR_BUSH_LUSH_0);
-        case TOOL_FLOWERS:       return SIM_SPR_FLOWERS_0;
-        case TOOL_ROCK:          return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_ROCK_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_TOMBSTONE_0 : SIM_SPR_ROCK_GRANITE_0);
-        case TOOL_FOUNTAIN:      return SIM_SPR_FOUNTAIN_0;
-        case TOOL_SNACK_SHACK:   return SIM_SPR_SNACK_SHACK;
-        case TOOL_LIGHTHOUSE:    return SIM_SPR_LIGHTHOUSE;
-        case TOOL_TV_TOWER:      return SIM_SPR_TV_TOWER;
-        case TOOL_CLUBHOUSE:     return SIM_SPR_CLUBHOUSE;
-        case TOOL_CADDY_SHACK:   return SIM_SPR_CADDY_SHACK;
-        case TOOL_FESTIVAL_TENT: return SIM_SPR_FESTIVAL_TENT_0;
-        case TOOL_JOSHUA_TREE:   return SIM_SPR_JOSHUA_TREE_0;
-        case TOOL_CACTUS:        return SIM_SPR_CACTUS_0;
-        case TOOL_DESERT_PALM:   return SIM_SPR_DESERT_PALM_0;
-        case TOOL_DESERT_ROCK:   return SIM_SPR_DESERT_ROCK_0;
-        case TOOL_DESERT_BUSH:   return SIM_SPR_DESERT_BUSH_0;
-        case TOOL_DEAD_TREE:     return SIM_SPR_VALK_DEAD_TREE_0;
-        case TOOL_AUTUMN_TREE:   return SIM_SPR_VALK_AUTUMN_0;
-        case TOOL_TOMBSTONE:     return SIM_SPR_VALK_TOMBSTONE_0;
-        case TOOL_THORN_BUSH:    return SIM_SPR_VALK_BUSH_0;
-        case TOOL_BRIDGE:        return SIM_SPR_BRIDGE;
-        case TOOL_BENCH:         return SIM_SPR_BENCH_0;
-        case TOOL_CART:          return SIM_SPR_GOLF_CART_0;
-        case TOOL_LANDSCAPE_MIX: return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_PALM_1 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_1 : SIM_SPR_OAK_1);
-        default:                 return SIM_SPR_COUNT;
+        case TOOL_PINE:              return (theme == THEME_LA_PLAYA) ? SIM_SPR_CACTUS_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_DEAD_TREE_0 : SIM_SPR_PINE_0);
+        case TOOL_OAK:               return (theme == THEME_LA_PLAYA) ? SIM_SPR_JOSHUA_TREE_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_0 : SIM_SPR_OAK_19);
+        case TOOL_PALM:              return SIM_SPR_DESERT_PALM_0;
+        case TOOL_FLOWERING:         return SIM_SPR_FLOWERING_22;
+        case TOOL_BUSH:              return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_BUSH_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_BUSH_0 : SIM_SPR_BUSH_LUSH_0);
+        case TOOL_FLOWERS:           return SIM_SPR_FLOWERS_0;
+        case TOOL_ROCK:              return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_ROCK_0 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_TOMBSTONE_0 : SIM_SPR_ROCK_GRANITE_0);
+        case TOOL_FOUNTAIN:          return SIM_SPR_FOUNTAIN_0;
+        case TOOL_SNACK_SHACK:       return SIM_SPR_SNACK_SHACK;
+        case TOOL_LIGHTHOUSE:        return SIM_SPR_LIGHTHOUSE;
+        case TOOL_TV_TOWER:          return SIM_SPR_TV_TOWER;
+        case TOOL_CLUBHOUSE:         return (theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE;
+        case TOOL_CADDY_SHACK:       return SIM_SPR_CADDY_SHACK;
+        case TOOL_FESTIVAL_TENT:     return SIM_SPR_FESTIVAL_TENT_0;
+        case TOOL_JOSHUA_TREE:       return SIM_SPR_JOSHUA_TREE_0;
+        case TOOL_CACTUS:            return SIM_SPR_CACTUS_0;
+        case TOOL_DESERT_PALM:       return SIM_SPR_DESERT_PALM_0;
+        case TOOL_DESERT_ROCK:       return SIM_SPR_DESERT_ROCK_0;
+        case TOOL_DESERT_BUSH:       return SIM_SPR_DESERT_BUSH_0;
+        case TOOL_DEAD_TREE:         return SIM_SPR_VALK_DEAD_TREE_0;
+        case TOOL_AUTUMN_TREE:       return SIM_SPR_VALK_AUTUMN_0;
+        case TOOL_TOMBSTONE:         return SIM_SPR_VALK_TOMBSTONE_0;
+        case TOOL_THORN_BUSH:        return SIM_SPR_VALK_BUSH_0;
+        case TOOL_BRIDGE:            return SIM_SPR_BRIDGE;
+        case TOOL_COVERED_BRIDGE:    return SIM_SPR_COVERED_BRIDGE;
+        case TOOL_BENCH:             return SIM_SPR_BENCH_0;
+        case TOOL_BALL_WASHER:       return SIM_SPR_BALL_WASHER;
+        case TOOL_CART:              return SIM_SPR_GOLF_CART_0;
+        case TOOL_PRO_SHOP:          return SIM_SPR_PRO_SHOP;
+        case TOOL_DRIVING_RANGE:     return SIM_SPR_DRIVING_RANGE;
+        case TOOL_RESORT_HOTEL:      return SIM_SPR_RESORT_HOTEL;
+        case TOOL_TENNIS_COURT:      return SIM_SPR_TENNIS_COURT;
+        case TOOL_MARINA:            return SIM_SPR_MARINA;
+        case TOOL_POOL_CABANA:       return SIM_SPR_POOL_CABANA;
+        case TOOL_WINDMILL:          return SIM_SPR_WINDMILL;
+        case TOOL_GAZEBO:            return SIM_SPR_GAZEBO;
+        case TOOL_CHAMP_STATUE:      return SIM_SPR_CHAMP_STATUE;
+        case TOOL_CHAPEL:            return SIM_SPR_CHAPEL;
+        case TOOL_STONEHENGE:        return SIM_SPR_STONEHENGE;
+        case TOOL_CLOCK_TOWER:       return SIM_SPR_CLOCK_TOWER;
+        case TOOL_HELIPAD:           return SIM_SPR_HELIPAD;
+        case TOOL_GRANDSTAND:        return SIM_SPR_GRANDSTAND;
+        case TOOL_HIRE_GREENSKEEPER: return SIM_SPR_STAFF_GK_0;
+        case TOOL_HIRE_MARSHAL:      return SIM_SPR_STAFF_MARSHAL_0;
+        case TOOL_HIRE_BEV_CART:     return SIM_SPR_BEV_CART_0;
+        case TOOL_AUTO_NEXT_HOLE:    return SIM_SPR_CLOCK_TOWER;
+        case TOOL_LANDSCAPE_MIX:     return (theme == THEME_LA_PLAYA) ? SIM_SPR_DESERT_PALM_1 : (theme == THEME_VALKENVANIA ? SIM_SPR_VALK_AUTUMN_1 : SIM_SPR_OAK_28);
+        default:                     return SIM_SPR_COUNT;
     }
 }
 
-static const BuildTool s_build_palette[] = {
+/* 5-Tab SimGolf Course & Resort Architect Palettes */
+static const BuildTool s_cat_terrain[] = {
     TOOL_FAIRWAY, TOOL_GREEN, TOOL_SAND, TOOL_ROUGH, TOOL_WATER, TOOL_CARTPATH,
-    TOOL_RAISE, TOOL_LOWER, TOOL_BULLDOZE, TOOL_TEE, TOOL_PIN, TOOL_BRIDGE,
-    TOOL_LANDSCAPE_MIX, TOOL_PINE, TOOL_OAK, TOOL_FLOWERING, TOOL_BUSH, TOOL_FLOWERS,
-    TOOL_ROCK, TOOL_FOUNTAIN, TOOL_BENCH, TOOL_CART, TOOL_CADDY_SHACK, TOOL_SNACK_SHACK
+    TOOL_RAISE, TOOL_LOWER, TOOL_BULLDOZE
 };
-#define BUILD_PALETTE_CNT ((int)(sizeof(s_build_palette) / sizeof(s_build_palette[0])))
+static const BuildTool s_cat_course[] = {
+    TOOL_TEE, TOOL_PIN, TOOL_BRIDGE, TOOL_COVERED_BRIDGE, TOOL_BENCH,
+    TOOL_BALL_WASHER, TOOL_CART, TOOL_AUTO_NEXT_HOLE
+};
+static const BuildTool s_cat_scenery[] = {
+    TOOL_LANDSCAPE_MIX, TOOL_PINE, TOOL_OAK, TOOL_FLOWERING, TOOL_PALM,
+    TOOL_BUSH, TOOL_FLOWERS, TOOL_ROCK, TOOL_FOUNTAIN, TOOL_AUTUMN_TREE, TOOL_DEAD_TREE
+};
+static const BuildTool s_cat_resort[] = {
+    TOOL_CLUBHOUSE, TOOL_PRO_SHOP, TOOL_DRIVING_RANGE, TOOL_SNACK_SHACK,
+    TOOL_RESORT_HOTEL, TOOL_TENNIS_COURT, TOOL_MARINA, TOOL_POOL_CABANA,
+    TOOL_GRANDSTAND, TOOL_HELIPAD, TOOL_CADDY_SHACK
+};
+static const BuildTool s_cat_landmarks[] = {
+    TOOL_WINDMILL, TOOL_CHAPEL, TOOL_GAZEBO, TOOL_STONEHENGE, TOOL_CHAMP_STATUE,
+    TOOL_LIGHTHOUSE, TOOL_CLOCK_TOWER, TOOL_TV_TOWER,
+    TOOL_HIRE_GREENSKEEPER, TOOL_HIRE_MARSHAL, TOOL_HIRE_BEV_CART
+};
+
+static const BuildTool *get_cat_palette(BuildCategory cat, int *out_cnt) {
+    switch (cat) {
+        case BUILD_CAT_TERRAIN:   *out_cnt = (int)(sizeof(s_cat_terrain) / sizeof(BuildTool));   return s_cat_terrain;
+        case BUILD_CAT_COURSE:    *out_cnt = (int)(sizeof(s_cat_course) / sizeof(BuildTool));    return s_cat_course;
+        case BUILD_CAT_SCENERY:   *out_cnt = (int)(sizeof(s_cat_scenery) / sizeof(BuildTool));   return s_cat_scenery;
+        case BUILD_CAT_RESORT:    *out_cnt = (int)(sizeof(s_cat_resort) / sizeof(BuildTool));    return s_cat_resort;
+        case BUILD_CAT_LANDMARKS: *out_cnt = (int)(sizeof(s_cat_landmarks) / sizeof(BuildTool)); return s_cat_landmarks;
+        default:                  *out_cnt = (int)(sizeof(s_cat_terrain) / sizeof(BuildTool));   return s_cat_terrain;
+    }
+}
 
 static const char *short_tool_label(BuildTool bt) {
     switch (bt) {
-        case TOOL_FAIRWAY:       return "Fairway";
-        case TOOL_GREEN:         return "Green";
-        case TOOL_SAND:          return "Sand";
-        case TOOL_ROUGH:         return "Rough";
-        case TOOL_WATER:         return "Water";
-        case TOOL_CARTPATH:      return "Path";
-        case TOOL_RAISE:         return "Raise";
-        case TOOL_LOWER:         return "Lower";
-        case TOOL_BULLDOZE:      return "Clear";
-        case TOOL_TEE:           return "Tee";
-        case TOOL_PIN:           return "Pin";
-        case TOOL_BRIDGE:        return "Bridge";
-        case TOOL_LANDSCAPE_MIX: return "AutoMix";
-        case TOOL_PINE:          return "Pine";
-        case TOOL_OAK:           return "Oak";
-        case TOOL_FLOWERING:     return "Blossom";
-        case TOOL_BUSH:          return "Bush";
-        case TOOL_FLOWERS:       return "Flowers";
-        case TOOL_ROCK:          return "Rock";
-        case TOOL_FOUNTAIN:      return "Fountn";
-        case TOOL_BENCH:         return "Bench";
-        case TOOL_CART:          return "Cart";
-        case TOOL_CADDY_SHACK:   return "Shack";
-        case TOOL_SNACK_SHACK:   return "Snack";
-        default:                 return "Tool";
+        case TOOL_FAIRWAY:           return "Fairway";
+        case TOOL_GREEN:             return "Green";
+        case TOOL_SAND:              return "Bunker";
+        case TOOL_ROUGH:             return "Rough";
+        case TOOL_WATER:             return "Water";
+        case TOOL_CARTPATH:          return "Path";
+        case TOOL_RAISE:             return "Raise+";
+        case TOOL_LOWER:             return "Lower-";
+        case TOOL_BULLDOZE:          return "Clear";
+        case TOOL_TEE:               return "PlaceTee";
+        case TOOL_PIN:               return "PlacePin";
+        case TOOL_BRIDGE:            return "Bridge";
+        case TOOL_COVERED_BRIDGE:    return "CovBrdg";
+        case TOOL_LANDSCAPE_MIX:     return "AutoMix";
+        case TOOL_PINE:              return "Pine";
+        case TOOL_OAK:               return "OakGrove";
+        case TOOL_PALM:              return "Palm";
+        case TOOL_FLOWERING:         return "Blossom";
+        case TOOL_BUSH:              return "Shrub";
+        case TOOL_FLOWERS:           return "Flowers";
+        case TOOL_ROCK:              return "Boulders";
+        case TOOL_FOUNTAIN:          return "Fountain";
+        case TOOL_AUTUMN_TREE:       return "Maple";
+        case TOOL_DEAD_TREE:         return "OldOak";
+        case TOOL_BENCH:             return "Bench";
+        case TOOL_BALL_WASHER:       return "Washer";
+        case TOOL_CART:              return "GolfCart";
+        case TOOL_CLUBHOUSE:         return "Clubhse";
+        case TOOL_PRO_SHOP:          return "ProShop";
+        case TOOL_DRIVING_RANGE:     return "DrvRange";
+        case TOOL_SNACK_SHACK:       return "SnackBar";
+        case TOOL_RESORT_HOTEL:      return "Hotel";
+        case TOOL_TENNIS_COURT:      return "Tennis";
+        case TOOL_MARINA:            return "Marina";
+        case TOOL_POOL_CABANA:       return "PoolBar";
+        case TOOL_GRANDSTAND:        return "Bleacher";
+        case TOOL_HELIPAD:           return "Helipad";
+        case TOOL_CADDY_SHACK:       return "CaddyShk";
+        case TOOL_WINDMILL:          return "Windmill";
+        case TOOL_CHAPEL:            return "Chapel";
+        case TOOL_GAZEBO:            return "Gazebo";
+        case TOOL_STONEHENGE:        return "Stones";
+        case TOOL_CHAMP_STATUE:      return "Statue";
+        case TOOL_LIGHTHOUSE:        return "Lighthse";
+        case TOOL_CLOCK_TOWER:       return "ClockTwr";
+        case TOOL_TV_TOWER:          return "TVTower";
+        case TOOL_HIRE_GREENSKEEPER: return "+Grnskpr";
+        case TOOL_HIRE_MARSHAL:      return "+Marshal";
+        case TOOL_HIRE_BEV_CART:     return "+BevCart";
+        case TOOL_AUTO_NEXT_HOLE:    return "+NewHole";
+        default:                     return "Tool";
     }
 }
 
+int32_t gpu_build_cat_at_screen(const GpuRenderContext *rc, int32_t mx, int32_t my) {
+    int dock_y = rc->height - 106;
+    if (my < dock_y - 34 || my > dock_y - 4) return -1;
+    for (int c = 0; c < BUILD_CAT_COUNT; ++c) {
+        int bx = 244 + c * 174;
+        if (mx >= bx && mx <= bx + 168) return c;
+    }
+    return -1;
+}
+
 int32_t gpu_build_tool_at_screen(const GpuRenderContext *rc, const GolfState *gs, int32_t mx, int32_t my) {
-    (void)gs;
-    int dock_y = rc->height - 102;
-    int strip_x = 248;
+    int dock_y = rc->height - 106;
+    int strip_x = 244;
     int strip_w = rc->width - strip_x - 246;
-    if (my < dock_y + 12 || my > dock_y + 88 || mx < strip_x || mx > strip_x + strip_w) return -1;
-    int slot_w = 72;
+    if (my < dock_y + 8 || my > dock_y + 92 || mx < strip_x || mx > strip_x + strip_w) return -1;
+    int slot_w = 78;
     int idx = (mx - strip_x) / slot_w;
-    if (idx < 0 || idx >= BUILD_PALETTE_CNT) return -1;
-    return (int32_t)s_build_palette[idx];
+    int cnt = 0;
+    const BuildTool *pal = get_cat_palette(gs->build_category, &cnt);
+    if (idx < 0 || idx >= cnt) return -1;
+    return (int32_t)pal[idx];
 }
 
 /* ========================================================================= */
@@ -1310,20 +1490,43 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
     }
     ui_font_draw_centered(r, UI_FONT_MD, W / 2, 24, htitle, 248, 248, 252, 255, true);
 
-    /* 3. Top-Right Utility & Treasury Strip */
-    int ry = 10;
-    char fbuf[32];
-    draw_glass_panel(r, W - 216, ry, 204, 92, 224, true);
+    /* 3. Top-Right Sid Meier's SimGolf Resort Tycoon Panel */
+    int ry = 10, rw_p = 258, rx_p = W - rw_p - 12;
+    char fbuf[64];
+    draw_glass_panel(r, rx_p, ry, rw_p, 146, 228, true);
     snprintf(fbuf, sizeof(fbuf), "$%d", gs->club_funds);
-    ui_font_draw(r, UI_FONT_MD, W - 202, ry + 12, fbuf, 118, 244, 138, 255, true);
-    snprintf(fbuf, sizeof(fbuf), "Happy %d%%", gs->happiness_rating);
-    ui_font_draw(r, UI_FONT_SM, W - 202, ry + 40, fbuf, 255, 226, 112, 255, true);
-    snprintf(fbuf, sizeof(fbuf), "Rate %d.%02d", gs->challenge_rating_x100 / 100, gs->challenge_rating_x100 % 100);
-    ui_font_draw(r, UI_FONT_SM, W - 110, ry + 40, fbuf, 152, 218, 252, 255, true);
+    ui_font_draw(r, UI_FONT_MD, rx_p + 12, ry + 10, fbuf, 112, 248, 138, 255, true);
+#if !defined(GBA_BUILD)
+    draw_pill_button(r, rx_p + 126, ry + 10, 26, 22, "-", false, false, 64, 92, 128);
+    snprintf(fbuf, sizeof(fbuf), "Fee $%d", gs->green_fee);
+    ui_font_draw_centered(r, UI_FONT_SM, rx_p + 188, ry + 12, fbuf, 255, 232, 128, 255, true);
+    draw_pill_button(r, rx_p + 222, ry + 10, 26, 22, "+", false, false, 44, 144, 84);
 
-    draw_pill_button(r, W - 206, ry + 62, 58, 24, "SAVE", false, (rc->mouse_sx >= W - 206 && rc->mouse_sx <= W - 148 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 44, 138, 72);
-    draw_pill_button(r, W - 142, ry + 62, 62, 24, (gs->mode == MODE_BUILD) ? "PLAY" : "BUILD", gs->mode == MODE_BUILD, (rc->mouse_sx >= W - 142 && rc->mouse_sx <= W - 80 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 48, 128, 184);
-    draw_pill_button(r, W - 74,  ry + 62, 52, 24, "NEW", false, (rc->mouse_sx >= W - 74 && rc->mouse_sx <= W - 22 && rc->mouse_sy >= ry + 62 && rc->mouse_sy <= ry + 86), 148, 86, 48);
+    snprintf(fbuf, sizeof(fbuf), "LEN %d  ACC %d  IMG %d  BTY %d",
+             gs->rating_length, gs->rating_accuracy, gs->rating_imagination, gs->rating_scenery);
+    ui_font_draw(r, UI_FONT_SM, rx_p + 12, ry + 39, fbuf, 168, 222, 255, 255, true);
+    snprintf(fbuf, sizeof(fbuf), "Happy %d%% | GK:%d MSH:%d | Weeds:%d",
+             gs->happiness_rating, gs->greenskeeper_count, gs->marshal_count, gs->weed_count);
+    ui_font_draw(r, UI_FONT_SM, rx_p + 12, ry + 61, fbuf,
+                 gs->weed_count > 6 ? 255 : 224, gs->weed_count > 6 ? 168 : 236, 152, 255, true);
+
+    /* Player Golfer RPG Skill Upgrade Bar */
+    snprintf(fbuf, sizeof(fbuf), "Skills(%dpt):", gs->skill_points);
+    ui_font_draw(r, UI_FONT_SM, rx_p + 12, ry + 86, fbuf, 248, 218, 108, 255, true);
+    char skb[16];
+    snprintf(skb, sizeof(skb), "P%d", gs->skill_power);
+    draw_pill_button(r, rx_p + 98,  ry + 84, 34, 22, skb, gs->skill_points > 0, false, 48, 142, 86);
+    snprintf(skb, sizeof(skb), "A%d", gs->skill_accuracy);
+    draw_pill_button(r, rx_p + 136, ry + 84, 34, 22, skb, gs->skill_points > 0, false, 48, 142, 86);
+    snprintf(skb, sizeof(skb), "I%d", gs->skill_imagination);
+    draw_pill_button(r, rx_p + 174, ry + 84, 34, 22, skb, gs->skill_points > 0, false, 48, 142, 86);
+    snprintf(skb, sizeof(skb), "G%d", gs->skill_putting);
+    draw_pill_button(r, rx_p + 212, ry + 84, 34, 22, skb, gs->skill_points > 0, false, 48, 142, 86);
+#endif
+    draw_pill_button(r, rx_p + 10,  ry + 114, 54, 24, "SAVE", false, false, 44, 138, 72);
+    draw_pill_button(r, rx_p + 68,  ry + 114, 62, 24, (gs->mode == MODE_BUILD) ? "RESORT" : "BUILD", gs->mode == MODE_BUILD, false, 48, 128, 184);
+    draw_pill_button(r, rx_p + 134, ry + 114, 64, 24, "3D PGA", false, false, 44, 158, 86);
+    draw_pill_button(r, rx_p + 202, ry + 114, 46, 24, "NEW", false, false, 148, 86, 48);
 
     /* Minimap Radar */
     if (rc->show_minimap) draw_minimap(rc, gs);
@@ -1337,9 +1540,9 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
         ui_font_draw_centered(r, UI_FONT_MD, W / 2, by + 7, gs->banner_text, 255, 232, 132, 255, true);
     }
 
-    /* 4. Bottom Frosted-Glass Early-2010s Control Dock */
-    int dock_h = 102, dock_y = H - dock_h;
-    draw_glass_panel(r, 8, dock_y - 4, W - 16, dock_h, 232, true);
+    /* 4. Bottom Late-2010s Frosted-Glass SimGolf Architect & Control Dock */
+    int dock_h = 106, dock_y = H - dock_h;
+    draw_glass_panel(r, 8, dock_y - 4, W - 16, dock_h, 236, true);
 
     /* Left Command Cluster */
     draw_pill_button(r, 20,  dock_y + 10, 48, 32, "BLD", gs->mode == MODE_BUILD, false, 48, 132, 184);
@@ -1347,59 +1550,88 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
     draw_pill_button(r, 126, dock_y + 10, 48, 32, "MAP", rc->show_minimap, false, 52, 128, 92);
     draw_pill_button(r, 178, dock_y + 10, 48, 32, "MUS", rc->lounge_music_on, false, 148, 114, 42);
 
-    draw_pill_button(r, 20,  dock_y + 50, 40, 28, "||", gs->sim_speed == 0, false, 148, 62, 62);
-    draw_pill_button(r, 64,  dock_y + 50, 40, 28, "1x", gs->sim_speed == 1, false, 46, 132, 76);
-    draw_pill_button(r, 108, dock_y + 50, 40, 28, "2x", gs->sim_speed == 2, false, 46, 132, 76);
-    draw_pill_button(r, 152, dock_y + 50, 34, 28, "Z-", false, false, 60, 80, 110);
-    draw_pill_button(r, 190, dock_y + 50, 36, 28, "Z+", false, false, 60, 80, 110);
+    draw_pill_button(r, 20,  dock_y + 52, 40, 28, "||", gs->sim_speed == 0, false, 148, 62, 62);
+    draw_pill_button(r, 64,  dock_y + 52, 40, 28, "1x", gs->sim_speed == 1, false, 46, 132, 76);
+    draw_pill_button(r, 108, dock_y + 52, 40, 28, "2x", gs->sim_speed == 2, false, 46, 132, 76);
+    draw_pill_button(r, 152, dock_y + 52, 34, 28, "Z-", false, false, 60, 80, 110);
+    draw_pill_button(r, 190, dock_y + 52, 36, 28, "Z+", false, false, 60, 80, 110);
 
     if (gs->mode == MODE_BUILD) {
-        /* Build Mode: 2x-HD Thumbnail Palette Strip */
-        int strip_x = 248, slot_w = 72;
+        /* 5-Tab SimGolf Architect Category Strip above Dock */
+        static const char *cat_labels[BUILD_CAT_COUNT] = {
+            "1. TERRAIN", "2. COURSE & TEES", "3. TREES & GROVES", "4. RESORT CLUB", "5. LANDMARKS & STAFF"
+        };
+        for (int c = 0; c < BUILD_CAT_COUNT; ++c) {
+            draw_pill_button(r, 244 + c * 174, dock_y - 34, 168, 28, cat_labels[c],
+                             (int)gs->build_category == c, false, 46, 128, 184);
+        }
+
+        int cnt = 0;
+        const BuildTool *pal = get_cat_palette(gs->build_category, &cnt);
+        int strip_x = 244, slot_w = 78;
         int max_vis = (W - strip_x - 246) / slot_w;
-        if (max_vis > BUILD_PALETTE_CNT) max_vis = BUILD_PALETTE_CNT;
+        if (max_vis > cnt) max_vis = cnt;
         for (int i = 0; i < max_vis; ++i) {
-            BuildTool bt = s_build_palette[i];
+            BuildTool bt = pal[i];
             int bx = strip_x + i * slot_w;
             bool sel = (gs->current_tool == bt);
-            fill_rect(r, bx, dock_y + 10, slot_w - 4, 76, sel ? 48 : 24, sel ? 96 : 38, sel ? 138 : 56, 232);
-            draw_rect_border(r, bx, dock_y + 10, slot_w - 4, 76, sel ? 250 : 88, sel ? 218 : 118, sel ? 104 : 150, 240);
+            fill_rect(r, bx, dock_y + 8, slot_w - 4, 84, sel ? 48 : 22, sel ? 96 : 34, sel ? 138 : 52, 236);
+            draw_rect_border(r, bx, dock_y + 8, slot_w - 4, 84, sel ? 250 : 88, sel ? 218 : 118, sel ? 104 : 150, 240);
             SimSpriteId sid = tool_thumb_sprite(bt, gs->theme);
-            if (sid < SIM_SPR_COUNT && s_spr_tex[sid]) {
-                int sw = s_spr_w[sid], sh = s_spr_h[sid];
+            int32_t sw = 0, sh = 0;
+            SDL_Texture *ttex = (sid < SIM_SPR_COUNT) ? gpu_get_sprite_texture(r, sid, &sw, &sh, NULL, NULL) : NULL;
+            if (ttex && sw > 0 && sh > 0) {
                 float sc = 42.0f / (float)((sw > sh) ? sw : sh);
                 if (sc > 1.0f) sc = 1.0f;
                 int tw = (int)(sw * sc), th = (int)(sh * sc);
-                SDL_Rect td = { bx + (slot_w - 4 - tw) / 2, dock_y + 14 + (44 - th) / 2, tw, th };
-                SDL_RenderCopy(r, s_spr_tex[sid], NULL, &td);
+                SDL_Rect td = { bx + (slot_w - 4 - tw) / 2, dock_y + 11 + (42 - th) / 2, tw, th };
+                SDL_RenderCopy(r, ttex, NULL, &td);
+            } else {
+                /* Crisp terrain color swatch for terrain tools */
+                Uint8 sr = 68, sg = 166, sb = 58;
+                if (bt == TOOL_GREEN || bt == TOOL_PIN) { sr = 108; sg = 216; sb = 86; }
+                else if (bt == TOOL_SAND) { sr = 232; sg = 210; sb = 152; }
+                else if (bt == TOOL_ROUGH) { sr = 46; sg = 108; sb = 44; }
+                else if (bt == TOOL_WATER) { sr = 42; sg = 118; sb = 186; }
+                else if (bt == TOOL_CARTPATH) { sr = 168; sg = 166; sb = 158; }
+                else if (bt == TOOL_RAISE) { sr = 136; sg = 188; sb = 96; }
+                else if (bt == TOOL_LOWER) { sr = 92; sg = 132; sb = 148; }
+                else if (bt == TOOL_BULLDOZE) { sr = 196; sg = 88; sb = 64; }
+                fill_rect(r, bx + 16, dock_y + 16, slot_w - 36, 30, sr, sg, sb, 235);
+                draw_rect_border(r, bx + 16, dock_y + 16, slot_w - 36, 30, 230, 238, 246, 180);
             }
-            ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 62,
-                                  short_tool_label(bt), 236, 242, 248, 255, true);
+            ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 54,
+                                  short_tool_label(bt), 240, 244, 250, 255, true);
+            char cstr[16];
+            snprintf(cstr, sizeof(cstr), "$%d", golf_get_tool_cost(bt));
+            ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 72,
+                                  cstr, 138, 238, 152, 240, true);
         }
-        /* Right Harmonious Mix + Brush Size Controls */
-        draw_pill_button(r, W - 234, dock_y + 12, 214, 30,
+        /* Right Controls: PLAY 3D HOLE + Harmonious Mix / Brush Size */
+        draw_pill_button(r, W - 234, dock_y - 34, 214, 28, "PLAY HOLE (3D PGA VIEW) >>", true, false, 42, 158, 82);
+        draw_pill_button(r, W - 234, dock_y + 10, 214, 30,
                          gs->harmonious_build ? "HARMONIOUS MIX: ON" : "HARMONIOUS MIX: OFF",
                          gs->harmonious_build, false, 48, 146, 86);
         draw_pill_button(r, W - 234, dock_y + 50, 68, 28, "1x1", gs->brush_size == 1, false, 52, 122, 178);
         draw_pill_button(r, W - 161, dock_y + 50, 68, 28, "2x2", gs->brush_size == 2, false, 52, 122, 178);
         draw_pill_button(r, W - 88,  dock_y + 50, 68, 28, "3x3", gs->brush_size == 3, false, 52, 122, 178);
     } else if (!gs->shooting_mode && gs->ball.state == BALL_IDLE) {
-        /* Browse Mode Dock + H1..H9 quick-jump pills */
-        ui_font_draw(r, UI_FONT_MD, 248, dock_y + 16, "BROWSE COURSE  |  Click fairway to aim  |  Ctrl+S Save  |  Esc Quit",
-                     242, 224, 148, 255, true);
-        if (gs->hole_count > 1) {
-            for (int h = 0; h < 9; ++h) {
-                char hb[8];
-                snprintf(hb, sizeof(hb), "H%d", h + 1);
-                draw_pill_button(r, 248 + h * 46, dock_y + 50, 42, 28, hb, h == gs->current_hole, false, 44, 134, 82);
-            }
-        } else {
-            ui_font_draw(r, UI_FONT_SM, 248, dock_y + 52, "Move mouse to screen edges for smooth slow pan  |  Right-drag to pan  |  Wheel to zoom",
-                         178, 206, 232, 255, true);
+        /* SimGolf Resort Overview Dock + H1..H9 quick-jump + Prominent 3D PGA Play Button */
+        ui_font_draw(r, UI_FONT_MD, 248, dock_y + 14,
+                     "SIMGOLF RESORT OVERVIEW  |  Watch guests, manage fees & build  |  Click 'PLAY 3D HOLE' to tee off!",
+                     244, 226, 144, 255, true);
+        int n_vis_h = (gs->hole_count > 1) ? gs->hole_count : 1;
+        for (int h = 0; h < n_vis_h; ++h) {
+            char hb[8];
+            snprintf(hb, sizeof(hb), "H%d", h + 1);
+            draw_pill_button(r, 248 + h * 46, dock_y + 52, 42, 28, hb, h == gs->current_hole, false, 44, 134, 82);
         }
-        draw_pill_button(r, W - 196, dock_y + 20, 174, 52,
-                         gs->hole_completed && gs->hole_count > 1 ? "NEXT HOLE >>" : "AIM SHOT",
-                         true, false, 44, 152, 78);
+        if (gs->is_career_mode && gs->hole_count < MAX_HOLES) {
+            draw_pill_button(r, 256 + n_vis_h * 46, dock_y + 52, 148, 28, "+ BUILD NEXT HOLE", false, false, 46, 122, 184);
+        }
+        draw_pill_button(r, W - 244, dock_y + 18, 222, 60,
+                         (gs->hole_completed && gs->hole_count > 1) ? "NEXT HOLE (3D) >>" : "PLAY 3D HOLE >>",
+                         true, false, 42, 158, 82);
     } else {
         /* Shooting Mode: 5 Shot-Shape Pills + Club Card + Gradient 3-Click Swing Meter */
         for (int s = 0; s < SHOT_SHAPE_COUNT; ++s) {
@@ -1494,39 +1726,39 @@ void gpu_render_splash(GpuRenderContext *rc, const GolfState *gs) {
                   shade ? 86 : 68, shade ? 176 : 152, shade ? 64 : 48, 185);
     }
 
-    /* 3. Live 2x-HD Resort Diorama Assets */
-    draw_sprite_scaled(rc, SIM_SPR_PINE_0,      (float)(W * 0.14f), (float)(sky_h + 52), 0.92f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_OAK_1,       (float)(W * 0.24f), (float)(sky_h + 72), 0.95f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_CLUBHOUSE,   (float)(W * 0.50f), (float)(sky_h + 62), 0.96f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_OAK_2,       (float)(W * 0.78f), (float)(sky_h + 74), 0.95f, true, true);
-    draw_sprite_scaled(rc, SIM_SPR_PINE_2,      (float)(W * 0.88f), (float)(sky_h + 54), 0.92f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_0, (float)(W * 0.34f), (float)(sky_h + 88), 0.86f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_3, (float)(W * 0.67f), (float)(sky_h + 88), 0.86f, true, true);
-    draw_sprite_scaled(rc, SIM_SPR_DANNY_2,     (float)(W * 0.29f), (float)(H - 196),    1.35f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_CADDY_0,     (float)(W * 0.23f), (float)(H - 188),    1.28f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_BEV_CART,    (float)(W * 0.73f), (float)(H - 190),    1.32f, true, false);
+    /* 3. Live Late-2010s HD Resort Diorama Assets */
+    draw_sprite_scaled(rc, SIM_SPR_WINDMILL,     (float)(W * 0.11f), (float)(sky_h + 44), 0.78f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_OAK_19,       (float)(W * 0.23f), (float)(sky_h + 72), 0.96f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_CLUBHOUSE,    (float)(W * 0.50f), (float)(sky_h + 62), 0.98f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_RESORT_HOTEL, (float)(W * 0.81f), (float)(sky_h + 56), 0.76f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_PINE_20,      (float)(W * 0.90f), (float)(sky_h + 66), 0.90f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_22, (float)(W * 0.34f), (float)(sky_h + 88), 0.88f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_GAZEBO,       (float)(W * 0.66f), (float)(sky_h + 86), 0.86f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_DANNY_2,      (float)(W * 0.29f), (float)(H - 196),    1.35f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_CADDY_0,      (float)(W * 0.23f), (float)(H - 188),    1.28f, true, false);
+    draw_sprite_scaled(rc, SIM_SPR_BEV_CART,     (float)(W * 0.73f), (float)(H - 190),    1.32f, true, false);
 
     /* 4. Embossed Metallic Gold Title Crest */
-    int crest_w = 560, crest_h = 132, crest_x = W / 2 - crest_w / 2, crest_y = 66;
-    draw_glass_panel(r, crest_x, crest_y, crest_w, crest_h, 212, true);
+    int crest_w = 610, crest_h = 132, crest_x = W / 2 - crest_w / 2, crest_y = 62;
+    draw_glass_panel(r, crest_x, crest_y, crest_w, crest_h, 218, true);
     ui_font_draw_centered(r, UI_FONT_TITLE, W / 2, crest_y + 18, "DUFFER PRO", 252, 216, 86, 255, true);
-    ui_font_draw_centered(r, UI_FONT_MD, W / 2, crest_y + 84, "ISOMETRIC COUNTRY CLUB & 9-HOLE RESORT", 220, 236, 252, 255, true);
+    ui_font_draw_centered(r, UI_FONT_MD, W / 2, crest_y + 86, "SIMGOLF RESORT TYCOON  &  3D PGA / LINKS EDITION", 220, 236, 252, 255, true);
 
-    /* 5. Three Sleek Glass Mode Cards: PLAY 1 HOLE | PLAY 9 HOLES | SNEAK ON */
-    int card_w = 248, card_h = 68, gap = 22;
-    int total_w = card_w * 3 + gap * 2;
-    int sx = W / 2 - total_w / 2, sy = H - 148;
-    const char *titles[3] = { "PLAY 1 HOLE", "PLAY 9 HOLES", "SNEAK ON" };
-    const char *subs[3]   = { "Classic single hole", "Giant 96x96 resort", "Avoid the Ranger!" };
-    Uint8 cols[3][3]      = { { 42, 138, 78 }, { 42, 118, 184 }, { 166, 98, 40 } };
-    for (int i = 0; i < 3; ++i) {
+    /* 5. Four Sleek Glass Mode Cards: SIMGOLF CAREER | 9-HOLE RESORT | PLAY 1 HOLE | SNEAK ON */
+    int card_w = 236, card_h = 72, gap = 18;
+    int total_w = card_w * 4 + gap * 3;
+    int sx = W / 2 - total_w / 2, sy = H - 152;
+    const char *titles[4] = { "SIMGOLF CAREER", "9-HOLE RESORT", "PLAY 1 HOLE", "SNEAK ON" };
+    const char *subs[4]   = { "1:1 Tycoon & build 1-9", "Giant 96x96 + 3D PGA", "Quick 3D Links match", "Avoid the Ranger!" };
+    Uint8 cols[4][3]      = { { 218, 174, 48 }, { 42, 118, 184 }, { 42, 148, 82 }, { 166, 98, 40 } };
+    for (int i = 0; i < 4; ++i) {
         int bx = sx + i * (card_w + gap);
         bool hov = (rc->mouse_sx >= bx && rc->mouse_sx <= bx + card_w && rc->mouse_sy >= sy && rc->mouse_sy <= sy + card_h);
-        draw_glass_panel(r, bx, sy, card_w, card_h, hov ? 248 : 226, true);
+        draw_glass_panel(r, bx, sy, card_w, card_h, hov ? 248 : 228, true);
         if (hov) draw_rect_border(r, bx - 1, sy - 1, card_w + 2, card_h + 2, 255, 228, 118, 255);
         fill_rect(r, bx + 10, sy + 12, 8, card_h - 24, cols[i][0], cols[i][1], cols[i][2], 255);
-        ui_font_draw(r, UI_FONT_LG, bx + 30, sy + 10, titles[i], 252, 252, 255, 255, true);
-        ui_font_draw(r, UI_FONT_SM, bx + 30, sy + 42, subs[i], 198, 218, 238, 255, true);
+        ui_font_draw(r, UI_FONT_MD, bx + 28, sy + 14, titles[i], 252, 252, 255, 255, true);
+        ui_font_draw(r, UI_FONT_SM, bx + 28, sy + 44, subs[i], 198, 218, 238, 255, true);
     }
 
     ui_font_draw_centered(r, UI_FONT_SM, W / 2, H - 56,
@@ -1549,11 +1781,13 @@ void gpu_render_setup(GpuRenderContext *rc, const GolfState *gs) {
 
     ui_font_draw_centered(r, UI_FONT_LG, W / 2, py + 18, "COURSE DESIGNER & MATCH SETUP", 252, 222, 108, 255, true);
 
-    /* 1. Course Format Toggle: [ 1 HOLE ] | [ 9 HOLES (96x96) ] */
-    ui_font_draw(r, UI_FONT_MD, px + 36, py + 72, "COURSE FORMAT:", 212, 228, 244, 255, true);
-    bool is9 = (gs->setup_hole_count == 9);
-    draw_pill_button(r, px + 240, py + 66, 200, 38, "1 HOLE  (32x64)", !is9, false, 44, 138, 78);
-    draw_pill_button(r, px + 456, py + 66, 240, 38, "9 HOLES  (96x96 RESORT)", is9, false, 44, 118, 188);
+    /* 1. Course Format Toggle: [ SIMGOLF CAREER ] | [ 1 HOLE ] | [ 9 HOLES (96x96) ] */
+    ui_font_draw(r, UI_FONT_MD, px + 36, py + 72, "GAMEPLAY MODE:", 212, 228, 244, 255, true);
+    bool is_car = (gs->setup_hole_count == 0);
+    bool is9    = (gs->setup_hole_count == 9);
+    draw_pill_button(r, px + 230, py + 66, 214, 38, "SIMGOLF CAREER (1->9)", is_car, false, 184, 138, 38);
+    draw_pill_button(r, px + 454, py + 66, 184, 38, "1 HOLE  (3D PGA)", (!is9 && !is_car), false, 44, 138, 78);
+    draw_pill_button(r, px + 648, py + 66, 236, 38, "9-HOLE RESORT (96x96)", is9, false, 44, 118, 188);
 
     /* 2. Density Sliders (1..5) */
     static const char *labels[4] = { "TREES & WOODS", "BUSHES & SCRUB", "ROCKS & BOULDERS", "WATER & LAKES" };
@@ -1601,7 +1835,8 @@ void gpu_render_setup(GpuRenderContext *rc, const GolfState *gs) {
     draw_pill_button(r, px + 200, by, 178, 52, "RANDOMIZE", false, false, 48, 112, 152);
     draw_pill_button(r, px + 394, by, 184, 52, golf_save_exists(DEFAULT_SAVE_PATH) ? "LOAD SAVED" : "NO SAVE",
                      golf_save_exists(DEFAULT_SAVE_PATH), false, 144, 108, 42);
-    draw_pill_button(r, px + 594, by, 290, 52, is9 ? "TEE OFF  (9 HOLES)  >>" : "TEE OFF  >>",
+    draw_pill_button(r, px + 594, by, 290, 52,
+                     is_car ? "START CAREER  >>" : (is9 ? "TEE OFF (9H 3D)  >>" : "TEE OFF (3D PGA)  >>"),
                      true, false, 42, 152, 78);
 }
 
@@ -1613,6 +1848,9 @@ void gpu_render_frame(GpuRenderContext *rc, const GolfState *gs) {
         gpu_render_splash(rc, gs);
     } else if (gs->mode == MODE_SETUP) {
         gpu_render_setup(rc, gs);
+    } else if (gs->mode == MODE_PLAY &&
+               (gs->play_cam_mode == PLAY_CAM_LINKS_3D || gs->play_cam_mode == PLAY_CAM_SCOUT_3D)) {
+        links3d_render_frame(rc, gs);
     } else {
         gpu_render_world(rc, gs);
         gpu_render_hud(rc, gs);

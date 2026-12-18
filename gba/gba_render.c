@@ -117,8 +117,8 @@ static void draw_gba_diamond(uint16_t *fb, int sx, int sy, SurfaceType surf, int
                 alt_col  = RGB15(25, 21, 15);
                 break;
         }
-    } else if (theme == THEME_NOCTURNAL_GREEN) {
-        /* NOCTURNAL GREEN: Gothic Purples, Twilight Grass, Toxic Green, Volcanic Ash */
+    } else if (theme == THEME_VALKENVANIA) {
+        /* VALKENVANIA: Gothic Purples, Twilight Grass, Toxic Green, Volcanic Ash */
         switch (surf) {
             case SURF_WATER: {
                 int wave = ((anim_t / 14) + gx + gy) & 3;
@@ -254,7 +254,7 @@ static void draw_gba_cliff(uint16_t *fb, int sx, int sy, int elev_drop, CourseTh
             uint16_t cliff_col;
             if (theme == THEME_LA_PLAYA) {
                 cliff_col = ((dx + dy) & 2) ? RGB15(21, 11, 7) : RGB15(17, 8, 5); /* Red sandstone */
-            } else if (theme == THEME_NOCTURNAL_GREEN) {
+            } else if (theme == THEME_VALKENVANIA) {
                 cliff_col = ((dx + dy) & 2) ? RGB15(6, 6, 8) : RGB15(4, 4, 6);   /* Basalt obsidian */
             } else {
                 cliff_col = ((dx + dy) & 2) ? RGB15(11, 11, 12) : RGB15(8, 8, 9); /* Granite */
@@ -480,7 +480,7 @@ static void draw_gba_tree(uint16_t *fb, int sx, int sy, int tree_type, CourseThe
                 }
             }
         }
-    } else if (theme == THEME_NOCTURNAL_GREEN) {
+    } else if (theme == THEME_VALKENVANIA) {
         /* Spooky Autumn Foliage / Twisted Leafless Tree */
         for (int y = -10; y <= 0; ++y) {
             int py = sy + y;
@@ -573,7 +573,7 @@ static void draw_gba_bush(uint16_t *fb, int sx, int sy, CourseTheme theme) {
                 }
             }
         }
-    } else if (theme == THEME_NOCTURNAL_GREEN) {
+    } else if (theme == THEME_VALKENVANIA) {
         /* Weathered Coffin Mound / Briar patch */
         for (int dy = -4; dy <= 0; ++dy) {
             int py = sy + dy;
@@ -621,7 +621,7 @@ static void draw_gba_rock(uint16_t *fb, int sx, int sy, CourseTheme theme) {
                 }
             }
         }
-    } else if (theme == THEME_NOCTURNAL_GREEN) {
+    } else if (theme == THEME_VALKENVANIA) {
         /* Cemetery Tombstone with Etched Cross */
         for (int dy = -10; dy <= 0; ++dy) {
             int py = sy + dy;
@@ -776,7 +776,7 @@ static void draw_gba_tumbleweed(uint16_t *fb, int sx, int sy, int rot) {
     }
 }
 
-/* 2.10 Sea Monster Entity (Nocturnal Green Theme) */
+/* 2.10 Sea Monster Entity (Valkenvania Theme) */
 static void draw_gba_seamonster(uint16_t *fb, int sx, int sy, int anim_t) {
     int wave = ((anim_t / 8) & 3);
     for (int y = -14; y <= 0; ++y) {
@@ -1222,7 +1222,7 @@ void gba_render_draw_frame(GbaRenderContext *grc, const GolfState *gs) {
     uint16_t bg_col;
     if (gs->theme == THEME_LA_PLAYA) {
         bg_col = RGB15(25, 21, 15); /* Desert beige */
-    } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+    } else if (gs->theme == THEME_VALKENVANIA) {
         bg_col = RGB15(4, 3, 6);   /* Gothic purple */
     } else {
         bg_col = RGB15(2, 8, 3);    /* Emerald green */
@@ -1375,8 +1375,8 @@ void gba_render_draw_frame(GbaRenderContext *grc, const GolfState *gs) {
         }
     }
     
-    /* Sea Monster for Nocturnal Green Theme */
-    if (gs->theme == THEME_NOCTURNAL_GREEN && gs->sea_monster.active) {
+    /* Sea Monster for Valkenvania Theme */
+    if (gs->theme == THEME_VALKENVANIA && gs->sea_monster.active) {
         int mgx = FROM_FIXED(gs->sea_monster.x);
         int mgy = FROM_FIXED(gs->sea_monster.y);
         if (mgx >= 0 && mgx < GRID_W && mgy >= 0 && mgy < GRID_H) {

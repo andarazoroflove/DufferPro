@@ -29,8 +29,12 @@ if [ ! -f "$BIN" ]; then
     exit 1
 fi
 
-# 3. Create release archives
-echo "[3/3] Packaging Duffer-anbernic-rg353v.zip..."
+# 3. Copy audio/sprite assets and create release archives
+echo "[3/3] Bundling assets and packaging Duffer-anbernic-rg353v.zip..."
+mkdir -p "$WS_DIR/dist_rg353v/ports/Duffer/assets"
+rm -rf "$WS_DIR/dist_rg353v/ports/Duffer/assets/audio" "$WS_DIR/dist_rg353v/ports/Duffer/assets/sprites"
+cp -r "$WS_DIR/assets/audio" "$WS_DIR/dist_rg353v/ports/Duffer/assets/"
+cp -r "$WS_DIR/assets/sprites" "$WS_DIR/dist_rg353v/ports/Duffer/assets/"
 mkdir -p "$WS_DIR/release/anbernic"
 cd "$WS_DIR/dist_rg353v"
 zip -r -q "$WS_DIR/release/anbernic/Duffer-anbernic-rg353v.zip" ports

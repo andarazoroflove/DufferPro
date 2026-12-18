@@ -47,8 +47,22 @@ typedef enum {
     SFX_MOOD_HAPPY = 37,
     SFX_MOOD_GRUMBLE = 38,
     SFX_FIZZ_POUR = 39,
+    SFX_FIST_FIGHT = 40,
+    SFX_GUMBALL_CRASH = 41,
+    SFX_DOG_BARK = 42,
+    SFX_WEREWOLF_HOWL = 43,
     SFX_COUNT
 } GolfSfxType;
+
+typedef enum {
+    VOICE_CARL_CINDERELLA = 0,
+    VOICE_CARL_GOING_FOR_ME = 1,
+    VOICE_CARL_AU_REVOIR = 2,
+    VOICE_BEV_DRINKS = 3,
+    VOICE_GOLFER_BE_BALL = 4,
+    VOICE_GOLFER_HAT = 5,
+    VOICE_QUOTE_COUNT
+} GolfVoiceQuoteId;
 
 /* Audio Lifecycle */
 bool golf_audio_init(void);
@@ -60,9 +74,12 @@ void golf_audio_stop_intro_music(void);
 void golf_audio_toggle_lounge_music(void);
 bool golf_audio_is_lounge_music_on(void);
 void golf_audio_set_theme(int theme);
+void golf_audio_set_festival_proximity(int proximity_percent);
 
-/* Play one-shot procedural sound effect */
+/* Play one-shot SFX or Caddyshack voice-acted clip */
 void golf_audio_play_sfx(GolfSfxType sfx);
+void golf_audio_play_caddy_quote(int index);
+void golf_audio_play_voice_quote(GolfVoiceQuoteId quote_id);
 
 /* Update dynamic ambient soundscape (called in main loop) */
 void golf_audio_update_ambient(fixed wind_speed, int water_proximity_percent);

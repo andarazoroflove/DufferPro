@@ -72,15 +72,21 @@ echo -n "APPL????" > "$APP_DIR/Contents/PkgInfo"
 if [ -f "$PROJECT_ROOT/tools/AppIcon.icns" ]; then
     cp "$PROJECT_ROOT/tools/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
+mkdir -p "$APP_DIR/Contents/Resources/assets"
+cp -r "$PROJECT_ROOT/assets/audio" "$APP_DIR/Contents/Resources/assets/"
+cp -r "$PROJECT_ROOT/assets/sprites" "$APP_DIR/Contents/Resources/assets/"
 cp -a "$SDL_FRAMEWORK" "$APP_DIR/Contents/Frameworks/"
 
 echo "[6/7] Building standalone portable distribution..."
 PORTABLE_DIR="$PROJECT_ROOT/build/macos/duffer_pro_mac_portable"
 rm -rf "$PORTABLE_DIR"
 mkdir -p "$PORTABLE_DIR/Frameworks"
+mkdir -p "$PORTABLE_DIR/assets"
 cp "$PROJECT_ROOT/build/macos/duffer_pro" "$PORTABLE_DIR/duffer_pro"
 chmod 755 "$PORTABLE_DIR/duffer_pro"
 cp -a "$SDL_FRAMEWORK" "$PORTABLE_DIR/Frameworks/"
+cp -r "$PROJECT_ROOT/assets/audio" "$PORTABLE_DIR/assets/"
+cp -r "$PROJECT_ROOT/assets/sprites" "$PORTABLE_DIR/assets/"
 cat << 'EOF' > "$PORTABLE_DIR/run.sh"
 #!/usr/bin/env bash
 HERE="$(cd "$(dirname "$0")" && pwd)"

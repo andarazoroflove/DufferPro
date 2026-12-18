@@ -236,7 +236,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                     r = 230 + noise - tuft / 3;
                     g = 215 + noise * 2 / 3;
                     b = 178 + noise / 2;
-                } else if (theme == THEME_NOCTURNAL_GREEN) {
+                } else if (theme == THEME_VALKENVANIA) {
                     /* Transylvania Purple-Grey */
                     r = 68 + noise;
                     g = 58 + noise / 2;
@@ -273,7 +273,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                     r = stripe ? (198 + noise) : (180 + noise);
                     g = stripe ? (174 + noise) : (158 + noise);
                     b = stripe ? (132 + noise) : (120 + noise);
-                } else if (theme == THEME_NOCTURNAL_GREEN) {
+                } else if (theme == THEME_VALKENVANIA) {
                     /* Deep twilight violet grass */
                     r = stripe ? (92 + noise) : (78 + noise);
                     g = stripe ? (72 + noise) : (62 + noise);
@@ -317,7 +317,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                 }
                 int grain = ((px * 3 + py * 7) & 3) - 1;
                 uint32_t gr_col;
-                if (theme == THEME_NOCTURNAL_GREEN) {
+                if (theme == THEME_VALKENVANIA) {
                     gr_col = COLOR_RGB(48 + grain, 148 + grain * 2, 92 + grain);
                 } else {
                     /* Green and tees are green on Bushwood and La Playa */
@@ -354,7 +354,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                 uint32_t sand_col;
                 if (theme == THEME_LA_PLAYA) {
                     sand_col = COLOR_RGB(246 + noise, 240 + noise, 222 + wave / 2);
-                } else if (theme == THEME_NOCTURNAL_GREEN) {
+                } else if (theme == THEME_VALKENVANIA) {
                     sand_col = COLOR_RGB(125 + noise, 118 + noise, 134 + wave / 2);
                 } else {
                     sand_col = COLOR_RGB(232 + wave + noise, 214 + wave + noise, 152 + wave / 2);
@@ -392,7 +392,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                     } else {
                         r = 48 + (int)wave; g = 145 + (int)(wave * 1.5f); b = 175 + (int)(wave * 2.0f);
                     }
-                } else if (theme == THEME_NOCTURNAL_GREEN) {
+                } else if (theme == THEME_VALKENVANIA) {
                     /* Very dark abyssal blue, still blue */
                     r = 14 + (int)(wave * 0.5f);
                     g = 26 + (int)(wave * 0.8f);
@@ -434,7 +434,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                 int r, g, b;
                 if (theme == THEME_LA_PLAYA) {
                     r = 205 + noise; g = 188 + noise; b = 155 + noise;
-                } else if (theme == THEME_NOCTURNAL_GREEN) {
+                } else if (theme == THEME_VALKENVANIA) {
                     r = 75 + noise; g = 70 + noise; b = 80 + noise;
                 } else {
                     r = 165 + noise; g = 162 + noise; b = 158 + noise;
@@ -482,7 +482,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                 continue;
             }
             int dither = ((px ^ py) & 1) ? 3 : -3;
-            if (theme == THEME_NOCTURNAL_GREEN) {
+            if (theme == THEME_VALKENVANIA) {
                 s_tile_tee[idx] = COLOR_RGB(52 + dither, 120 + dither, 88);
             } else {
                 s_tile_tee[idx] = COLOR_RGB(94 + dither, 172 + dither, 46);
@@ -501,7 +501,7 @@ static void generate_procedural_graphics_themed(CourseTheme theme) {
                 else if (layer == 1) { r_sw = 175; g_sw = 105; b_sw = 68; }
                 else if (layer == 2) { r_sw = 210; g_sw = 140; b_sw = 95; }
                 else { r_sw = 155; g_sw = 90; b_sw = 56; }
-            } else if (theme == THEME_NOCTURNAL_GREEN) {
+            } else if (theme == THEME_VALKENVANIA) {
                 if (layer == 0) { r_sw = 52; g_sw = 46; b_sw = 60; }
                 else if (layer == 1) { r_sw = 42; g_sw = 36; b_sw = 50; }
                 else if (layer == 2) { r_sw = 58; g_sw = 52; b_sw = 66; }
@@ -1877,77 +1877,180 @@ static void blit_sim_sprite(RenderContext *rc, SimSpriteId id, int32_t foot_sx, 
     }
 }
 
-/* Sparkling Animated Lake Water Fountain (Matches SimGolf) */
+/* Sparkling Animated Lake Water Fountain (SimSprite Base + Live Plume) */
 static void render_fountain(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick, int32_t depth) {
-    /* Concentric animated splash ripples */
-    for (int r = 0; r < 2; ++r) {
-        int phase = (int)((tick + r * 22) % 44);
-        int rx = 6 + (phase * 18) / 44;
-        int ry = rx / 2;
-        uint8_t ra = (uint8_t)(210 - (phase * 180) / 44);
-        for (int a = 0; a < 256; a += 12) {
-            int px = sx + FROM_FIXED(FMUL(TO_FIXED(rx), fixed_cos((uint8_t)a)));
-            int py = sy + FROM_FIXED(FMUL(TO_FIXED(ry), fixed_sin((uint8_t)a)));
+    blit_sim_sprite(rc, SIM_SPR_FOUNTAIN, sx, sy + 2, depth, true);
+
+    /* Animated central spire plume rising from upper basin */
+    int32_t top_y = sy - 20;
+    int plume_h = 16 + ((int)(tick / 3) % 4);
+    for (int y = 0; y < plume_h; ++y) {
+        int w = (y < 4) ? 2 : ((y < 10) ? 1 : 0);
+        for (int dx = -w; dx <= w; ++dx) {
+            int px = sx + dx;
+            int py = top_y - y;
             if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
                 int idx = py * rc->width + px;
-                if (depth >= rc->depth_buffer[idx] - 16) {
-                    rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(225, 245, 255), ra);
+                if (depth + 56 >= rc->depth_buffer[idx]) {
+                    uint8_t sp_a = (abs(dx) == 0) ? 235 : 150;
+                    rc->framebuffer[idx] = alpha_blend_pixel(rc->framebuffer[idx], COLOR_RGB(240, 252, 255), sp_a);
                 }
             }
         }
     }
-    /* Central vertical water plume */
-    int plume_h = 22 + ((int)(tick / 4) % 4);
-    for (int y = 0; y < plume_h; ++y) {
-        int w = (y < 6) ? 3 : ((y < 14) ? 2 : 1);
-        for (int dx = -w; dx <= w; ++dx) {
-            int px = sx + dx;
-            int py = sy - y;
-            if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
-                uint8_t sp_a = (abs(dx) == 0) ? 230 : 145;
-                rc->framebuffer[py * rc->width + px] = alpha_blend_pixel(rc->framebuffer[py * rc->width + px], COLOR_RGB(245, 252, 255), sp_a);
-            }
-        }
-    }
-    /* Falling sparkling droplets */
-    for (int d = 0; d < 10; ++d) {
-        int t = (int)((tick * 2 + d * 7) % 24);
-        float tf = (float)t / 24.0f;
+    /* Sparkling parabolic spray droplets */
+    for (int d = 0; d < 8; ++d) {
+        int t = (int)((tick * 2 + d * 7) % 22);
+        float tf = (float)t / 22.0f;
         int side = (d % 2 == 0) ? 1 : -1;
-        int px = sx + side * (int)(tf * (8 + (d % 5) * 2));
-        int py = sy - (int)(20.0f * (1.0f - (tf - 0.35f) * (tf - 0.35f) * 2.2f));
-        put_pixel_alpha(rc, px, py, COLOR_RGB(240, 252, 255), (uint8_t)(220 - t * 6));
+        int px = sx + side * (int)(tf * (7 + (d % 4) * 2));
+        int py = top_y - (int)(15.0f * (1.0f - (tf - 0.35f) * (tf - 0.35f) * 2.3f));
+        put_pixel_alpha(rc, px, py, COLOR_RGB(245, 255, 255), (uint8_t)(220 - t * 6));
     }
 }
 
-/* Render Golfer / Rival with Custom Shirt & Hat Colors + Depth Test */
-static void blit_golfer_recolored(RenderContext *rc, int32_t sx, int32_t sy, const uint32_t *spr,
-                                  uint32_t shirt_col, uint32_t hat_col, int32_t item_depth, bool shadow) {
-    if (shadow) draw_drop_shadow(rc, sx, sy, 9, 4, 130);
-    int sp_x = sx - SPRITE_GOLFER_W / 2;
-    int sp_y = sy - SPRITE_GOLFER_H + 4;
-    for (int py = 0; py < SPRITE_GOLFER_H; ++py) {
-        int f_py = sp_y + py;
-        if (f_py < 0 || f_py >= rc->height) continue;
-        for (int px = 0; px < SPRITE_GOLFER_W; ++px) {
-            int f_px = sp_x + px;
-            if (f_px < 0 || f_px >= rc->width) continue;
-            uint32_t col = spr[py * SPRITE_GOLFER_W + px];
-            if (col == 0) continue;
-            /* Recolor default red shirt & white cap smoothly */
-            int r = (col >> 16) & 0xFF, g = (col >> 8) & 0xFF, b = col & 0xFF;
-            if (r > 170 && g < 85 && b < 85 && py >= 12 && py <= 26) {
-                float lum = (float)r / 225.0f;
-                col = shade_color(shirt_col, lum);
-            } else if (py <= 11 && r > 200 && g > 200 && b > 200) {
-                float lum = (float)r / 245.0f;
-                col = shade_color(hat_col, lum);
-            }
-            int idx = f_py * rc->width + f_px;
-            if (item_depth + 48 >= rc->depth_buffer[idx]) {
-                rc->framebuffer[idx] = col;
-            }
+typedef enum {
+    PERSON_POSE_IDLE = 0,
+    PERSON_POSE_WALK,
+    PERSON_POSE_SWING,
+    PERSON_POSE_CELEBRATE,
+    PERSON_POSE_DRINK,
+    PERSON_POSE_FIGHT,
+    PERSON_POSE_DANCE
+} SimPersonPose;
+
+/* Articulated Shaded 2.5D SimGolf Character Renderer (Golfers, Caddies, Shack Kids, Ravers) */
+static void draw_simgolf_person(RenderContext *rc, int32_t sx, int32_t sy,
+                                uint32_t shirt_col, uint32_t pants_col, uint32_t hat_col,
+                                uint32_t skin_col, SimPersonPose pose, uint32_t frame,
+                                uint8_t facing, bool has_club, bool has_bag,
+                                uint32_t glow_col, int32_t item_depth, bool shadow,
+                                int32_t scale_pct) {
+    if (shadow) {
+        draw_drop_shadow(rc, sx, sy, (9 * scale_pct) / 100, (4 * scale_pct) / 100, 128);
+    }
+
+    int32_t s = scale_pct;
+    int face_dir = (facing >= 128) ? -1 : 1;
+    int bob = 0;
+    int stride = 0;
+    int l_arm_dx = -5, l_arm_dy = -14;
+    int r_arm_dx = 5, r_arm_dy = -14;
+    int club_tip_dx = 8 * face_dir, club_tip_dy = -2;
+
+    if (pose == PERSON_POSE_WALK) {
+        int cyc = (int)(frame % 6);
+        int sin_lut[6] = { -3, -1, 2, 3, 1, -2 };
+        stride = sin_lut[cyc];
+        bob = (cyc == 1 || cyc == 4) ? -2 : 0;
+        l_arm_dx = -4 - stride / 2; l_arm_dy = -13 + bob;
+        r_arm_dx = 4 + stride / 2;  r_arm_dy = -13 + bob;
+    } else if (pose == PERSON_POSE_SWING) {
+        int phase = (int)(frame % 4);
+        if (phase == 0) {
+            /* Backswing coiled high */
+            l_arm_dx = -4 * face_dir; l_arm_dy = -22;
+            r_arm_dx = -6 * face_dir; r_arm_dy = -21;
+            club_tip_dx = -13 * face_dir; club_tip_dy = -34;
+        } else if (phase == 1) {
+            /* Downswing strike */
+            l_arm_dx = 1 * face_dir; l_arm_dy = -12;
+            r_arm_dx = 3 * face_dir; r_arm_dy = -12;
+            club_tip_dx = 9 * face_dir; club_tip_dy = 0;
+        } else {
+            /* High follow-through */
+            l_arm_dx = 5 * face_dir; l_arm_dy = -23;
+            r_arm_dx = 3 * face_dir; r_arm_dy = -24;
+            club_tip_dx = -6 * face_dir; club_tip_dy = -36;
         }
+    } else if (pose == PERSON_POSE_CELEBRATE) {
+        bob = ((frame % 2) == 0) ? -3 : 0;
+        l_arm_dx = -6; l_arm_dy = -25 + bob;
+        r_arm_dx = 6;  r_arm_dy = -26 + bob;
+    } else if (pose == PERSON_POSE_DRINK) {
+        l_arm_dx = -4; l_arm_dy = -13;
+        r_arm_dx = 3;  r_arm_dy = -21;
+    } else if (pose == PERSON_POSE_FIGHT) {
+        int jab = (int)(frame % 2);
+        bob = jab ? -1 : 0;
+        stride = jab ? 2 : -2;
+        l_arm_dx = jab ? -9 : -3; l_arm_dy = -18;
+        r_arm_dx = jab ? 9 : 4;   r_arm_dy = -17 - jab * 2;
+    } else if (pose == PERSON_POSE_DANCE) {
+        int beat = (int)((frame / 2) % 4);
+        bob = (beat & 1) ? -2 : 0;
+        l_arm_dx = -6; l_arm_dy = (beat < 2) ? -24 + bob : -17 + bob;
+        r_arm_dx = 6;  r_arm_dy = (beat < 2) ? -17 + bob : -24 + bob;
+    }
+
+    int32_t hip_y = sy - (10 * s) / 100 + bob;
+    int32_t sh_y  = sy - (20 * s) / 100 + bob;
+    int32_t hd_y  = sy - (25 * s) / 100 + bob;
+
+    /* Depth occlusion helper via draw_circle_filled / draw_line_thick */
+    (void)item_depth;
+
+    /* Carry golf bag on back if caddying */
+    if (has_bag) {
+        int bag_x = sx - face_dir * ((5 * s) / 100);
+        draw_line_thick(rc, bag_x, sy - (8 * s) / 100 + bob, bag_x - face_dir * 3, sy - (24 * s) / 100 + bob,
+                        COLOR_RGB(40, 95, 55), 255, 2);
+        put_pixel_alpha(rc, bag_x - face_dir * 3, sy - (26 * s) / 100 + bob, COLOR_RGB(215, 220, 230), 255);
+        put_pixel_alpha(rc, bag_x - face_dir * 4, sy - (26 * s) / 100 + bob, COLOR_RGB(230, 80, 70), 255);
+    }
+
+    /* Legs & shoes */
+    int32_t lx = sx - (3 * s) / 100 - (stride * s) / 180;
+    int32_t rx_p = sx + (3 * s) / 100 + (stride * s) / 180;
+    draw_line_thick(rc, sx - 2, hip_y, lx, sy - 2, shade_color(pants_col, 0.88f), 255, 1);
+    draw_line_thick(rc, sx + 2, hip_y, rx_p, sy - 2, pants_col, 255, 1);
+    draw_circle_filled(rc, lx, sy - 1, 2, COLOR_RGB(238, 240, 244), 255);
+    draw_circle_filled(rc, rx_p, sy - 1, 2, COLOR_RGB(238, 240, 244), 255);
+
+    /* Shaded polo torso + belt */
+    draw_rect(rc, sx - (4 * s) / 100, hip_y - 1, (9 * s) / 100, 2, COLOR_RGB(55, 38, 26));
+    for (int ty = sh_y; ty < hip_y; ++ty) {
+        int tw = (4 * s) / 100;
+        draw_rect(rc, sx - tw, ty, tw + 1, 1, shade_color(shirt_col, 1.08f));
+        draw_rect(rc, sx + 1, ty, tw, 1, shade_color(shirt_col, 0.82f));
+    }
+
+    /* Arms */
+    draw_line_thick(rc, sx - (4 * s) / 100, sh_y + 2, sx + (l_arm_dx * s) / 100, sy + (l_arm_dy * s) / 100 + bob,
+                    shade_color(shirt_col, 0.90f), 255, 1);
+    draw_circle_filled(rc, sx + (l_arm_dx * s) / 100, sy + (l_arm_dy * s) / 100 + bob, 2, skin_col, 255);
+
+    /* Head + shaded face + visor/cap */
+    int32_t hr = (4 * s) / 100;
+    if (hr < 3) hr = 3;
+    draw_circle_filled(rc, sx, hd_y, hr, COLOR_RGB(30, 25, 22), 255);
+    draw_circle_filled(rc, sx, hd_y, hr - 1, skin_col, 255);
+    draw_circle_filled(rc, sx, hd_y - hr / 2 - 1, hr, hat_col, 255);
+    draw_rect(rc, sx + (face_dir > 0 ? 0 : -hr - 1), hd_y - 2, hr + 2, 2, shade_color(hat_col, 0.78f));
+
+    /* Front arm + prop (club / drink / glowsticks) */
+    int32_t r_hx = sx + (r_arm_dx * s) / 100;
+    int32_t r_hy = sy + (r_arm_dy * s) / 100 + bob;
+    draw_line_thick(rc, sx + (4 * s) / 100, sh_y + 2, r_hx, r_hy, shade_color(shirt_col, 1.05f), 255, 1);
+    draw_circle_filled(rc, r_hx, r_hy, 2, skin_col, 255);
+
+    if (has_club) {
+        int32_t cx = sx + (club_tip_dx * s) / 100;
+        int32_t cy = sy + (club_tip_dy * s) / 100;
+        draw_line_thick(rc, r_hx, r_hy, cx, cy, COLOR_RGB(215, 222, 232), 255, 0);
+        draw_circle_filled(rc, cx, cy, 2, COLOR_RGB(70, 76, 86), 255);
+    }
+    if (pose == PERSON_POSE_DRINK) {
+        draw_rect(rc, r_hx - 1, r_hy - 4, 3, 4, COLOR_RGB(225, 45, 45));
+    }
+    if (glow_col != 0) {
+        int32_t l_hx = sx + (l_arm_dx * s) / 100;
+        int32_t l_hy = sy + (l_arm_dy * s) / 100 + bob;
+        draw_circle_filled(rc, l_hx, l_hy - 2, 2, glow_col, 235);
+        draw_circle_filled(rc, r_hx, r_hy - 2, 2, COLOR_RGB(255, 65, 210), 235);
+    }
+    if (pose == PERSON_POSE_FIGHT && (frame % 3 == 0)) {
+        draw_text(rc, sx - 16, hd_y - 16, "*POW!*", COLOR_RGB(255, 235, 80), true);
     }
 }
 
@@ -2176,7 +2279,10 @@ typedef enum {
     DRAWABLE_TNT_BOX,
     DRAWABLE_TUMBLEWEED,
     DRAWABLE_SEA_MONSTER,
-    DRAWABLE_RANGER
+    DRAWABLE_RANGER,
+    DRAWABLE_SHACK_KID,
+    DRAWABLE_BURNING_MAN,
+    DRAWABLE_FESTIVAL_GOER
 } DrawableType;
 
 typedef struct {
@@ -2227,44 +2333,7 @@ static void blit_sprite_depth(RenderContext *rc, int32_t sp_x, int32_t sp_y, int
 
 /* Procedural fallback cactus & castle removed (replaced by crisp SimSprite art in sim_sprites.h) */
 
-static void render_desert_monolith_rock(RenderContext *rc, int32_t sx, int32_t sy, int32_t depth) {
-    int w = 46, h = 34;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 4;
-    draw_drop_shadow(rc, sx, sy, 22, 10, 140);
-    
-    for (int y = 0; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int x = 0; x < w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= rc->width) continue;
-            
-            int dx = x - w / 2;
-            if (y >= 4 && abs(dx) <= (w / 2 - 2 - (34 - y) / 6)) {
-                int layer = (y / 5) % 4;
-                int r, g, b;
-                if (layer == 0) { r = 215; g = 115; b = 65; }
-                else if (layer == 1) { r = 185; g = 90; b = 50; }
-                else if (layer == 2) { r = 230; g = 140; b = 80; }
-                else { r = 165; g = 75; b = 42; }
-                
-                int shade = (dx < -4) ? 22 : ((dx > 6) ? -28 : 0);
-                r += shade; g += shade; b += shade;
-                if (x == 17 || x == 31) { r -= 30; g -= 20; b -= 15; }
-                
-                if (r > 255) r = 255; if (r < 0) r = 0;
-                if (g > 255) g = 255; if (g < 0) g = 0;
-                if (b > 255) b = 255; if (b < 0) b = 0;
-                
-                int idx = py * rc->width + px;
-                if (depth >= rc->depth_buffer[idx] - 12) {
-                    rc->framebuffer[idx] = COLOR_RGB(r, g, b);
-                }
-            }
-        }
-    }
-}
+/* Old flat procedural rocks/trees/effigy replaced by 2.5D mid-2000s SimSprites in sim_sprites.h */
 
 static void render_tumbleweed(RenderContext *rc, int32_t sx, int32_t sy, int rot, int32_t depth) {
     int rad = 11;
@@ -2299,216 +2368,7 @@ static void render_tumbleweed(RenderContext *rc, int32_t sx, int32_t sy, int rot
     }
 }
 
-static void render_autumn_tree(RenderContext *rc, int32_t sx, int32_t sy, int feat, int32_t depth) {
-    (void)feat;
-    int w = 52, h = 60;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 6;
-    draw_drop_shadow(rc, sx, sy, 22, 11, 140);
-    
-    for (int y = 38; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int x = 22; x <= 29; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= rc->width) continue;
-            int idx = py * rc->width + px;
-            if (depth >= rc->depth_buffer[idx] - 12) {
-                rc->framebuffer[idx] = COLOR_RGB(55, 38, 28);
-            }
-        }
-    }
-    
-    int clusters[5][4] = {
-        { 26, 16, 15, 0 },
-        { 14, 24, 13, 1 },
-        { 38, 23, 14, 2 },
-        { 20, 32, 14, 0 },
-        { 33, 33, 14, 1 }
-    };
-    for (int c = 0; c < 5; ++c) {
-        int ccx = base_x + clusters[c][0];
-        int ccy = base_y + clusters[c][1];
-        int rad = clusters[c][2];
-        int pal = clusters[c][3];
-        
-        for (int dy = -rad; dy <= rad; ++dy) {
-            int py = ccy + dy;
-            if (py < 0 || py >= rc->height) continue;
-            for (int dx = -rad; dx <= rad; ++dx) {
-                int px = ccx + dx;
-                if (px < 0 || px >= rc->width) continue;
-                if (dx * dx + dy * dy <= rad * rad) {
-                    int light = (dy < -2 && dx < 2) ? 25 : ((dy > 4) ? -22 : 0);
-                    int r, g, b;
-                    if (pal == 0) {
-                        r = 235 + light; g = 105 + light / 2; b = 25;
-                    } else if (pal == 1) {
-                        r = 215 + light; g = 38 + light / 2; b = 32;
-                    } else {
-                        r = 245 + light; g = 185 + light / 2; b = 35;
-                    }
-                    if (r > 255) r = 255; if (r < 0) r = 0;
-                    if (g > 255) g = 255; if (g < 0) g = 0;
-                    if (b > 255) b = 255; if (b < 0) b = 0;
-                    
-                    int idx = py * rc->width + px;
-                    if (depth >= rc->depth_buffer[idx] - 12) {
-                        rc->framebuffer[idx] = COLOR_RGB(r, g, b);
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void render_sickly_bush(RenderContext *rc, int32_t sx, int32_t sy, int32_t depth) {
-    int w = 32, h = 24;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 2;
-    draw_drop_shadow(rc, sx, sy, 14, 6, 120);
-    
-    for (int y = 0; y < h; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int x = 0; x < w; ++x) {
-            int px = base_x + x;
-            if (px < 0 || px >= rc->width) continue;
-            
-            int dx = x - 16;
-            int dy = y - 13;
-            if (dx * dx * 2 + dy * dy * 4 <= 190) {
-                int light = (dy < 0) ? 18 : -16;
-                int r = 162 + light;
-                int g = 158 + light;
-                int b = 45;
-                if ((x * 7 + y * 13) % 9 == 0) {
-                    r = 65; g = 55; b = 30;
-                }
-                int idx = py * rc->width + px;
-                if (depth >= rc->depth_buffer[idx] - 12) {
-                    rc->framebuffer[idx] = COLOR_RGB(r, g, b);
-                }
-            }
-        }
-    }
-}
-
-static void render_coffin_pile(RenderContext *rc, int32_t sx, int32_t sy, int32_t depth) {
-    int w = 40, h = 26;
-    int base_x = sx - w / 2;
-    int base_y = sy - h + 2;
-    draw_drop_shadow(rc, sx, sy, 18, 8, 140);
-    
-    for (int c = 0; c < 2; ++c) {
-        int ox = (c == 0) ? 0 : 8;
-        int oy = (c == 0) ? 6 : 0;
-        for (int y = 0; y < 14; ++y) {
-            int py = base_y + oy + y;
-            if (py < 0 || py >= rc->height) continue;
-            for (int x = 0; x < 28; ++x) {
-                int px = base_x + ox + x;
-                if (px < 0 || px >= rc->width) continue;
-                
-                int max_dx = (x < 6) ? x * 2 : ((x > 22) ? (27 - x) * 2 : 12);
-                int dy = abs(y - 7);
-                if (dy <= max_dx / 2) {
-                    int r = 68, g = 44, b = 28;
-                    if (y == 0 || y == 13 || x == 0 || x == 27) {
-                        r = 42; g = 26; b = 16;
-                    }
-                    if ((x >= 12 && x <= 16 && y == 7) || (x == 14 && y >= 5 && y <= 9) ||
-                        (y == 2 && (x == 8 || x == 20)) || (y == 11 && (x == 8 || x == 20))) {
-                        r = 195; g = 200; b = 210;
-                    }
-                    int idx = py * rc->width + px;
-                    if (depth >= rc->depth_buffer[idx] - 12) {
-                        rc->framebuffer[idx] = COLOR_RGB(r, g, b);
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void render_burning_man_effigy(RenderContext *rc, int32_t sx, int32_t sy, uint32_t tick_count) {
-    int base_y = sy - 65;
-    draw_drop_shadow(rc, sx, sy, 42, 18, 140);
-    
-    for (int y = 45; y < 65; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        int half_w = 16 + (y - 45);
-        for (int dx = -half_w; dx <= half_w; ++dx) {
-            int px = sx + dx;
-            if (px < 0 || px >= rc->width) continue;
-            int timber = ((dx ^ y) & 3) ? 14 : -14;
-            int r = 160 + timber, g = 115 + timber, b = 65 + timber;
-            rc->framebuffer[py * rc->width + px] = COLOR_RGB(r, g, b);
-        }
-    }
-    
-    int pulse = (tick_count / 12) % 3;
-    uint32_t neon_col = (pulse == 0) ? COLOR_RGB(0, 255, 230) : ((pulse == 1) ? COLOR_RGB(255, 20, 160) : COLOR_RGB(255, 235, 40));
-    
-    for (int dy = -4; dy <= 4; ++dy) {
-        for (int dx = -3; dx <= 3; ++dx) {
-            if (abs(dx) + abs(dy) <= 4) {
-                int px = sx + dx, py = base_y + 6 + dy;
-                if (px >= 0 && px < rc->width && py >= 0 && py < rc->height) {
-                    rc->framebuffer[py * rc->width + px] = (abs(dx) + abs(dy) >= 3) ? neon_col : COLOR_RGB(210, 155, 80);
-                }
-            }
-        }
-    }
-    
-    for (int y = 11; y <= 28; ++y) {
-        int py = base_y + y;
-        if (py < 0 || py >= rc->height) continue;
-        for (int dx = -2; dx <= 2; ++dx) {
-            int px = sx + dx;
-            if (px < 0 || px >= rc->width) continue;
-            rc->framebuffer[py * rc->width + px] = (dx == -2 || dx == 2) ? neon_col : COLOR_RGB(195, 140, 75);
-        }
-    }
-    
-    for (int i = 0; i <= 14; ++i) {
-        int ly = base_y + 18 - i;
-        int lx1 = sx - 3 - i;
-        int lx2 = sx + 3 + i;
-        if (ly >= 0 && ly < rc->height) {
-            if (lx1 >= 0 && lx1 < rc->width) rc->framebuffer[ly * rc->width + lx1] = neon_col;
-            if (lx2 >= 0 && lx2 < rc->width) rc->framebuffer[ly * rc->width + lx2] = neon_col;
-        }
-    }
-    
-    for (int i = 0; i <= 16; ++i) {
-        int ly = base_y + 29 + i;
-        int lx1 = sx - 1 - i * 8 / 16;
-        int lx2 = sx + 1 + i * 8 / 16;
-        if (ly >= 0 && ly < rc->height) {
-            if (lx1 >= 0 && lx1 < rc->width) rc->framebuffer[ly * rc->width + lx1] = neon_col;
-            if (lx2 >= 0 && lx2 < rc->width) rc->framebuffer[ly * rc->width + lx2] = neon_col;
-        }
-    }
-    
-    uint32_t burner_cols[4] = { COLOR_RGB(255, 60, 120), COLOR_RGB(50, 220, 255), COLOR_RGB(255, 230, 40), COLOR_RGB(180, 50, 255) };
-    for (int b = 0; b < 4; ++b) {
-        int bx = sx - 35 + b * 24;
-        int by = sy - 4 + ((b % 2) ? 6 : -4);
-        int jump = ((tick_count / 8 + b * 3) % 2) ? -3 : 0;
-        uint32_t bcol = burner_cols[b];
-        
-        draw_rect(rc, bx - 1, by - 12 + jump, 3, 3, COLOR_RGB(245, 205, 175));
-        draw_rect(rc, bx - 2, by - 9 + jump, 5, 6, bcol);
-        draw_rect(rc, bx - 4, by - 11 + jump, 2, 3, bcol);
-        draw_rect(rc, bx + 3, by - 11 + jump, 2, 3, bcol);
-        draw_rect(rc, bx - 2, by - 3, 2, 4, COLOR_RGB(45, 45, 55));
-        draw_rect(rc, bx + 1, by - 3, 2, 4, COLOR_RGB(45, 45, 55));
-    }
-    
-    draw_text(rc, sx - 44, sy + 14, "THE MAN BURNS!", COLOR_RGB(255, 215, 65), true);
-}
+/* Valkenvania & La Playa foliage & monuments now use dedicated SimSprites in sim_sprites.h */
 
 /* Castle Dracula uses SIM_SPR_CASTLE SimSprite */
 
@@ -2794,7 +2654,7 @@ static void fill_world_backdrop(RenderContext *rc, const GolfState *gs) {
             int32_t g = 108 - (y * 18) / h;
             int32_t b = 74  - (y * 14) / h;
             base_row = COLOR_RGB(r, g, b);
-        } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+        } else if (gs->theme == THEME_VALKENVANIA) {
             int32_t r = 16 + (y * 10) / h;
             int32_t g = 22 + (y * 12) / h;
             int32_t b = 44 + (y * 18) / h;
@@ -2820,7 +2680,7 @@ static void fill_world_backdrop(RenderContext *rc, const GolfState *gs) {
             } else {
                 int32_t wave = ((wx + anim * 2 + (wy * 3)) >> 4) & 7;
                 if (wave == 0 && (hsh & 15) == 0) {
-                    fb_row[x] = (gs->theme == THEME_NOCTURNAL_GREEN) ? COLOR_RGB(60, 74, 118) : COLOR_RGB(78, 148, 198);
+                    fb_row[x] = (gs->theme == THEME_VALKENVANIA) ? COLOR_RGB(60, 74, 118) : COLOR_RGB(78, 148, 198);
                 } else {
                     int32_t s = 250 + (int32_t)((wave == 1) ? 10 : ((hsh & 7) - 3));
                     fb_row[x] = shade_color_256(base_row, s);
@@ -2838,7 +2698,7 @@ static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
         int32_t stripe = (((gx - gy) * 256 + (u256 - v256)) >> 7) & 1;
         if (theme == THEME_LA_PLAYA) {
             return stripe ? COLOR_RGB(124 + fine, 142 + fine, 68) : COLOR_RGB(112 + fine, 130 + fine, 60);
-        } else if (theme == THEME_NOCTURNAL_GREEN) {
+        } else if (theme == THEME_VALKENVANIA) {
             return stripe ? COLOR_RGB(56 + fine, 112 + fine, 72) : COLOR_RGB(48 + fine, 98 + fine, 64);
         }
         return stripe ? COLOR_RGB(78 + fine, 188 + fine, 68) : COLOR_RGB(62 + fine, 166 + fine, 58);
@@ -2846,7 +2706,7 @@ static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
         int32_t stripe = ((gx * 256 + u256) >> 6) & 1;
         if (theme == THEME_LA_PLAYA) {
             return stripe ? COLOR_RGB(116 + fine, 182 + fine, 72) : COLOR_RGB(104 + fine, 168 + fine, 64);
-        } else if (theme == THEME_NOCTURNAL_GREEN) {
+        } else if (theme == THEME_VALKENVANIA) {
             return stripe ? COLOR_RGB(72 + fine, 142 + fine, 98) : COLOR_RGB(64 + fine, 128 + fine, 88);
         }
         return stripe ? COLOR_RGB(98 + fine, 210 + fine, 82) : COLOR_RGB(86 + fine, 196 + fine, 74);
@@ -2856,7 +2716,7 @@ static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
     } else if (surf == SURF_SAND) {
         int32_t dune = ((u256 + v256) >> 5) & 1;
         int32_t grain = (int32_t)(hsh & 15) - 7;
-        if (theme == THEME_NOCTURNAL_GREEN) {
+        if (theme == THEME_VALKENVANIA) {
             return COLOR_RGB(154 + grain, 148 + grain, 134 + grain);
         }
         return dune ? COLOR_RGB(232 + grain / 2, 214 + grain / 2, 162 + grain / 2)
@@ -2868,7 +2728,7 @@ static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
         int32_t wave = ((gx * 128 + u256 / 2 + gy * 64 + (int32_t)(tick * 2)) >> 5) & 7;
         if (theme == THEME_LA_PLAYA) {
             return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(108, 188, 212) : COLOR_RGB(52 + fine, 132 + fine, 162);
-        } else if (theme == THEME_NOCTURNAL_GREEN) {
+        } else if (theme == THEME_VALKENVANIA) {
             return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(68, 86, 136) : COLOR_RGB(24 + fine / 2, 34 + fine / 2, 66);
         }
         return (wave == 0 && (hsh & 7) == 0) ? COLOR_RGB(115, 195, 235) : COLOR_RGB(38 + fine, 102 + fine, 152 + fine);
@@ -2877,7 +2737,7 @@ static inline uint32_t eval_surface_base(CourseTheme theme, SurfaceType surf,
     int32_t patch = (int32_t)(fast_hash2d((gx * 4 + (u256 >> 6)), (gy * 4 + (v256 >> 6))) & 15) - 7;
     if (theme == THEME_LA_PLAYA) {
         return COLOR_RGB(186 + patch + fine, 152 + patch + fine, 102 + fine);
-    } else if (theme == THEME_NOCTURNAL_GREEN) {
+    } else if (theme == THEME_VALKENVANIA) {
         return COLOR_RGB(48 + patch + fine, 62 + patch + fine, 56 + fine);
     }
     return COLOR_RGB(56 + patch + fine, 128 + patch + fine, 44 + fine);
@@ -2913,7 +2773,7 @@ static inline uint32_t shade_organic_tile_pixel(const GolfState *gs, int32_t gx,
             uint32_t bank = COLOR_RGB(192, 182, 134);
             wc = blend_color(bank, wc, (min_d * 256) / 22);
         } else if (min_d < 56) {
-            uint32_t shallow = (gs->theme == THEME_NOCTURNAL_GREEN) ? COLOR_RGB(48, 66, 98) : COLOR_RGB(78, 172, 198);
+            uint32_t shallow = (gs->theme == THEME_VALKENVANIA) ? COLOR_RGB(48, 66, 98) : COLOR_RGB(78, 172, 198);
             wc = blend_color(shallow, wc, ((min_d - 22) * 256) / 34);
         }
         return shade_color_256(wc, shade256);
@@ -3401,8 +3261,8 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         }
     }
     
-    /* 13. Sea Monster in Nocturnal Green */
-    if (gs->theme == THEME_NOCTURNAL_GREEN && gs->sea_monster.active && s_drawable_count < MAX_DRAWABLES) {
+    /* 13. Sea Monster in Valkenvania */
+    if (gs->theme == THEME_VALKENVANIA && gs->sea_monster.active && s_drawable_count < MAX_DRAWABLES) {
         DrawableItem *item = &s_drawables[s_drawable_count++];
         item->type = DRAWABLE_SEA_MONSTER;
         item->data = gs->sea_monster.state;
@@ -3417,6 +3277,44 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         item->sort_key = FROM_FIXED(FMUL(gs->ranger.x + gs->ranger.y, TO_FIXED(32))) + 12;
         world_to_screen_fixed(gs->ranger.x, gs->ranger.y, gs->ranger.current_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
     }
+
+    /* 15. Dedicated Caddy Shack Kids */
+    if (gs->has_caddy_shack) {
+        for (int k = 0; k < MAX_SHACK_KIDS; ++k) {
+            if (s_drawable_count >= MAX_DRAWABLES) break;
+            const ShackKidEntity *kid = &gs->shack_kids[k];
+            DrawableItem *item = &s_drawables[s_drawable_count++];
+            item->type = DRAWABLE_SHACK_KID;
+            item->data = k;
+            item->sort_key = FROM_FIXED(FMUL(kid->x + kid->y, TO_FIXED(32))) + 6;
+            world_to_screen_fixed(kid->x, kid->y, kid->current_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+        }
+    }
+
+    /* 16. La Playa Burning Man Effigy Plaza & Wandering Festival Crowd */
+    if (gs->theme == THEME_LA_PLAYA && gs->has_festival) {
+        if (s_drawable_count < MAX_DRAWABLES) {
+            DrawableItem *item = &s_drawables[s_drawable_count++];
+            item->type = DRAWABLE_BURNING_MAN;
+            item->gx = gs->festival_gx;
+            item->gy = gs->festival_gy;
+            item->sort_key = (gs->festival_gx + gs->festival_gy) * 32 + 20;
+            grid_to_screen(gs->festival_gx, gs->festival_gy,
+                           gs->grid[gs->festival_gx][gs->festival_gy].elevation,
+                           rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+            item->foot_sx += TILE_HALF_W;
+            item->foot_sy += TILE_HALF_H + 6;
+        }
+        for (int f = 0; f < MAX_FESTIVAL_GOERS; ++f) {
+            if (s_drawable_count >= MAX_DRAWABLES) break;
+            const FestivalGoerEntity *fg = &gs->festival_goers[f];
+            DrawableItem *item = &s_drawables[s_drawable_count++];
+            item->type = DRAWABLE_FESTIVAL_GOER;
+            item->data = f;
+            item->sort_key = FROM_FIXED(FMUL(fg->x + fg->y, TO_FIXED(32))) + 4;
+            world_to_screen_fixed(fg->x, fg->y, fg->current_z, rc->camera_x, rc->camera_y, &item->foot_sx, &item->foot_sy);
+        }
+    }
     
     /* Sort all drawables back-to-front by sort_key */
     qsort(s_drawables, s_drawable_count, sizeof(DrawableItem), compare_drawables);
@@ -3429,13 +3327,22 @@ void render_world(RenderContext *rc, const GolfState *gs) {
         
         switch (item->type) {
             case DRAWABLE_CLUBHOUSE: {
-                if (gs->theme == THEME_LA_PLAYA) {
-                    render_burning_man_effigy(rc, item->foot_sx - 18, item->foot_sy, rc->tick_count);
-                } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+                if (gs->theme == THEME_VALKENVANIA) {
                     blit_sim_sprite(rc, SIM_SPR_CASTLE, item->foot_sx, item->foot_sy, item->sort_key, true);
                 } else {
                     blit_sim_sprite(rc, SIM_SPR_CLUBHOUSE, item->foot_sx, item->foot_sy, item->sort_key, true);
                 }
+                break;
+            }
+            case DRAWABLE_BURNING_MAN: {
+                int fx = item->foot_sx;
+                int fy = item->foot_sy;
+                int pulse = (int)((rc->tick_count / 10) % 3);
+                uint32_t aura = (pulse == 0) ? COLOR_RGB(255, 130, 30) :
+                                ((pulse == 1) ? COLOR_RGB(40, 235, 255) : COLOR_RGB(255, 55, 185));
+                draw_circle_filled(rc, fx, fy - 42, 34, aura, 34);
+                blit_sim_sprite(rc, SIM_SPR_BURNING_MAN, fx, fy, item->sort_key, true);
+                draw_text(rc, fx - 54, fy + 8, "THE MAN BURNS!", COLOR_RGB(255, 220, 75), true);
                 break;
             }
             case DRAWABLE_BRIDGE: {
@@ -3459,77 +3366,79 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 } else if (feat == FEAT_TV_TOWER) {
                     blit_sim_sprite(rc, SIM_SPR_TV_TOWER, fx, fy, item->sort_key, true);
                     break;
+                } else if (feat == FEAT_CADDY_SHACK) {
+                    blit_sim_sprite(rc, SIM_SPR_CADDY_SHACK, fx, fy, item->sort_key, true);
+                    blit_sim_sprite(rc, gs->gumball_knocked ? SIM_SPR_GUMBALL_DOWN : SIM_SPR_GUMBALL_UP,
+                                    fx + 26, fy + 6, item->sort_key + 6, true);
+                    draw_text(rc, fx - 42, fy + 12, "CADDY SHACK", COLOR_RGB(255, 225, 115), true);
+                    if (gs->shack_quote_timer > 0 && gs->shack_quote_text[0]) {
+                        draw_speech_bubble(rc, fx, fy - 84, gs->shack_quote_text, COLOR_RGB(255, 238, 145));
+                    }
+                    break;
+                } else if (feat == FEAT_FESTIVAL_TENT) {
+                    blit_sim_sprite(rc, SIM_SPR_FESTIVAL_TENT, fx, fy, item->sort_key, true);
+                    uint32_t strobe = ((rc->tick_count / 9 + item->gx) % 2 == 0) ? COLOR_RGB(255, 45, 190) : COLOR_RGB(40, 245, 225);
+                    draw_circle_filled(rc, fx, fy - 34, 4, strobe, 175);
+                    break;
+                } else if (feat == FEAT_JOSHUA_TREE) {
+                    blit_sim_sprite(rc, SIM_SPR_JOSHUA_TREE, fx, fy, item->sort_key, true);
+                    break;
                 }
 
                 if (gs->theme == THEME_LA_PLAYA) {
-                    if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) {
+                    if (feat == FEAT_PINE) {
                         blit_sim_sprite(rc, SIM_SPR_CACTUS, fx, fy, item->sort_key, true);
+                    } else if (feat == FEAT_OAK) {
+                        blit_sim_sprite(rc, SIM_SPR_JOSHUA_TREE, fx, fy, item->sort_key, true);
+                    } else if (feat == FEAT_PALM || feat == FEAT_FLOWERING) {
+                        blit_sim_sprite(rc, SIM_SPR_DESERT_PALM, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        render_tumbleweed(rc, fx, fy, 0, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_DESERT_BUSH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        render_desert_monolith_rock(rc, fx, fy, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_DESERT_ROCK, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sprite_depth(rc, fx - SPRITE_FLOWERS_W / 2, fy - SPRITE_FLOWERS_H + 2,
-                                          SPRITE_FLOWERS_W, SPRITE_FLOWERS_H, s_sprite_flowers, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        draw_drop_shadow(rc, fx, fy, 14, 6, 110);
-                        blit_sprite_depth(rc, fx - SPRITE_BENCH_W / 2, fy - SPRITE_BENCH_H + 2,
-                                          SPRITE_BENCH_W, SPRITE_BENCH_H, s_sprite_bench, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        draw_drop_shadow(rc, fx, fy, 22, 10, 140);
-                        blit_sprite_depth(rc, fx - SPRITE_CART_W / 2, fy - SPRITE_CART_H + 4,
-                                          SPRITE_CART_W, SPRITE_CART_H, s_sprite_cart, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
                     }
-                } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
-                    if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) {
-                        render_autumn_tree(rc, fx, fy, feat, item->sort_key);
+                } else if (gs->theme == THEME_VALKENVANIA) {
+                    if (feat == FEAT_PINE) {
+                        blit_sim_sprite(rc, SIM_SPR_VALK_DEAD_TREE, fx, fy, item->sort_key, true);
+                    } else if (feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING) {
+                        blit_sim_sprite(rc, SIM_SPR_VALK_AUTUMN, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        render_sickly_bush(rc, fx, fy, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_VALK_BUSH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        render_coffin_pile(rc, fx, fy, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_VALK_TOMBSTONE, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sprite_depth(rc, fx - SPRITE_FLOWERS_W / 2, fy - SPRITE_FLOWERS_H + 2,
-                                          SPRITE_FLOWERS_W, SPRITE_FLOWERS_H, s_sprite_flowers, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        draw_drop_shadow(rc, fx, fy, 14, 6, 110);
-                        blit_sprite_depth(rc, fx - SPRITE_BENCH_W / 2, fy - SPRITE_BENCH_H + 2,
-                                          SPRITE_BENCH_W, SPRITE_BENCH_H, s_sprite_bench, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        draw_drop_shadow(rc, fx, fy, 22, 10, 140);
-                        blit_sprite_depth(rc, fx - SPRITE_CART_W / 2, fy - SPRITE_CART_H + 4,
-                                          SPRITE_CART_W, SPRITE_CART_H, s_sprite_cart, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
                     }
                 } else {
-                    /* Bushwood Theme - High-Detail SimSprite Foliage! */
+                    /* Bushwood Theme - High-Detail SimSprite Foliage & Props */
                     if (feat == FEAT_PINE) {
                         blit_sim_sprite(rc, SIM_SPR_PINE, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_OAK) {
                         blit_sim_sprite(rc, SIM_SPR_OAK, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_PALM) {
-                        draw_drop_shadow(rc, fx, fy, 16, 8, 120);
-                        blit_sprite_depth(rc, fx - SPRITE_PALM_W / 2, fy - SPRITE_PALM_H + 4,
-                                          SPRITE_PALM_W, SPRITE_PALM_H, s_sprite_palm, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_DESERT_PALM, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERING) {
                         blit_sim_sprite(rc, SIM_SPR_FLOWERING, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BUSH) {
-                        draw_drop_shadow(rc, fx, fy, 14, 6, 120);
-                        blit_sprite_depth(rc, fx - SPRITE_BUSH_W / 2, fy - SPRITE_BUSH_H + 2,
-                                          SPRITE_BUSH_W, SPRITE_BUSH_H, s_sprite_bush, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_BUSH_LUSH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_FLOWERS) {
-                        blit_sprite_depth(rc, fx - SPRITE_FLOWERS_W / 2, fy - SPRITE_FLOWERS_H + 2,
-                                          SPRITE_FLOWERS_W, SPRITE_FLOWERS_H, s_sprite_flowers, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_FLOWERS, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_ROCK) {
-                        draw_drop_shadow(rc, fx, fy, 16, 7, 130);
-                        blit_sprite_depth(rc, fx - SPRITE_ROCK_W / 2, fy - SPRITE_ROCK_H + 2,
-                                          SPRITE_ROCK_W, SPRITE_ROCK_H, s_sprite_rock, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_ROCK_GRANITE, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_BENCH) {
-                        draw_drop_shadow(rc, fx, fy, 14, 6, 110);
-                        blit_sprite_depth(rc, fx - SPRITE_BENCH_W / 2, fy - SPRITE_BENCH_H + 2,
-                                          SPRITE_BENCH_W, SPRITE_BENCH_H, s_sprite_bench, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_BENCH, fx, fy, item->sort_key, true);
                     } else if (feat == FEAT_CART) {
-                        draw_drop_shadow(rc, fx, fy, 22, 10, 140);
-                        blit_sprite_depth(rc, fx - SPRITE_CART_W / 2, fy - SPRITE_CART_H + 4,
-                                          SPRITE_CART_W, SPRITE_CART_H, s_sprite_cart, item->sort_key);
+                        blit_sim_sprite(rc, SIM_SPR_GOLF_CART, fx, fy, item->sort_key, true);
                     }
                 }
                 break;
@@ -3547,12 +3456,16 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const SpectatorEntity *sp = &gs->spectators[s_idx];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                int anim_f = (sp->state == SPEC_STATE_CHEERING) ? (sp->anim_frame % 4) : 0;
-                
-                draw_drop_shadow(rc, fx, fy, 8, 4, 120);
-                blit_sprite_depth(rc, fx - SPRITE_SPEC_W / 2, fy - SPRITE_SPEC_H + 4,
-                                  SPRITE_SPEC_W, SPRITE_SPEC_H,
-                                  s_sprite_spec[sp->shirt_color_idx % 5][anim_f], item->sort_key);
+                uint32_t spec_shirts[5] = {
+                    COLOR_RGB(220, 70, 65), COLOR_RGB(60, 125, 225), COLOR_RGB(240, 195, 55),
+                    COLOR_RGB(165, 85, 210), COLOR_RGB(65, 190, 130)
+                };
+                SimPersonPose sp_pose = (sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING)
+                    ? PERSON_POSE_CELEBRATE : PERSON_POSE_IDLE;
+                draw_simgolf_person(rc, fx, fy, spec_shirts[sp->shirt_color_idx % 5],
+                                    COLOR_RGB(85, 90, 105), COLOR_RGB(240, 242, 245),
+                                    COLOR_RGB(238, 196, 160), sp_pose, (uint32_t)sp->anim_frame,
+                                    sp->facing_angle, false, false, 0, item->sort_key, true, 92);
                 break;
             }
             case DRAWABLE_CADDY: {
@@ -3565,43 +3478,48 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                     draw_rect(rc, fx - 1, fy - 16, 2, 6, COLOR_RGB(55, 60, 70));
                     draw_text(rc, fx - 18, fy - 28, "RIP CADDY", COLOR_RGB(255, 120, 120), true);
                 } else {
-                    const uint32_t *c_spr = s_sprite_caddy;
-                    if (gs->caddy.state == CADDY_STATE_FOLLOWING) {
-                        c_spr = s_sprite_caddy_walk[gs->caddy.walk_anim_frame % 6];
-                    } else if (gs->caddy.state == CADDY_STATE_CELEBRATING) {
-                        c_spr = s_sprite_caddy_celebrate;
-                    }
-                    draw_drop_shadow(rc, fx, fy, 9, 4, 125);
-                    blit_sprite_depth(rc, fx - SPRITE_CADDY_W / 2, fy - SPRITE_CADDY_H + 4,
-                                      SPRITE_CADDY_W, SPRITE_CADDY_H, c_spr, item->sort_key);
+                    SimPersonPose c_pose = PERSON_POSE_IDLE;
+                    if (gs->caddy.state == CADDY_STATE_FOLLOWING) c_pose = PERSON_POSE_WALK;
+                    else if (gs->caddy.state == CADDY_STATE_CELEBRATING) c_pose = PERSON_POSE_CELEBRATE;
+                    draw_simgolf_person(rc, fx, fy, COLOR_RGB(232, 236, 242), COLOR_RGB(115, 105, 88),
+                                        COLOR_RGB(40, 115, 65), COLOR_RGB(235, 192, 155),
+                                        c_pose, (uint32_t)gs->caddy.walk_anim_frame, gs->caddy.facing_angle,
+                                        false, true, 0, item->sort_key, true, 96);
                 }
                 break;
             }
             case DRAWABLE_GOLFER: {
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                const uint32_t *g_spr = s_sprite_golfer;
+                SimPersonPose g_pose = PERSON_POSE_IDLE;
+                uint32_t g_frame = (uint32_t)gs->golfer.walk_anim_frame;
                 if (gs->golfer.state == GOLFER_STATE_WALKING) {
-                    g_spr = s_sprite_golfer_walk[gs->golfer.walk_anim_frame % 6];
+                    g_pose = PERSON_POSE_WALK;
                 } else if (gs->golfer.state == GOLFER_STATE_JUMPING) {
-                    g_spr = s_sprite_golfer_jump;
+                    g_pose = PERSON_POSE_CELEBRATE;
                 } else if (gs->golfer.state == GOLFER_STATE_DRINKING) {
-                    g_spr = s_sprite_golfer_drink;
+                    g_pose = PERSON_POSE_DRINK;
+                } else if (gs->golfer.state == GOLFER_STATE_SWINGING) {
+                    g_pose = PERSON_POSE_SWING;
+                    g_frame = (rc->tick_count / 5) % 4;
                 }
-                
+
                 /* For jumping golfer, drop shadow stays grounded on terrain below */
                 int shadow_sx = fx, shadow_sy = fy;
                 if (gs->golfer.state == GOLFER_STATE_JUMPING) {
                     fixed ground_z = golf_get_ground_z_fixed(gs, gs->golfer.x, gs->golfer.y);
                     world_to_screen_fixed(gs->golfer.x, gs->golfer.y, ground_z, rc->camera_x, rc->camera_y, &shadow_sx, &shadow_sy);
+                    draw_drop_shadow(rc, shadow_sx, shadow_sy, 9, 4, 130);
                 }
-                draw_drop_shadow(rc, shadow_sx, shadow_sy, 9, 4, 130);
-                blit_sprite_depth(rc, fx - SPRITE_GOLFER_W / 2, fy - SPRITE_GOLFER_H + 4,
-                                  SPRITE_GOLFER_W, SPRITE_GOLFER_H, g_spr, item->sort_key);
+                draw_simgolf_person(rc, fx, fy, COLOR_RGB(215, 52, 48), COLOR_RGB(218, 202, 165),
+                                    COLOR_RGB(246, 248, 252), COLOR_RGB(242, 198, 162),
+                                    g_pose, g_frame, gs->golfer.facing_angle,
+                                    (g_pose != PERSON_POSE_DRINK), false, 0, item->sort_key,
+                                    (gs->golfer.state != GOLFER_STATE_JUMPING), 104);
                 draw_text(rc, fx - 24, fy + 6, "Danny", COLOR_RGB(140, 255, 160), true);
-                draw_mood_badge(rc, fx, fy - SPRITE_GOLFER_H - 4, gs->golfer_mood);
+                draw_mood_badge(rc, fx, fy - 34, gs->golfer_mood);
                 if (gs->golfer_speech_timer > 0) {
-                    draw_speech_bubble(rc, fx, fy - SPRITE_GOLFER_H - 12, gs->golfer_speech, COLOR_RGB(255, 255, 255));
+                    draw_speech_bubble(rc, fx, fy - 42, gs->golfer_speech, COLOR_RGB(255, 255, 255));
                 }
                 break;
             }
@@ -3609,14 +3527,17 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 const RivalGolfer *rv = &gs->rivals[item->data];
                 int fx = item->foot_sx;
                 int fy = item->foot_sy;
-                const uint32_t *r_spr = (rv->state == RIVAL_STATE_WALKING)
-                    ? s_sprite_golfer_walk[rv->walk_frame % 6]
-                    : s_sprite_golfer;
-                blit_golfer_recolored(rc, fx, fy, r_spr, rv->shirt_color, rv->hat_color, item->sort_key, true);
+                SimPersonPose r_pose = PERSON_POSE_IDLE;
+                if (rv->state == RIVAL_STATE_WALKING) r_pose = PERSON_POSE_WALK;
+                else if (rv->state == RIVAL_STATE_AIMING) r_pose = PERSON_POSE_SWING;
+                draw_simgolf_person(rc, fx, fy, rv->shirt_color, COLOR_RGB(198, 185, 152),
+                                    rv->hat_color, COLOR_RGB(238, 194, 158),
+                                    r_pose, (uint32_t)rv->walk_frame, rv->facing_angle,
+                                    true, false, 0, item->sort_key, true, 100);
                 if (fx >= 20 && fx < rc->width - 20 && fy >= 40 && fy < rc->height - 40) {
-                    draw_mood_badge(rc, fx, fy - SPRITE_GOLFER_H - 4, rv->mood);
+                    draw_mood_badge(rc, fx, fy - 34, rv->mood);
                     if (rv->speech_timer > 0) {
-                        draw_speech_bubble(rc, fx, fy - SPRITE_GOLFER_H - 12, rv->speech_text, COLOR_RGB(255, 240, 175));
+                        draw_speech_bubble(rc, fx, fy - 42, rv->speech_text, COLOR_RGB(255, 240, 175));
                     }
                 }
                 break;
@@ -3699,7 +3620,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 int fy = item->foot_sy;
                 if (gs->theme == THEME_LA_PLAYA) {
                     render_raver(rc, fx, fy, gs->raver_passed_out_timer, rc->tick_count, item->sort_key);
-                } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+                } else if (gs->theme == THEME_VALKENVANIA) {
                     render_zombie(rc, fx, fy, item->data, item->sort_key);
                 } else {
                     int anim_f = item->data % 4;
@@ -3741,7 +3662,7 @@ void render_world(RenderContext *rc, const GolfState *gs) {
                 int fy = item->foot_sy;
                 if (gs->theme == THEME_LA_PLAYA) {
                     render_police_cart(rc, fx, fy, rc->tick_count, item->sort_key);
-                } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+                } else if (gs->theme == THEME_VALKENVANIA) {
                     render_ash_williams(rc, fx, fy, gs->carl.state, rc->tick_count, item->sort_key);
                 } else {
                     const uint32_t *carl_spr = s_sprite_carl_walk[gs->carl.anim_frame % 4];
@@ -3874,6 +3795,37 @@ void render_world(RenderContext *rc, const GolfState *gs) {
             }
             case DRAWABLE_RANGER: {
                 render_ranger(rc, gs, item->foot_sx, item->foot_sy, item->sort_key);
+                break;
+            }
+            case DRAWABLE_SHACK_KID: {
+                const ShackKidEntity *kid = &gs->shack_kids[item->data];
+                int fx = item->foot_sx;
+                int fy = item->foot_sy;
+                SimPersonPose k_pose = PERSON_POSE_IDLE;
+                if (kid->state == SHACK_KID_WALKING) k_pose = PERSON_POSE_WALK;
+                else if (kid->state == SHACK_KID_FIGHTING) k_pose = PERSON_POSE_FIGHT;
+                else if (kid->state == SHACK_KID_PICKING_UP) k_pose = PERSON_POSE_CELEBRATE;
+                draw_simgolf_person(rc, fx, fy, kid->shirt_color, COLOR_RGB(95, 100, 118),
+                                    kid->hat_color, COLOR_RGB(238, 196, 160),
+                                    k_pose, (uint32_t)kid->anim_frame, 64,
+                                    false, false, 0, item->sort_key, true, 88);
+                if (gs->shack_quote_timer <= 0 && kid->speech_timer > 0 && kid->speech_text[0]) {
+                    draw_speech_bubble(rc, fx, fy - 34, kid->speech_text, COLOR_RGB(255, 235, 165));
+                }
+                break;
+            }
+            case DRAWABLE_FESTIVAL_GOER: {
+                const FestivalGoerEntity *fg = &gs->festival_goers[item->data];
+                int fx = item->foot_sx;
+                int fy = item->foot_sy;
+                SimPersonPose f_pose = fg->dancing ? PERSON_POSE_DANCE : PERSON_POSE_WALK;
+                draw_simgolf_person(rc, fx, fy, fg->shirt_color, COLOR_RGB(70, 72, 88),
+                                    fg->hat_color, COLOR_RGB(236, 192, 154),
+                                    f_pose, (uint32_t)fg->anim_frame, 64,
+                                    false, false, fg->glow_color, item->sort_key, true, 92);
+                if (fg->speech_timer > 0 && fg->speech_text[0]) {
+                    draw_speech_bubble(rc, fx, fy - 36, fg->speech_text, COLOR_RGB(210, 255, 235));
+                }
                 break;
             }
         }
@@ -4782,7 +4734,7 @@ void render_setup_screen(RenderContext *rc, const GolfState *gs, uint32_t tick_c
     } theme_cards[3] = {
         { THEME_BUSHWOOD, "BUSHWOOD", "Classic Country Club Greens", "Gopher & Carl Spackler", pan_x + 34, COLOR_RGB(45, 140, 75) },
         { THEME_LA_PLAYA, "LA PLAYA", "Desert Sands & Saguaro Cactus", "Burning Man & Raver vs Cop", pan_x + 288, COLOR_RGB(195, 145, 65) },
-        { THEME_NOCTURNAL_GREEN, "NOCTURNAL GREEN", "Transylvania Purples & Greys", "Zombies & Ash vs Monster", pan_x + 542, COLOR_RGB(115, 65, 165) }
+        { THEME_VALKENVANIA, "VALKENVANIA", "Haunted Autumn & Tombstones", "Zombies & Ash vs Monster", pan_x + 542, COLOR_RGB(115, 65, 165) }
     };
     
     for (int t = 0; t < 3; ++t) {

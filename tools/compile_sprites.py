@@ -15,8 +15,27 @@ SPRITE_SPECS = [
     ("SIM_SPR_OAK",        "tree_oak_1797521860364.jpg",           "tree_oak.png",           74,  78,  0.50, 0.92),
     ("SIM_SPR_FLOWERING",  "tree_flowering_1797521860664.jpg",     "tree_flowering.png",     68,  74,  0.50, 0.92),
     ("SIM_SPR_BRIDGE",     "bridge_wood_1797521863699.jpg",        "bridge_wood.png",        78,  52,  0.50, 0.65),
-    ("SIM_SPR_CASTLE",     "castle_nocturnal_1797521858678.jpg",   "castle_nocturnal.png",   148, 140, 0.50, 0.86),
-    ("SIM_SPR_CACTUS",     "cactus_saguaro_1797521861883.jpg",     "cactus_saguaro.png",     48,  72,  0.50, 0.95),
+    ("SIM_SPR_CASTLE",         "castle_nocturnal_1797521858678.jpg",                  "castle_nocturnal.png",   156, 146, 0.50, 0.86),
+    ("SIM_SPR_CACTUS",         "cactus_saguaro_1797521861883.jpg",                    "cactus_saguaro.png",     48,  72,  0.50, 0.95),
+    ("SIM_SPR_DESERT_PALM",    "desert_fan_palm_sprite_iso_1797613355025.jpg",        "desert_palm.png",        74,  94,  0.50, 0.94),
+    ("SIM_SPR_JOSHUA_TREE",    "joshua_tree_isometric_sprite_v2_1797613458844.jpg",   "joshua_tree.png",        62,  82,  0.50, 0.94),
+    ("SIM_SPR_DESERT_ROCK",    "desert_sandstone_boulder_sprite_1797613442368.jpg",   "desert_rock.png",        54,  44,  0.50, 0.82),
+    ("SIM_SPR_DESERT_BUSH",    "desert_agave_sagebrush_sprite_1797613463487.jpg",     "desert_bush.png",        42,  32,  0.50, 0.85),
+    ("SIM_SPR_BURNING_MAN",    "burning_man_effigy_sprite_hex_1797613387182.jpg",     "burning_man.png",        136, 154, 0.50, 0.88),
+    ("SIM_SPR_FESTIVAL_TENT",  "burning_man_dj_dome_sprite_1797613340775.jpg",        "festival_tent.png",      102, 86,  0.50, 0.84),
+    ("SIM_SPR_VALK_DEAD_TREE", "spooky_gnarled_dead_oak_simgolf_v3_1797613487593.jpg","valk_dead_tree.png",     72,  88,  0.50, 0.93),
+    ("SIM_SPR_VALK_AUTUMN",    "haunted_autumn_maple_tree_v3_1797613497792.jpg",      "valk_autumn_tree.png",   76,  86,  0.50, 0.92),
+    ("SIM_SPR_VALK_TOMBSTONE", "valkenvania_graveyard_cluster_sprite_1797613453494.jpg","valk_tombstone.png",   52,  46,  0.50, 0.84),
+    ("SIM_SPR_VALK_BUSH",      "valkenvania_thorn_bramble_bush_iso_1797613365344.jpg","valk_bush.png",          42,  32,  0.50, 0.85),
+    ("SIM_SPR_CADDY_SHACK",    "caddy_shack_iso_1797613340428.jpg",                   "caddy_shack.png",        104, 94,  0.50, 0.84),
+    ("SIM_SPR_GUMBALL_UP",     "gumball_machine_isometric_sprite_1797613344119.jpg",  "gumball_up.png",         24,  34,  0.50, 0.92),
+    ("SIM_SPR_GUMBALL_DOWN",   "knocked_over_gumball_machine_sprite_1797613339020.jpg","gumball_down.png",      34,  24,  0.50, 0.85),
+    ("SIM_SPR_GOLF_CART",      "golf_cart_sprite_3d_1797613361071.jpg",               "golf_cart.png",          58,  48,  0.50, 0.82),
+    ("SIM_SPR_FOUNTAIN",       "simgolf_fountain_basin_1797613341588.jpg",            "fountain.png",           72,  54,  0.50, 0.78),
+    ("SIM_SPR_BUSH_LUSH",      "azalea_shrub_cluster_sprite_1797613454708.jpg",       "bush_lush.png",          40,  30,  0.50, 0.85),
+    ("SIM_SPR_FLOWERS",        "simgolf_wildflower_garden_bed_1797613342716.jpg",     "flowers_bed.png",        46,  30,  0.50, 0.82),
+    ("SIM_SPR_ROCK_GRANITE",   "mossy_granite_boulder_cluster_1797613348057.jpg",     "rock_granite.png",       48,  38,  0.50, 0.82),
+    ("SIM_SPR_BENCH",          "park_bench_sprite_1797613451678.jpg",                 "park_bench.png",         42,  32,  0.50, 0.82),
 ]
 
 
@@ -223,22 +242,27 @@ def main():
         sprites.append(process_sprite(spec))
 
     # Build visual preview sheet (top row on SimGolf fairway green, bottom row on lake blue)
-    cell_w, cell_h = 165, 155
-    sheet_w = cell_w * len(sprites)
-    sheet_h = cell_h * 2 + 24
+    cell_w, cell_h = 158, 155
+    cols = 10
+    rows = (len(sprites) + cols - 1) // cols
+    sheet_w = cell_w * cols
+    sheet_h = (cell_h + 22) * rows
     sheet = Image.new("RGBA", (sheet_w, sheet_h), (40, 128, 52, 255))
     draw = ImageDraw.Draw(sheet)
-    draw.rectangle([0, cell_h, sheet_w, sheet_h], fill=(38, 102, 148, 255))
-    draw.rectangle([0, cell_h * 2, sheet_w, sheet_h], fill=(20, 26, 36, 255))
 
     for i, sp in enumerate(sprites):
+        r_idx = i // cols
+        c_idx = i % cols
+        y0 = r_idx * (cell_h + 22)
+        x0 = c_idx * cell_w
+        bg_col = (40, 128, 52, 255) if (i % 2 == 0) else (38, 102, 148, 255)
+        draw.rectangle([x0, y0, x0 + cell_w, y0 + cell_h], fill=bg_col)
+        draw.rectangle([x0, y0 + cell_h, x0 + cell_w, y0 + cell_h + 22], fill=(20, 26, 36, 255))
         img = sp["preview_img"]
-        ox = i * cell_w + (cell_w - sp["w"]) // 2
-        oy1 = (cell_h - sp["h"]) // 2
-        oy2 = cell_h + (cell_h - sp["h"]) // 2
-        sheet.paste(img, (ox, oy1), img)
-        sheet.paste(img, (ox, oy2), img)
-        draw.text((i * cell_w + 8, cell_h * 2 + 6), f"{sp['sym'][8:]} {sp['w']}x{sp['h']}", fill=(240, 240, 240, 255))
+        ox = x0 + (cell_w - sp["w"]) // 2
+        oy = y0 + (cell_h - sp["h"]) // 2
+        sheet.paste(img, (ox, oy), img)
+        draw.text((x0 + 6, y0 + cell_h + 5), f"{sp['sym'][8:]} {sp['w']}x{sp['h']}", fill=(240, 240, 240, 255))
 
     sheet_path = os.path.join(OUT_PNG_DIR, "preview_sheet.png")
     sheet.save(sheet_path)

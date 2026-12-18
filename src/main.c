@@ -49,6 +49,15 @@ static void dispatch_audio_events(void) {
         golf_audio_play_sfx((GolfSfxType)s_game_state.audio_event);
         s_game_state.audio_event = AUDIO_EVT_NONE;
     }
+    if (s_game_state.voice_cue != 0) {
+        int cue = s_game_state.voice_cue;
+        s_game_state.voice_cue = 0;
+        if (cue >= 1 && cue <= 8) {
+            golf_audio_play_caddy_quote(cue - 1);
+        } else if (cue >= 100) {
+            golf_audio_play_voice_quote((GolfVoiceQuoteId)(cue - 100));
+        }
+    }
 }
 
 /* Two-step Camera Zoom controller (L2 / Z- / Wheel: zoom out, R2 / Z+ / Wheel: zoom in) */
@@ -1152,6 +1161,13 @@ int main(int argc, char *argv[]) {
                             s_free_cam = false;
                             break;
 
+                        case SDLK_k:
+                            if (s_game_state.mode == MODE_PLAY && s_game_state.has_caddy_shack) {
+                                golf_click_caddy_shack(&s_game_state);
+                                dispatch_audio_events();
+                            }
+                            break;
+
                         case SDLK_LEFT:
                             do_dpad_step(-1, 0);
                             break;
@@ -1424,7 +1440,7 @@ int main(int argc, char *argv[]) {
                             } else if (mx >= pan_x + 288 && mx <= pan_x + 536) {
                                 golf_set_theme(&s_game_state, THEME_LA_PLAYA);
                             } else if (mx >= pan_x + 542 && mx <= pan_x + 790) {
-                                golf_set_theme(&s_game_state, THEME_NOCTURNAL_GREEN);
+                                golf_set_theme(&s_game_state, THEME_VALKENVANIA);
                             }
                         }
 
@@ -1516,8 +1532,15 @@ int main(int argc, char *argv[]) {
                                     }
                                 }
                             } else {
-                                /* Play Mode */
-                                if (s_game_state.golfer.state == GOLFER_STATE_WALKING || s_game_state.golfer.state == GOLFER_STATE_JUMPING) {
+                                /* Play Mode: Clicking Caddy Shack triggers Caddyshack interaction & voice clip! */
+                                int cgx = 0, cgy = 0;
+                                if (s_game_state.has_caddy_shack &&
+                                    screen_to_grid(&s_game_state, wmx, wmy, s_render_ctx.camera_x, s_render_ctx.camera_y, &cgx, &cgy) &&
+                                    abs(cgx - s_game_state.caddy_shack_gx) <= 2 &&
+                                    abs(cgy - s_game_state.caddy_shack_gy) <= 2) {
+                                    golf_click_caddy_shack(&s_game_state);
+                                    dispatch_audio_events();
+                                } else if (s_game_state.golfer.state == GOLFER_STATE_WALKING || s_game_state.golfer.state == GOLFER_STATE_JUMPING) {
                                     s_free_cam = false;
                                     golf_golfer_arrive_at_ball(&s_game_state);
                                     dispatch_audio_events();
@@ -1565,8 +1588,10 @@ int main(int argc, char *argv[]) {
             fixed ear_y = (s_game_state.golfer.state == GOLFER_STATE_WALKING) ? s_game_state.golfer.y : s_game_state.ball.y;
             int water_prox = golf_get_water_proximity(&s_game_state, ear_x, ear_y);
             int club_prox = golf_get_clubhouse_proximity(&s_game_state, ear_x, ear_y);
+            golf_audio_set_festival_proximity(golf_get_festival_proximity(&s_game_state, ear_x, ear_y));
             golf_audio_update_ambient_pro(s_game_state.wind.speed, water_prox, club_prox);
         } else {
+            golf_audio_set_festival_proximity(0);
             golf_audio_update_ambient_pro(0, 0, 0);
         }
 

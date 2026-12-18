@@ -260,14 +260,20 @@ int main(void) {
     render_save_bmp(&rc, "screenshot_carl_hose.bmp");
     printf("[12/12] Saved screenshot_carl_hose.bmp (Carl Flooding Course with Water Hose)\n");
     
-    /* 12b. Dynamic Resize to 1600x900 + Live AI Rivals + Shot Shape Arc */
+    /* 12b. Dynamic Resize to 1600x900 + Clubhouse + Caddy Shack Fight/Knocked Gumball */
     render_resize(&rc, fb, hud, 1600, 900);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_hole_keep_theme(&gs, 1234567);
     golf_set_mode(&gs, MODE_PLAY);
     golf_set_shot_shape(&gs, SHOT_HIGH_LOB);
     for (int t = 0; t < 240; ++t) golf_tick(&gs);
-    render_center_camera_on(&rc, gs.tee_gx + 3, gs.tee_gy - 3, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    golf_click_caddy_shack(&gs);
+    gs.gumball_knocked = true;
+    gs.shack_kids[0].state = SHACK_KID_FIGHTING;
+    gs.shack_kids[1].state = SHACK_KID_FIGHTING;
+    int cam_bx = gs.has_caddy_shack ? (gs.clubhouse_gx + gs.caddy_shack_gx) / 2 : gs.tee_gx + 3;
+    int cam_by = gs.has_caddy_shack ? (gs.clubhouse_gy + gs.caddy_shack_gy) / 2 : gs.tee_gy - 3;
+    render_center_camera_on(&rc, cam_bx, cam_by, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
     render_pan_camera(&rc, 0, 50);
     render_frame(&rc, &gs);
     /* Composite HUD over world just like main.c does for texture overlay */
@@ -279,32 +285,36 @@ int main(void) {
     printf("[13] Saved verify_bushwood_1600x900.bmp (Funds=$%d, Happy=%d, Challenge=%d.%02d)\n",
            gs.club_funds, gs.happiness_rating, gs.challenge_rating_x100 / 100, gs.challenge_rating_x100 % 100);
 
-    /* 12c. La Playa & Nocturnal Green at 1280x800 */
+    /* 12c. La Playa (Burning Man Festival + Palms/Joshua) & Valkenvania at 1280x800 */
     render_resize(&rc, fb, hud, 1280, 800);
     golf_set_theme(&gs, THEME_LA_PLAYA);
     golf_generate_hole_keep_theme(&gs, 777123);
     golf_set_mode(&gs, MODE_PLAY);
-    for (int t = 0; t < 90; ++t) golf_tick(&gs);
-    render_center_camera_on(&rc, gs.tee_gx + 2, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 60);
+    for (int t = 0; t < 120; ++t) golf_tick(&gs);
+    int cam_lx = gs.has_festival ? gs.festival_gx : gs.tee_gx + 2;
+    int cam_ly = gs.has_festival ? gs.festival_gy : gs.tee_gy - 2;
+    render_center_camera_on(&rc, cam_lx, cam_ly, gs.grid[cam_lx][cam_ly].elevation);
+    render_pan_camera(&rc, 0, 40);
     render_frame(&rc, &gs);
     for (int i = 0; i < 1280 * 800; ++i) {
         if ((hud[i] >> 24) > 0) fb[i] = hud[i];
     }
     render_save_bmp(&rc, "verify_laplaya_1280x800.bmp");
 
-    golf_set_theme(&gs, THEME_NOCTURNAL_GREEN);
+    golf_set_theme(&gs, THEME_VALKENVANIA);
     golf_generate_hole_keep_theme(&gs, 999321);
-    golf_set_mode(&gs, MODE_BUILD);
-    golf_set_tool(&gs, TOOL_FLOWERING);
+    golf_set_mode(&gs, MODE_PLAY);
+    golf_click_caddy_shack(&gs);
     for (int t = 0; t < 60; ++t) golf_tick(&gs);
-    render_center_camera_on(&rc, gs.tee_gx + 2, gs.tee_gy - 2, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    render_pan_camera(&rc, 0, 60);
+    int cam_vx = gs.has_caddy_shack ? gs.caddy_shack_gx : gs.tee_gx + 2;
+    int cam_vy = gs.has_caddy_shack ? gs.caddy_shack_gy : gs.tee_gy - 2;
+    render_center_camera_on(&rc, cam_vx, cam_vy, gs.grid[cam_vx][cam_vy].elevation);
+    render_pan_camera(&rc, 0, 45);
     render_frame(&rc, &gs);
     for (int i = 0; i < 1280 * 800; ++i) {
         if ((hud[i] >> 24) > 0) fb[i] = hud[i];
     }
-    render_save_bmp(&rc, "verify_nocturnal_build_1280x800.bmp");
+    render_save_bmp(&rc, "verify_valkenvania_1280x800.bmp");
 
     render_free(&rc);
     printf("=== ALL VERIFICATION TESTS PASSED ===\n");

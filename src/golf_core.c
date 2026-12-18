@@ -273,7 +273,7 @@ void golf_recalc_course_rating(GolfState *gs) {
             if (s == SURF_SAND) sand_tiles++;
             if (s == SURF_FAIRWAY) fairway_tiles++;
             
-            if (f == FEAT_PINE || f == FEAT_OAK || f == FEAT_PALM || f == FEAT_FLOWERING) {
+            if (f == FEAT_PINE || f == FEAT_OAK || f == FEAT_PALM || f == FEAT_FLOWERING || f == FEAT_JOSHUA_TREE) {
                 scenery_score += 2;
                 tree_count++;
             } else if (f == FEAT_FLOWERS || f == FEAT_BUSH) {
@@ -283,10 +283,10 @@ void golf_recalc_course_rating(GolfState *gs) {
             } else if (f == FEAT_FOUNTAIN) {
                 scenery_score += 8;
                 fountain_count++;
-            } else if (f == FEAT_SNACK_SHACK) {
+            } else if (f == FEAT_SNACK_SHACK || f == FEAT_CADDY_SHACK) {
                 scenery_score += 10;
                 snack_count++;
-            } else if (f == FEAT_LIGHTHOUSE || f == FEAT_TV_TOWER) {
+            } else if (f == FEAT_LIGHTHOUSE || f == FEAT_TV_TOWER || f == FEAT_FESTIVAL_TENT) {
                 scenery_score += 12;
                 landmark_count++;
             } else if (f == FEAT_ROCK) {
@@ -462,11 +462,12 @@ void golf_generate_terrain_scaled(GolfState *gs, uint32_t seed, int trees, int b
             if (gs->grid[x][y].surface == SURF_ROUGH) {
                 uint32_t r = core_rand() % 100;
                 if ((int)r < tree_pct) {
-                    uint32_t tr = core_rand() % 4;
+                    uint32_t tr = core_rand() % 5;
                     if (tr == 0) gs->grid[x][y].feature = FEAT_PINE;
                     else if (tr == 1) gs->grid[x][y].feature = FEAT_OAK;
                     else if (tr == 2) gs->grid[x][y].feature = FEAT_PALM;
-                    else gs->grid[x][y].feature = FEAT_FLOWERING;
+                    else if (tr == 3) gs->grid[x][y].feature = FEAT_FLOWERING;
+                    else gs->grid[x][y].feature = (gs->theme == THEME_LA_PLAYA) ? FEAT_JOSHUA_TREE : FEAT_PINE;
                     obstacle_count++;
                 } else if ((int)r < tree_pct + bush_pct) {
                     gs->grid[x][y].feature = FEAT_BUSH;
@@ -544,6 +545,92 @@ static void init_rivals(GolfState *gs) {
     }
 }
 
+static void init_caddy_shack_crew(GolfState *gs) {
+    static const uint32_t shirt_cols[MAX_SHACK_KIDS] = {
+        0xFFE03030u, 0xFF282C38u, 0xFFF2F2F6u, 0xFFD84038u, 0xFF3A70B8u
+    };
+    static const uint32_t hat_cols[MAX_SHACK_KIDS] = {
+        0xFFC82828u, 0xFF202028u, 0xFFE8D8B0u, 0xFF388048u, 0xFF4060A0u
+    };
+    gs->gumball_knocked = false;
+    gs->gumball_knock_timer = 0;
+    gs->shack_fight_cooldown = 160 + (int32_t)(core_rand() % 220);
+    gs->shack_quote_idx = 0;
+    gs->shack_quote_timer = 0;
+    gs->shack_quote_text[0] = '\0';
+
+    if (!gs->has_caddy_shack) {
+        memset(gs->shack_kids, 0, sizeof(gs->shack_kids));
+        return;
+    }
+
+    int32_t cx = gs->caddy_shack_gx;
+    int32_t cy = gs->caddy_shack_gy;
+    fixed z_home = golf_get_ground_z_fixed(gs, TO_FIXED(cx) + FIXED_HALF, TO_FIXED(cy) + FIXED_HALF);
+    for (int i = 0; i < MAX_SHACK_KIDS; ++i) {
+        ShackKidEntity *k = &gs->shack_kids[i];
+        int ox = (i % 3) - 1;
+        int oy = (i / 3) + 1;
+        k->x = TO_FIXED(cx + ox) + FIXED_HALF + (int32_t)(core_rand() % 12000) - 6000;
+        k->y = TO_FIXED(cy + oy) + FIXED_HALF + (int32_t)(core_rand() % 12000) - 6000;
+        k->target_x = k->x;
+        k->target_y = k->y;
+        k->current_z = z_home;
+        k->shirt_color = shirt_cols[i];
+        k->hat_color = hat_cols[i];
+        k->state = SHACK_KID_IDLE;
+        k->timer = 30 + (int32_t)(core_rand() % 90);
+        k->anim_frame = i;
+        k->partner_idx = -1;
+        k->speech_timer = 0;
+        k->speech_text[0] = '\0';
+    }
+}
+
+static void init_festival_goers(GolfState *gs) {
+    static const uint32_t raver_shirts[8] = {
+        0xFFFF38B8u, 0xFF38F0FFu, 0xFFFFD830u, 0xFF58FF68u,
+        0xFFFF6828u, 0xFFC058FFu, 0xFFFFFFFFu, 0xFFFF4858u
+    };
+    static const uint32_t raver_glows[6] = {
+        0xFF30FFF0u, 0xFFFF40E0u, 0xFF90FF30u, 0xFFFFAA20u, 0xFF60B0FFu, 0xFFFF4848u
+    };
+    memset(gs->festival_goers, 0, sizeof(gs->festival_goers));
+    if (gs->theme != THEME_LA_PLAYA) {
+        gs->has_festival = false;
+        return;
+    }
+
+    int32_t fx_base = gs->has_festival ? gs->festival_gx : (GRID_W / 2 + 6);
+    int32_t fy_base = gs->has_festival ? gs->festival_gy : (GRID_H / 2 - 4);
+    for (int i = 0; i < MAX_FESTIVAL_GOERS; ++i) {
+        FestivalGoerEntity *f = &gs->festival_goers[i];
+        int32_t tx, ty;
+        if (i < 9) {
+            tx = fx_base + ((int32_t)(core_rand() % 11) - 5);
+            ty = fy_base + ((int32_t)(core_rand() % 11) - 5);
+        } else {
+            tx = 3 + (int32_t)(core_rand() % (GRID_W - 6));
+            ty = 4 + (int32_t)(core_rand() % (GRID_H - 8));
+        }
+        if (tx < 1) tx = 1; if (tx >= GRID_W - 1) tx = GRID_W - 2;
+        if (ty < 1) ty = 1; if (ty >= GRID_H - 1) ty = GRID_H - 2;
+        f->x = TO_FIXED(tx) + FIXED_HALF;
+        f->y = TO_FIXED(ty) + FIXED_HALF;
+        f->target_x = f->x;
+        f->target_y = f->y;
+        f->current_z = golf_get_ground_z_fixed(gs, f->x, f->y);
+        f->shirt_color = raver_shirts[i % 8];
+        f->hat_color = raver_shirts[(i + 3) % 8];
+        f->glow_color = raver_glows[i % 6];
+        f->anim_frame = i * 5;
+        f->dancing = (i < 6);
+        f->wait_timer = (int32_t)(core_rand() % 80);
+        f->speech_timer = 0;
+        f->speech_text[0] = '\0';
+    }
+}
+
 static void place_course_landmarks(GolfState *gs) {
     /* 1. Water Fountains in lakes (up to 3 spread out across water tiles) */
     int fountains_placed = 0;
@@ -556,7 +643,84 @@ static void place_course_landmarks(GolfState *gs) {
         }
     }
 
-    /* 2. Snack Shack / Halfway House near tee/midway fairway edge */
+    /* 2. Stand-alone Caddy Shack near Pro Shop / Clubhouse on EVERY board */
+    gs->has_caddy_shack = false;
+    int chx = gs->has_clubhouse ? gs->clubhouse_gx : (gs->tee_gx - 5);
+    int chy = gs->has_clubhouse ? gs->clubhouse_gy : (gs->tee_gy - 3);
+    static const int cs_offsets[10][2] = {
+        { 5, 2 }, { 6, -1 }, { -4, 3 }, { 4, 5 }, { -3, -4 },
+        { 7, 1 }, { 3, -5 }, { -5, 1 }, { 2, 6 }, { 8, -2 }
+    };
+    for (int attempt = 0; attempt < 10 && !gs->has_caddy_shack; ++attempt) {
+        int csx = chx + cs_offsets[attempt][0];
+        int csy = chy + cs_offsets[attempt][1];
+        if (csx < 2 || csx >= GRID_W - 3 || csy < 2 || csy >= GRID_H - 3) continue;
+        uint8_t s = gs->grid[csx][csy].surface;
+        uint8_t f = gs->grid[csx][csy].feature;
+        bool near_tee = (abs(csx - gs->tee_gx) <= 2 && abs(csy - gs->tee_gy) <= 2);
+        bool near_pin = (abs(csx - gs->pin_gx) <= 2 && abs(csy - gs->pin_gy) <= 2);
+        if (!near_tee && !near_pin && s != SURF_GREEN && s != SURF_WATER && s != SURF_TEE &&
+            f != FEAT_CLUBHOUSE && f != FEAT_SNACK_SHACK) {
+            if (gs->grid[csx][csy].elevation == 0) gs->grid[csx][csy].elevation = ELEV_LOWLAND;
+            gs->grid[csx][csy].surface = SURF_CARTPATH;
+            gs->grid[csx][csy].feature = FEAT_CADDY_SHACK;
+            if (csx + 1 < GRID_W && gs->grid[csx + 1][csy].surface != SURF_TEE && gs->grid[csx + 1][csy].surface != SURF_GREEN) {
+                if (gs->grid[csx + 1][csy].elevation == 0) gs->grid[csx + 1][csy].elevation = gs->grid[csx][csy].elevation;
+                gs->grid[csx + 1][csy].feature = FEAT_NONE;
+            }
+            gs->caddy_shack_gx = csx;
+            gs->caddy_shack_gy = csy;
+            gs->has_caddy_shack = true;
+        }
+    }
+    if (!gs->has_caddy_shack) {
+        int csx = (gs->tee_gx + 5 < GRID_W - 3) ? gs->tee_gx + 5 : gs->tee_gx - 5;
+        int csy = (gs->tee_gy - 3 >= 4) ? gs->tee_gy - 3 : gs->tee_gy + 3;
+        if (gs->grid[csx][csy].elevation == 0) gs->grid[csx][csy].elevation = ELEV_LOWLAND;
+        gs->grid[csx][csy].surface = SURF_CARTPATH;
+        gs->grid[csx][csy].feature = FEAT_CADDY_SHACK;
+        gs->caddy_shack_gx = csx;
+        gs->caddy_shack_gy = csy;
+        gs->has_caddy_shack = true;
+    }
+    init_caddy_shack_crew(gs);
+
+    /* 3. Expanded Burning Man Festival Plaza & Rave Tents on La Playa */
+    gs->has_festival = false;
+    if (gs->theme == THEME_LA_PLAYA) {
+        int fx = (gs->tee_gx < GRID_W / 2) ? (GRID_W - 8) : 7;
+        int fy = (gs->tee_gy + gs->pin_gy) / 2 - 4;
+        if (fy < 8) fy = 10;
+        if (fy > GRID_H - 10) fy = GRID_H - 10;
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                int gx = fx + dx, gy = fy + dy;
+                if (gx >= 2 && gx < GRID_W - 2 && gy >= 2 && gy < GRID_H - 2) {
+                    if (gs->grid[gx][gy].surface != SURF_GREEN && gs->grid[gx][gy].surface != SURF_TEE) {
+                        if (gs->grid[gx][gy].elevation == 0) gs->grid[gx][gy].elevation = ELEV_LOWLAND;
+                        gs->grid[gx][gy].surface = SURF_SAND;
+                        gs->grid[gx][gy].feature = FEAT_NONE;
+                    }
+                }
+            }
+        }
+        gs->festival_gx = fx;
+        gs->festival_gy = fy;
+        gs->has_festival = true;
+
+        static const int tent_offs[3][2] = { { -3, -2 }, { 3, -2 }, { -3, 3 } };
+        for (int t = 0; t < 3; ++t) {
+            int tx = fx + tent_offs[t][0], ty = fy + tent_offs[t][1];
+            if (tx >= 2 && tx < GRID_W - 2 && ty >= 2 && ty < GRID_H - 2) {
+                if (gs->grid[tx][ty].surface != SURF_GREEN && gs->grid[tx][ty].surface != SURF_TEE) {
+                    gs->grid[tx][ty].feature = FEAT_FESTIVAL_TENT;
+                }
+            }
+        }
+    }
+    init_festival_goers(gs);
+
+    /* 4. Snack Shack / Halfway House near tee/midway fairway edge */
     bool snack_placed = false;
     int sy_base = (gs->tee_gy + gs->pin_gy) / 2 + 8;
     if (sy_base >= GRID_H - 6) sy_base = gs->tee_gy - 7;
@@ -565,7 +729,8 @@ static void place_course_landmarks(GolfState *gs) {
         int sy = sy_base;
         if (sx >= 2 && sx < GRID_W - 3 && sy >= 4 && sy < GRID_H - 4) {
             uint8_t s = gs->grid[sx][sy].surface;
-            if (s == SURF_ROUGH || s == SURF_FAIRWAY) {
+            uint8_t f = gs->grid[sx][sy].feature;
+            if ((s == SURF_ROUGH || s == SURF_FAIRWAY) && f == FEAT_NONE) {
                 if (gs->grid[sx][sy].elevation == 0) gs->grid[sx][sy].elevation = ELEV_LOWLAND;
                 gs->grid[sx][sy].surface = SURF_CARTPATH;
                 gs->grid[sx][sy].feature = FEAT_SNACK_SHACK;
@@ -576,7 +741,7 @@ static void place_course_landmarks(GolfState *gs) {
         }
     }
 
-    /* 3. Harbor Lighthouse & Boathouse along coastline overlooking water */
+    /* 5. Harbor Lighthouse & Boathouse along coastline overlooking water */
     bool lh_placed = false;
     for (int y = 8; y < GRID_H - 12 && !lh_placed; ++y) {
         for (int x = 2; x < GRID_W - 3 && !lh_placed; ++x) {
@@ -601,7 +766,7 @@ static void place_course_landmarks(GolfState *gs) {
         }
     }
 
-    /* 4. WCKS TV Broadcast Tower overlooking the green */
+    /* 6. WCKS TV Broadcast Tower overlooking the green */
     int tx = (gs->pin_gx >= 7) ? gs->pin_gx - 5 : gs->pin_gx + 5;
     int ty = gs->pin_gy + 2;
     if (tx >= 2 && tx < GRID_W - 2 && ty >= 2 && ty < GRID_H - 2) {
@@ -1076,14 +1241,14 @@ void golf_generate_hole_keep_theme(GolfState *gs, uint32_t seed) {
     golf_recalc_hole_stats(gs);
     golf_reset_ball_to_tee(gs);
     
-    if (gs->theme == THEME_LA_PLAYA) set_banner(gs, "HOLE GENERATED: LA PLAYA (DESERT)", 120);
-    else if (gs->theme == THEME_NOCTURNAL_GREEN) set_banner(gs, "HOLE GENERATED: NOCTURNAL GREEN (SPOOKY)", 120);
+    if (gs->theme == THEME_LA_PLAYA) set_banner(gs, "HOLE GENERATED: LA PLAYA (BURNING MAN)", 120);
+    else if (gs->theme == THEME_VALKENVANIA) set_banner(gs, "HOLE GENERATED: VALKENVANIA (HAUNTED)", 120);
     else set_banner(gs, "HOLE GENERATED: BUSHWOOD CC", 120);
 }
 
 void golf_randomize_hole(GolfState *gs, uint32_t seed) {
     core_srand(seed);
-    /* Work in all color schemes: Bushwood (Classic), La Playa (Desert), Nocturnal Green (Spooky/Scary)! */
+    /* Work in all color schemes: Bushwood (Classic), La Playa (Desert), Valkenvania (Spooky)! */
     gs->theme = (CourseTheme)(core_rand() % THEME_COUNT);
     gs->tree_scale = 1 + (core_rand() % 5);
     gs->bush_scale = 1 + (core_rand() % 5);
@@ -1576,7 +1741,10 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
         case TOOL_CART:
         case TOOL_SNACK_SHACK:
         case TOOL_LIGHTHOUSE:
-        case TOOL_TV_TOWER: {
+        case TOOL_TV_TOWER:
+        case TOOL_CADDY_SHACK:
+        case TOOL_FESTIVAL_TENT:
+        case TOOL_JOSHUA_TREE: {
             FeatureType ft = FEAT_PINE;
             if (gs->current_tool == TOOL_OAK) ft = FEAT_OAK;
             else if (gs->current_tool == TOOL_PALM) ft = FEAT_PALM;
@@ -1589,10 +1757,19 @@ bool golf_build_apply_tool(GolfState *gs, int32_t gx, int32_t gy) {
             else if (gs->current_tool == TOOL_SNACK_SHACK) ft = FEAT_SNACK_SHACK;
             else if (gs->current_tool == TOOL_LIGHTHOUSE) ft = FEAT_LIGHTHOUSE;
             else if (gs->current_tool == TOOL_TV_TOWER) ft = FEAT_TV_TOWER;
+            else if (gs->current_tool == TOOL_CADDY_SHACK) ft = FEAT_CADDY_SHACK;
+            else if (gs->current_tool == TOOL_FESTIVAL_TENT) ft = FEAT_FESTIVAL_TENT;
+            else if (gs->current_tool == TOOL_JOSHUA_TREE) ft = FEAT_JOSHUA_TREE;
             
             if (gs->grid[gx][gy].surface != SURF_WATER && gs->grid[gx][gy].surface != SURF_TEE && gs->grid[gx][gy].surface != SURF_GREEN) {
                 int32_t cost = golf_get_tool_cost(gs->current_tool);
                 gs->grid[gx][gy].feature = ft;
+                if (ft == FEAT_CADDY_SHACK) {
+                    gs->caddy_shack_gx = gx;
+                    gs->caddy_shack_gy = gy;
+                    gs->has_caddy_shack = true;
+                    init_caddy_shack_crew(gs);
+                }
                 gs->audio_event = AUDIO_EVT_CASH_REGISTER;
                 gs->club_funds -= cost;
                 if (gs->club_funds < 0) set_banner(gs, "SMAILS: 'OVER BUDGET! PUT IT ON MY TAB!'", 90);
@@ -2191,6 +2368,147 @@ static void update_rivals(GolfState *gs) {
 }
 
 /* Physics and Simulation Tick (60 Hz) */
+static void update_caddy_shack(GolfState *gs) {
+    if (!gs->has_caddy_shack) return;
+    if (gs->shack_quote_timer > 0) gs->shack_quote_timer--;
+    if (gs->gumball_knocked) {
+        if (gs->gumball_knock_timer > 0) gs->gumball_knock_timer--;
+        if (gs->gumball_knock_timer == 0) gs->gumball_knocked = false;
+    }
+
+    int32_t steps = (gs->sim_speed >= 2) ? 2 : 1;
+    for (int st = 0; st < steps; ++st) {
+        if (gs->shack_fight_cooldown > 0) {
+            gs->shack_fight_cooldown--;
+        } else {
+            int k0 = (int)(core_rand() % MAX_SHACK_KIDS);
+            int k1 = (k0 + 1 + (int)(core_rand() % (MAX_SHACK_KIDS - 1))) % MAX_SHACK_KIDS;
+            gs->shack_kids[k0].state = SHACK_KID_FIGHTING;
+            gs->shack_kids[k0].timer = 110;
+            gs->shack_kids[k0].partner_idx = k1;
+            gs->shack_kids[k1].state = SHACK_KID_FIGHTING;
+            gs->shack_kids[k1].timer = 110;
+            gs->shack_kids[k1].partner_idx = k0;
+            gs->shack_kids[k1].x = gs->shack_kids[k0].x + TO_FIXED(1) / 2;
+            gs->shack_kids[k1].y = gs->shack_kids[k0].y;
+            strncpy(gs->shack_kids[k0].speech_text, "*POW!* PICK UP THAT BLOOD!", sizeof(gs->shack_kids[k0].speech_text) - 1);
+            gs->shack_kids[k0].speech_timer = 110;
+            strncpy(gs->shack_kids[k1].speech_text, "YOU AIN'T GETTIN' NO COKE!", sizeof(gs->shack_kids[k1].speech_text) - 1);
+            gs->shack_kids[k1].speech_timer = 110;
+
+            if (!gs->gumball_knocked) {
+                gs->gumball_knocked = true;
+                gs->gumball_knock_timer = 360;
+                gs->audio_event = AUDIO_EVT_GUMBALL_CRASH;
+            } else {
+                gs->audio_event = AUDIO_EVT_FIST_FIGHT;
+            }
+            gs->shack_fight_cooldown = 520 + (int32_t)(core_rand() % 480);
+        }
+
+        for (int i = 0; i < MAX_SHACK_KIDS; ++i) {
+            ShackKidEntity *k = &gs->shack_kids[i];
+            if (k->speech_timer > 0) k->speech_timer--;
+            k->anim_frame++;
+
+            if (k->state == SHACK_KID_FIGHTING) {
+                k->timer--;
+                if (k->timer <= 0) {
+                    k->state = SHACK_KID_IDLE;
+                    k->timer = 60 + (int32_t)(core_rand() % 80);
+                }
+            } else if (k->state == SHACK_KID_WALKING) {
+                fixed dx = k->target_x - k->x;
+                fixed dy = k->target_y - k->y;
+                fixed dist = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+                fixed spd = 900;
+                if (dist <= spd || dist == 0) {
+                    k->x = k->target_x;
+                    k->y = k->target_y;
+                    k->state = SHACK_KID_IDLE;
+                    k->timer = 50 + (int32_t)(core_rand() % 110);
+                } else {
+                    k->x += FDIV(FMUL(dx, spd), dist);
+                    k->y += FDIV(FMUL(dy, spd), dist);
+                }
+                k->current_z = golf_get_ground_z_fixed(gs, k->x, k->y);
+            } else {
+                k->timer--;
+                if (k->timer <= 0) {
+                    int nx = gs->caddy_shack_gx + (int)(core_rand() % 5) - 2;
+                    int ny = gs->caddy_shack_gy + (int)(core_rand() % 4) - 1;
+                    if (nx < 1) nx = 1; if (nx >= GRID_W - 1) nx = GRID_W - 2;
+                    if (ny < 1) ny = 1; if (ny >= GRID_H - 1) ny = GRID_H - 2;
+                    if (gs->grid[nx][ny].surface != SURF_WATER) {
+                        k->target_x = TO_FIXED(nx) + (int32_t)(core_rand() % FIXED_ONE);
+                        k->target_y = TO_FIXED(ny) + (int32_t)(core_rand() % FIXED_ONE);
+                        k->state = SHACK_KID_WALKING;
+                    } else {
+                        k->timer = 40;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void update_festival_goers(GolfState *gs) {
+    if (gs->theme != THEME_LA_PLAYA) return;
+    static const char *fest_lines[5] = {
+        "FAR OUT!", "BURN BABY BURN!", "BASS DROP IN THE DUNES!", "FREE FRESCAS!", "KEEP THE VIBE ALIVE!"
+    };
+    int32_t steps = (gs->sim_speed >= 2) ? 2 : 1;
+    for (int st = 0; st < steps; ++st) {
+        for (int i = 0; i < MAX_FESTIVAL_GOERS; ++i) {
+            FestivalGoerEntity *f = &gs->festival_goers[i];
+            f->anim_frame++;
+            if (f->speech_timer > 0) f->speech_timer--;
+
+            if (f->wait_timer > 0) {
+                f->wait_timer--;
+                if (f->wait_timer == 0) {
+                    int nx, ny;
+                    if (i < 8 && gs->has_festival) {
+                        nx = gs->festival_gx + (int)(core_rand() % 11) - 5;
+                        ny = gs->festival_gy + (int)(core_rand() % 11) - 5;
+                    } else {
+                        nx = FROM_FIXED(f->x) + (int)(core_rand() % 13) - 6;
+                        ny = FROM_FIXED(f->y) + (int)(core_rand() % 13) - 6;
+                    }
+                    if (nx < 2) nx = 2; if (nx >= GRID_W - 2) nx = GRID_W - 3;
+                    if (ny < 3) ny = 3; if (ny >= GRID_H - 3) ny = GRID_H - 4;
+                    if (gs->grid[nx][ny].surface != SURF_WATER) {
+                        f->target_x = TO_FIXED(nx) + FIXED_HALF;
+                        f->target_y = TO_FIXED(ny) + FIXED_HALF;
+                        f->dancing = false;
+                    } else {
+                        f->wait_timer = 45;
+                    }
+                }
+            } else {
+                fixed dx = f->target_x - f->x;
+                fixed dy = f->target_y - f->y;
+                fixed dist = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+                fixed spd = 950;
+                if (dist <= spd || dist == 0) {
+                    f->x = f->target_x;
+                    f->y = f->target_y;
+                    f->dancing = true;
+                    f->wait_timer = 70 + (int32_t)(core_rand() % 120);
+                    if ((core_rand() % 6) == 0) {
+                        strncpy(f->speech_text, fest_lines[core_rand() % 5], sizeof(f->speech_text) - 1);
+                        f->speech_timer = 110;
+                    }
+                } else {
+                    f->x += FDIV(FMUL(dx, spd), dist);
+                    f->y += FDIV(FMUL(dy, spd), dist);
+                }
+                f->current_z = golf_get_ground_z_fixed(gs, f->x, f->y);
+            }
+        }
+    }
+}
+
 void golf_tick(GolfState *gs) {
     if (gs->banner_timer > 0) gs->banner_timer--;
     if (gs->golfer_speech_timer > 0) gs->golfer_speech_timer--;
@@ -2288,7 +2606,7 @@ void golf_tick(GolfState *gs) {
             uint8_t feat = gs->grid[bgx][bgy].feature;
             fixed ground_z = TO_FIXED(gs->grid[bgx][bgy].elevation * HEIGHT_STEP_PX);
             
-            if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING || feat == FEAT_BUSH) {
+            if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING || feat == FEAT_BUSH || feat == FEAT_JOSHUA_TREE) {
                 if (gs->ball.z >= ground_z + TO_FIXED(4) && gs->ball.z <= ground_z + TO_FIXED(36)) {
                     gs->ball.vz = -FABS(gs->ball.vz) / 2 - TO_FIXED(1);
                     gs->ball.vx = gs->ball.vx / 3;
@@ -2478,7 +2796,7 @@ void golf_tick(GolfState *gs) {
         bool is_launch_square = (r_bgx == gs->shot_origin_gx && r_bgy == gs->shot_origin_gy);
         if (!is_launch_square && r_bgx >= 0 && r_bgx < GRID_W && r_bgy >= 0 && r_bgy < GRID_H) {
             uint8_t feat = gs->grid[r_bgx][r_bgy].feature;
-            if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING || feat == FEAT_BUSH) {
+            if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING || feat == FEAT_BUSH || feat == FEAT_JOSHUA_TREE) {
                 gs->ball.vx = gs->ball.vx / 3;
                 gs->ball.vy = gs->ball.vy / 3;
                 gs->audio_event = AUDIO_EVT_TREE_HIT;
@@ -2797,6 +3115,7 @@ void golf_tick(GolfState *gs) {
             gs->bev_cart.whistle_timer--;
             if (gs->bev_cart.whistle_timer == 0) {
                 gs->audio_event = AUDIO_EVT_BEV_WHISTLE;
+                gs->voice_cue = 103;
                 gs->bev_cart.speech_timer = 150; /* Show speech bubble for ~2.5 seconds */
                 gs->bev_cart.whistle_timer = 400 + (core_rand() % 400); /* Next whistle in 7..13 sec */
             }
@@ -2980,7 +3299,7 @@ void golf_tick(GolfState *gs) {
                     gs->gopher.timer = 0;
                     gs->gopher_encounter_count++;
                     
-                    if (gs->theme == THEME_NOCTURNAL_GREEN) {
+                    if (gs->theme == THEME_VALKENVANIA) {
                         gs->audio_event = AUDIO_EVT_ZOMBIE;
                         set_banner(gs, "A ZOMBIE CLAWS ITS WAY UP FROM THE GRAVE!", 180);
                     } else if (gs->theme == THEME_LA_PLAYA) {
@@ -3059,7 +3378,7 @@ void golf_tick(GolfState *gs) {
                         gs->gopher.timer = 0;
                     }
                 }
-            } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+            } else if (gs->theme == THEME_VALKENVANIA) {
                 /* Zombie wanders and chases caddy if hit */
                 if (gs->gopher.timer % 30 == 0) {
                     int w_dx = (int)(core_rand() % 3) - 1;
@@ -3195,7 +3514,7 @@ void golf_tick(GolfState *gs) {
                             gs->audio_event = AUDIO_EVT_SIREN;
                             set_banner(gs, "OFFICER: 'PARTY OVER!' RAVER ARRESTED ON POLICE GOLF CART!", 240);
                             gs->carl.state = CARL_STATE_LEAVING;
-                        } else if (gs->theme == THEME_NOCTURNAL_GREEN) {
+                        } else if (gs->theme == THEME_VALKENVANIA) {
                             /* Ash Williams attacks Zombie */
                             gs->gopher.state = GOPHER_STATE_HIDDEN;
                             gs->gopher.visible = false;
@@ -3238,6 +3557,7 @@ void golf_tick(GolfState *gs) {
                     if (gs->carl.timer == 14 && !gs->carl.triggered_effect) {
                         gs->carl.triggered_effect = true;
                         gs->audio_event = AUDIO_EVT_CARL_EXPLOSION;
+                        gs->voice_cue = 100 + (int32_t)(core_rand() % 3);
                         strncpy(gs->carl_speech, "Cinderella story! BOOM!", sizeof(gs->carl_speech) - 1);
                         gs->carl_speech_timer = 160;
                         int tgx = gs->carl.target_gx;
@@ -3369,7 +3689,7 @@ void golf_tick(GolfState *gs) {
     }
     
     /* 10. Sea Monster Simulation for Nocturnal Green Theme */
-    if (gs->mode == MODE_PLAY && gs->theme == THEME_NOCTURNAL_GREEN) {
+    if (gs->mode == MODE_PLAY && gs->theme == THEME_VALKENVANIA) {
         if (gs->sea_monster.timer > 0) {
             gs->sea_monster.timer--;
         }
@@ -3517,8 +3837,12 @@ void golf_tick(GolfState *gs) {
         }
     }
 
-    /* 12. Update Living AI Rival Golfers & Tournament Sim */
+    /* 12. Update Living AI Rival Golfers, Caddy Shack Crew & Desert Festival Crowd */
     update_rivals(gs);
+    if (gs->mode == MODE_PLAY && gs->sim_speed > 0) {
+        update_caddy_shack(gs);
+        update_festival_goers(gs);
+    }
 }
 
 void golf_golfer_arrive_at_ball(GolfState *gs) {
@@ -3578,6 +3902,44 @@ int golf_get_clubhouse_proximity(const GolfState *gs, fixed view_x, fixed view_y
     return pct;
 }
 
+bool golf_click_caddy_shack(GolfState *gs) {
+    if (!gs->has_caddy_shack) return false;
+    static const char *caddy_quotes[8] = {
+        "Well, then you ain't gettin' no Coke!",
+        "I ain't paying fifty cents for no Coke!",
+        "Hey! Pick up that blood!",
+        "You'll get nothing and like it!",
+        "How 'bout a Fresca?!",
+        "A flute with no holes is not a flute!",
+        "Miss it Noonan! Miss it!",
+        "Judge, you're a tremendous slouch!"
+    };
+    int q = gs->shack_quote_idx % 8;
+    gs->shack_quote_idx = (q + 1) % 8;
+    strncpy(gs->shack_quote_text, caddy_quotes[q], sizeof(gs->shack_quote_text) - 1);
+    gs->shack_quote_text[sizeof(gs->shack_quote_text) - 1] = '\0';
+    gs->shack_quote_timer = 210;
+    gs->voice_cue = 1 + q;
+    set_banner(gs, gs->shack_quote_text, 160);
+    return true;
+}
+
+int golf_get_festival_proximity(const GolfState *gs, fixed view_x, fixed view_y) {
+    if (gs->theme != THEME_LA_PLAYA || !gs->has_festival) return 0;
+    int32_t cx = FROM_FIXED(view_x);
+    int32_t cy = FROM_FIXED(view_y);
+    int32_t dx = cx - gs->festival_gx;
+    int32_t dy = cy - gs->festival_gy;
+    int d2 = dx * dx + dy * dy;
+    if (d2 >= 256) return 15;
+    int dist = 0;
+    while ((dist + 1) * (dist + 1) <= d2) dist++;
+    int pct = 100 - dist * 5;
+    if (pct < 15) pct = 15;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
 const char *golf_get_tool_name(BuildTool tool) {
     static const char *names[TOOL_COUNT] = {
         "FAIRWAY", "GREEN", "SAND TRAP", "ROUGH", "WATER HAZARD",
@@ -3585,7 +3947,8 @@ const char *golf_get_tool_name(BuildTool tool) {
         "TEE BOX", "PIN & CUP", "WOOD BRIDGE", "BENCH", "GOLF CART",
         "PINE TREE", "OAK TREE", "PALM TREE", "CHERRY BLOSSOM",
         "FLOWERING BUSH", "WILDFLOWERS", "BOULDER ROCK", "FOUNTAIN",
-        "SNACK SHACK", "LIGHTHOUSE", "WCKS TV TOWER", "CLUBHOUSE"
+        "SNACK SHACK", "LIGHTHOUSE", "WCKS TV TOWER", "CLUBHOUSE",
+        "CADDY SHACK", "FESTIVAL TENT", "JOSHUA TREE"
     };
     if (tool >= 0 && tool < TOOL_COUNT) return names[tool];
     return "UNKNOWN";
@@ -3599,16 +3962,18 @@ const char *golf_get_tool_category_name(BuildTool tool) {
 
 int32_t golf_get_tool_cost(BuildTool tool) {
     switch (tool) {
-        case TOOL_CLUBHOUSE:   return 2500;
-        case TOOL_LIGHTHOUSE:  return 4000;
-        case TOOL_TV_TOWER:    return 3000;
-        case TOOL_SNACK_SHACK: return 1500;
-        case TOOL_FOUNTAIN:    return 600;
-        case TOOL_BRIDGE:      return 250;
-        case TOOL_CART:        return 150;
-        case TOOL_BENCH:       return 75;
-        case TOOL_BULLDOZE:    return 10;
-        default:               return 25;
+        case TOOL_CLUBHOUSE:     return 2500;
+        case TOOL_LIGHTHOUSE:    return 4000;
+        case TOOL_TV_TOWER:      return 3000;
+        case TOOL_SNACK_SHACK:   return 1500;
+        case TOOL_CADDY_SHACK:   return 900;
+        case TOOL_FESTIVAL_TENT: return 800;
+        case TOOL_FOUNTAIN:      return 600;
+        case TOOL_BRIDGE:        return 250;
+        case TOOL_CART:          return 150;
+        case TOOL_BENCH:         return 75;
+        case TOOL_BULLDOZE:      return 10;
+        default:                 return 25;
     }
 }
 
@@ -3648,9 +4013,9 @@ const char *golf_get_attitude_name(GolferAttitude att) {
 
 const char *golf_get_tournament_name(CourseTheme theme) {
     switch (theme) {
-        case THEME_LA_PLAYA:        return "LA PLAYA BURN OPEN";
-        case THEME_NOCTURNAL_GREEN: return "TRANSYLVANIA OPEN";
-        default:                    return "BUSHWOOD CLASSIC";
+        case THEME_LA_PLAYA:    return "LA PLAYA BURN OPEN";
+        case THEME_VALKENVANIA: return "VALKENVANIA OPEN";
+        default:                return "BUSHWOOD CLASSIC";
     }
 }
 

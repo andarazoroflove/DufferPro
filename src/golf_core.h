@@ -64,6 +64,9 @@ typedef enum {
     FEAT_FOUNTAIN = 12,   /* Sparkling Water Fountain */
     FEAT_LIGHTHOUSE = 13, /* Harbor Lighthouse & Boathouse */
     FEAT_TV_TOWER = 14,   /* WCKS TV Broadcast Tower */
+    FEAT_CADDY_SHACK = 15,/* Standalone Caddy Shack Building */
+    FEAT_FESTIVAL_TENT = 16, /* Burning Man Festival Rave Dome */
+    FEAT_JOSHUA_TREE = 17,/* La Playa Mojave Joshua Tree */
     FEAT_COUNT
 } FeatureType;
 
@@ -86,8 +89,8 @@ typedef struct {
 /* Course Themes / Color Schemes */
 typedef enum {
     THEME_BUSHWOOD = 0,     /* Classic country club greens & whites */
-    THEME_LA_PLAYA,         /* Desert beige, cactus, tumbleweeds, Burning Man */
-    THEME_NOCTURNAL_GREEN,  /* Transylvania purples & greys, fall leaves, coffins, zombies */
+    THEME_LA_PLAYA,         /* Desert beige, cactus, tumbleweeds, expanded Burning Man festival */
+    THEME_VALKENVANIA,      /* Haunted Transylvania/Valkenvania purples, gnarled dead trees & wolves */
     THEME_COUNT
 } CourseTheme;
 
@@ -140,6 +143,9 @@ typedef enum {
     TOOL_LIGHTHOUSE,
     TOOL_TV_TOWER,
     TOOL_CLUBHOUSE,
+    TOOL_CADDY_SHACK,
+    TOOL_FESTIVAL_TENT,
+    TOOL_JOSHUA_TREE,
     
     TOOL_COUNT
 } BuildTool;
@@ -429,8 +435,49 @@ typedef enum {
     AUDIO_EVT_BIRDIE_FANFARE = 36,
     AUDIO_EVT_MOOD_HAPPY = 37,
     AUDIO_EVT_MOOD_GRUMBLE = 38,
-    AUDIO_EVT_FIZZ_POUR = 39
+    AUDIO_EVT_FIZZ_POUR = 39,
+    AUDIO_EVT_FIST_FIGHT = 40,
+    AUDIO_EVT_GUMBALL_CRASH = 41,
+    AUDIO_EVT_DOG_BARK = 42,
+    AUDIO_EVT_WEREWOLF_HOWL = 43
 } GolfAudioEvent;
+
+/* Stand-alone Caddy Shack Kids (milling around, fighting, knocking over gumball machine) */
+#define MAX_SHACK_KIDS 5
+typedef enum {
+    SHACK_KID_IDLE = 0,
+    SHACK_KID_WALKING,
+    SHACK_KID_FIGHTING,
+    SHACK_KID_PICKING_UP
+} ShackKidState;
+
+typedef struct {
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    uint32_t shirt_color;
+    uint32_t hat_color;
+    ShackKidState state;
+    int32_t timer;
+    int32_t anim_frame;
+    int32_t partner_idx;
+    char speech_text[48];
+    int32_t speech_timer;
+} ShackKidEntity;
+
+/* Expanded Burning Man Festival-Goers wandering across La Playa */
+#define MAX_FESTIVAL_GOERS 16
+typedef struct {
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    uint32_t shirt_color;
+    uint32_t hat_color;
+    uint32_t glow_color;
+    int32_t anim_frame;
+    int32_t wait_timer;
+    bool dancing;
+    char speech_text[44];
+    int32_t speech_timer;
+} FestivalGoerEntity;
 
 /* Living AI Rival Golfer & Ball Flight Trails */
 #define MAX_RIVALS 5
@@ -616,9 +663,26 @@ typedef struct {
     bool caddy_eaten;
     int32_t caddy_eaten_timer;
     int32_t raver_passed_out_timer;
-    
+
+    /* Dedicated Clickable Caddy Shack near Pro Shop (every board) */
+    int32_t caddy_shack_gx, caddy_shack_gy;
+    bool has_caddy_shack;
+    bool gumball_knocked;
+    int32_t gumball_knock_timer;
+    int32_t shack_fight_cooldown;
+    int32_t shack_quote_idx;
+    char shack_quote_text[72];
+    int32_t shack_quote_timer;
+    ShackKidEntity shack_kids[MAX_SHACK_KIDS];
+
+    /* Expanded Burning Man Festival Plaza & Wandering Crowd (La Playa) */
+    int32_t festival_gx, festival_gy;
+    bool has_festival;
+    FestivalGoerEntity festival_goers[MAX_FESTIVAL_GOERS];
+
     Wind wind;
     GolfAudioEvent audio_event; /* Audio event generated this tick */
+    int32_t voice_cue;          /* 0=none, 1..8=caddy quote idx+1, 100+id=character voice quote */
     
     /* Lie at ball starting position */
     int32_t prev_ball_gx, prev_ball_gy;
@@ -678,6 +742,8 @@ int32_t golf_distance_to_pin_yards(const GolfState *gs);
 const ClubData* golf_get_club_data(ClubType club);
 int golf_get_water_proximity(const GolfState *gs, fixed view_x, fixed view_y);
 int golf_get_clubhouse_proximity(const GolfState *gs, fixed view_x, fixed view_y);
+int golf_get_festival_proximity(const GolfState *gs, fixed view_x, fixed view_y);
+bool golf_click_caddy_shack(GolfState *gs);
 void golf_golfer_arrive_at_ball(GolfState *gs);
 bool golf_is_high_column(const GolfState *gs, int32_t gx, int32_t gy);
 const char *golf_get_tool_name(BuildTool tool);

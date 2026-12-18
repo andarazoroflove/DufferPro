@@ -590,61 +590,119 @@ def generate_lounge_valkenvania(tmp_dir):
 
 
 def generate_sfx_assets():
-    # 1. Golf Club Swings & Ball Impacts
-    def gen_swing(dur, impact_f, body_f, whoosh_hz, wood_knock=0.0):
+    # 1. Links 2003 / PGA Tour Physical-Modeling Golf Club Swings & Ball Impacts (zero unfiltered white-noise hiss!)
+    def gen_tour_club(fname, dur, modes, thump_f0, thump_f1, divot_amt, divot_lp, air_zip_f):
         n = int(dur * SAMPLE_RATE)
         l = [0.0] * n
         r = [0.0] * n
-        lp = 0.0
+        w_lp1 = w_lp2 = d_lp1 = d_lp2 = z_lp = 0.0
+        t_hit = 0.072
         for i in range(n):
             t = i / SAMPLE_RATE
-            # Pre-impact whoosh -> crisp impact at t=0.07s
-            ti = t - 0.07
+            nz = random.uniform(-1.0, 1.0)
+            # Aerodynamic Doppler downswing swoosh peaking right before impact
             whoosh = 0.0
-            if t < 0.16:
-                nz = random.uniform(-1.0, 1.0)
-                lp = lp * 0.82 + nz * 0.18
-                whoosh = (nz - lp) * math.exp(-((t - 0.055) ** 2) / 0.0012) * 0.45
-            crack = 0.0
+            if t < t_hit + 0.055:
+                # Swept 2-pole low-pass + high-pass aerodynamic air-shear
+                cut = 0.06 + 0.24 * max(0.0, min(1.0, t / (t_hit + 0.02)))
+                w_lp1 += cut * (nz - w_lp1)
+                w_lp2 += cut * (w_lp1 - w_lp2)
+                band = w_lp1 - w_lp2 * 0.72
+                env_w = math.exp(-((t - (t_hit - 0.010)) ** 2) / 0.00075)
+                whoosh = band * env_w * 0.62
+
+            strike_l = strike_r = 0.0
+            ti = t - t_hit
             if ti >= 0.0:
-                c1 = math.sin(2.0 * math.pi * impact_f * ti) * math.exp(-ti * 140.0)
-                c2 = math.sin(2.0 * math.pi * body_f * ti) * math.exp(-ti * 55.0)
-                c3 = random.uniform(-1.0, 1.0) * math.exp(-ti * 95.0) * 0.6
-                tw = math.sin(2.0 * math.pi * wood_knock * ti) * math.exp(-ti * 75.0) if wood_knock > 0 else 0.0
-                flight = random.uniform(-1.0, 1.0) * math.exp(-ti * 6.5) * 0.18
-                crack = c1 * 0.65 + c2 * 0.55 + c3 + tw * 0.4 + flight
-            v = clamp(whoosh + crack)
-            l[i] = v
-            r[i] = v
-        write_wav_stereo(os.path.join(OUT_DIR, whoosh_hz), l, r, 0.90)
+                # Modal clubface + urethane ball compression partials
+                modal = 0.0
+                for mf, mamp, mdec in modes:
+                    modal += math.sin(2.0 * math.pi * mf * ti) * mamp * math.exp(-ti * mdec)
+                # Core mass-transfer sub-thump (sweeping thump_f0 -> thump_f1)
+                f_th = thump_f1 + (thump_f0 - thump_f1) * math.exp(-ti * 48.0)
+                thump = math.sin(2.0 * math.pi * f_th * ti) * math.exp(-ti * 34.0) * 0.72
+                # Ultra-short 3.5ms filtered compression transient snap
+                d_lp1 += divot_lp * (nz - d_lp1)
+                d_lp2 += divot_lp * (d_lp1 - d_lp2)
+                snap = d_lp1 * math.exp(-ti * 210.0) * 0.85
+                # Lush low-passed turf divot shear (irons/wedges)
+                divot = d_lp2 * math.exp(-ti * 36.0) * (1.0 - math.exp(-ti * 320.0)) * divot_amt
+                # Subtle bandpassed aerodynamic ball-launch dimple zip (fades smoothly in 95ms)
+                z_lp += 0.32 * (nz - z_lp)
+                zip_s = (z_lp * math.sin(2.0 * math.pi * air_zip_f * ti)) * math.exp(-ti * 24.0) * 0.16
+                core = modal + thump + snap + divot + zip_s
+                strike_l = core * 1.02
+                strike_r = core * 0.98
+            l[i] = whoosh * 0.96 + strike_l
+            r[i] = whoosh * 1.04 + strike_r
+        # Subtle outdoor fairway natural early ambience slap (34ms / 52ms at -22 dB)
+        d1, d2 = int(0.034 * SAMPLE_RATE), int(0.052 * SAMPLE_RATE)
+        for i in range(d2, n):
+            l[i] += r[i - d1] * 0.075
+            r[i] += l[i - d2] * 0.065
+        write_wav_stereo(os.path.join(OUT_DIR, fname), l, r, 0.88)
 
-    gen_swing(0.38, 1850.0, 340.0, "sfx_driver.wav", 680.0)
-    gen_swing(0.32, 2400.0, 520.0, "sfx_iron.wav", 950.0)
-    gen_swing(0.28, 1650.0, 410.0, "sfx_wedge.wav", 0.0)
+    # 460cc Titanium Driver: crisp metallic shell modes + deep 190->74 Hz cavity punch
+    gen_tour_club("sfx_driver.wav", 0.38,
+                  [(2480.0, 0.54, 92.0), (3740.0, 0.34, 130.0), (1320.0, 0.40, 75.0), (4920.0, 0.18, 175.0)],
+                  195.0, 74.0, divot_amt=0.06, divot_lp=0.28, air_zip_f=1450.0)
+    # Tour Forged Carbon-Steel Iron: pure dense blade compression + lush fairway turf divot thwack
+    gen_tour_club("sfx_iron.wav", 0.34,
+                  [(1180.0, 0.52, 85.0), (2290.0, 0.34, 115.0), (3410.0, 0.16, 150.0)],
+                  240.0, 92.0, divot_amt=0.58, divot_lp=0.22, air_zip_f=1220.0)
+    # Spin-Milled High-Loft Wedge: crisp groove bite + clean grass clip
+    gen_tour_club("sfx_wedge.wav", 0.30,
+                  [(1560.0, 0.44, 105.0), (2880.0, 0.30, 135.0)],
+                  210.0, 88.0, divot_amt=0.66, divot_lp=0.25, air_zip_f=1680.0)
 
-    # Putter clean brass tock
-    n = int(0.16 * SAMPLE_RATE)
+    # Milled Brass/Steel Anser Putter: warm, intimate tour putter "tock" + subtle dimple roll impulse
+    n = int(0.18 * SAMPLE_RATE)
     pl = [0.0] * n
+    pr = [0.0] * n
+    p_lp = 0.0
     for i in range(n):
         t = i / SAMPLE_RATE
-        pl[i] = (math.sin(2.0 * math.pi * 1120.0 * t) * 0.6 +
-                 math.sin(2.0 * math.pi * 440.0 * t) * 0.4 +
-                 random.uniform(-0.3, 0.3) * math.exp(-t * 200.0)) * math.exp(-t * 48.0)
-    write_wav_stereo(os.path.join(OUT_DIR, "sfx_putter.wav"), pl, pl, 0.85)
+        nz = random.uniform(-1.0, 1.0)
+        p_lp = p_lp * 0.78 + nz * 0.22
+        ti = t - 0.012
+        v = 0.0
+        if ti >= 0.0:
+            bell = (math.sin(2.0 * math.pi * 585.0 * ti) * 0.58 +
+                    math.sin(2.0 * math.pi * 1360.0 * ti) * 0.32 +
+                    math.sin(2.0 * math.pi * 215.0 * ti) * 0.42) * math.exp(-ti * 54.0)
+            tap = p_lp * math.exp(-ti * 240.0) * 0.38
+            v = bell + tap
+        pl[i] = v
+        pr[i] = v * 0.98
+    write_wav_stereo(os.path.join(OUT_DIR, "sfx_putter.wav"), pl, pr, 0.80)
 
-    # Cup Sink: Ball rolls over edge + 3 liner rattles + bottom clunk
-    n = int(0.55 * SAMPLE_RATE)
+    # Authentic Links 2003 / PGA Tour Cup Sink: lip catch -> accelerating spiral liner & pin rattle -> deep cup bottom settle!
+    n = int(0.62 * SAMPLE_RATE)
     cl = [0.0] * n
     cr = [0.0] * n
-    for rattle_t, f in [(0.02, 820.0), (0.09, 980.0), (0.17, 740.0), (0.26, 420.0)]:
-        s0 = int(rattle_t * SAMPLE_RATE)
-        for j in range(int(0.08 * SAMPLE_RATE)):
+    cup_hits = [
+        (0.012, 540.0,  0.55, -0.18, 46.0),  # Outer cup liner catch
+        (0.082, 1060.0, 0.82,  0.24, 52.0),  # Aluminum flagstick ferrule tap!
+        (0.148, 820.0,  0.70, -0.22, 48.0),  # Opposite polycarbonate liner wall
+        (0.204, 940.0,  0.52,  0.16, 56.0),  # Rapid spiral rattle 2
+        (0.252, 710.0,  0.40, -0.10, 58.0),  # Spiral rattle 3
+        (0.302, 215.0,  0.88,  0.00, 28.0),  # Hollow deep bottom-of-cup settle thunk!
+    ]
+    for rt, rf, amp, pan, dec in cup_hits:
+        s0 = int(rt * SAMPLE_RATE)
+        c_lp = 0.0
+        for j in range(int(0.11 * SAMPLE_RATE)):
             if s0 + j < n:
                 t = j / SAMPLE_RATE
-                v = (math.sin(2.0 * math.pi * f * t) + 0.5 * math.sin(2.0 * math.pi * f * 1.48 * t)) * math.exp(-t * 42.0)
-                cl[s0 + j] += v
-                cr[s0 + j] += v
-    write_wav_stereo(os.path.join(OUT_DIR, "sfx_cup_sink.wav"), cl, cr, 0.90)
+                nz = random.uniform(-1.0, 1.0)
+                c_lp = c_lp * 0.74 + nz * 0.26
+                f_inst = rf * (1.0 - 0.14 * min(1.0, t * 18.0))
+                res = (math.sin(2.0 * math.pi * f_inst * t) * 0.68 +
+                       math.sin(2.0 * math.pi * (f_inst * 1.54) * t) * 0.32 +
+                       c_lp * math.exp(-t * 150.0) * 0.42) * math.exp(-t * dec) * amp
+                cl[s0 + j] += res * (1.0 - max(0.0, pan))
+                cr[s0 + j] += res * (1.0 + min(0.0, pan))
+    write_wav_stereo(os.path.join(OUT_DIR, "sfx_cup_sink.wav"), cl, cr, 0.88)
 
     # Water Splash (kerplunk + cascading droplets)
     n = int(0.75 * SAMPLE_RATE)
@@ -661,17 +719,21 @@ def generate_sfx_assets():
         wr[i] = plunk + spray * 1.05
     write_wav_stereo(os.path.join(OUT_DIR, "sfx_water_splash.wav"), wl, wr, 0.88)
 
-    # Sand Trap Thud + Grit Spray
+    # Sand Trap Thud + Warm Low-Passed Silica Grain Shower
     n = int(0.45 * SAMPLE_RATE)
     sl = [0.0] * n
     sr = [0.0] * n
+    s_lp1 = s_lp2 = 0.0
     for i in range(n):
         t = i / SAMPLE_RATE
-        thump = math.sin(2.0 * math.pi * (95.0 - 45.0 * min(1.0, t * 8.0)) * t) * math.exp(-t * 18.0) * 0.75
-        grit = random.uniform(-1.0, 1.0) * math.exp(-t * 7.8) * 0.55
+        nz = random.uniform(-1.0, 1.0)
+        s_lp1 = s_lp1 * 0.72 + nz * 0.28
+        s_lp2 = s_lp2 * 0.76 + s_lp1 * 0.24
+        thump = math.sin(2.0 * math.pi * (92.0 - 44.0 * min(1.0, t * 8.0)) * t) * math.exp(-t * 19.0) * 0.78
+        grit = s_lp2 * math.exp(-t * 8.5) * (1.0 - math.exp(-t * 140.0)) * 0.72
         sl[i] = thump + grit
-        sr[i] = thump + grit * 0.92
-    write_wav_stereo(os.path.join(OUT_DIR, "sfx_sand_splash.wav"), sl, sr, 0.86)
+        sr[i] = thump + grit * 0.93
+    write_wav_stereo(os.path.join(OUT_DIR, "sfx_sand_splash.wav"), sl, sr, 0.84)
 
     # Fist Fight Scuffle (Punch smack + comedic scuffle + grunt thuds)
     n = int(0.65 * SAMPLE_RATE)
@@ -869,13 +931,17 @@ def generate_sfx_assets():
                  random.uniform(-0.4, 0.4) * math.exp(-t * 160.0)) * math.exp(-t * 32.0)
     write_wav_stereo(os.path.join(OUT_DIR, "sfx_rock_hit.wav"), kl, kl, 0.86)
 
-    n = int(0.14 * SAMPLE_RATE)
+    # Organic Fairway/Green Turf Ball Landing Thud
+    n = int(0.16 * SAMPLE_RATE)
     bl2 = [0.0] * n
+    b_lp = 0.0
     for i in range(n):
         t = i / SAMPLE_RATE
-        bl2[i] = (math.sin(2.0 * math.pi * (145.0 - 45.0 * min(1.0, t * 12.0)) * t) * 0.8 +
-                  random.uniform(-0.2, 0.2) * math.exp(-t * 60.0)) * math.exp(-t * 28.0)
-    write_wav_stereo(os.path.join(OUT_DIR, "sfx_ball_bounce.wav"), bl2, bl2, 0.82)
+        b_lp = b_lp * 0.82 + random.uniform(-1.0, 1.0) * 0.18
+        thud = math.sin(2.0 * math.pi * (128.0 - 52.0 * min(1.0, t * 14.0)) * t) * math.exp(-t * 32.0) * 0.82
+        grass = b_lp * math.exp(-t * 48.0) * 0.34
+        bl2[i] = thud + grass
+    write_wav_stereo(os.path.join(OUT_DIR, "sfx_ball_bounce.wav"), bl2, bl2, 0.76)
 
     # Carl Dynamite Explosion (Sub-bass boom + soil/rock debris spray)
     n = int(1.35 * SAMPLE_RATE)
@@ -967,9 +1033,18 @@ def generate_sfx_assets():
         bwl[i] = (math.sin(ph) + 0.15 * math.sin(ph * 2.0)) * env
     write_wav_stereo(os.path.join(OUT_DIR, "sfx_bev_whistle.wav"), bwl, bwl, 0.82)
 
-    n = int(0.05 * SAMPLE_RATE)
-    uil = [math.sin(2.0 * math.pi * 950.0 * (i / SAMPLE_RATE)) * math.exp(-(i / SAMPLE_RATE) * 110.0) for i in range(n)]
-    write_wav_stereo(os.path.join(OUT_DIR, "sfx_ui_click.wav"), uil, uil, 0.78)
+    # Subtle Tactile Mahogany/Felt UI Micro-Tap (warm, soft, non-fatiguing!)
+    n = int(0.032 * SAMPLE_RATE)
+    uil = [0.0] * n
+    u_lp = 0.0
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        u_lp = u_lp * 0.76 + random.uniform(-1.0, 1.0) * 0.24
+        wood = (math.sin(2.0 * math.pi * 340.0 * t) * 0.62 +
+                math.sin(2.0 * math.pi * 690.0 * t) * 0.28 +
+                u_lp * 0.22) * math.exp(-t * 175.0)
+        uil[i] = wood
+    write_wav_stereo(os.path.join(OUT_DIR, "sfx_ui_click.wav"), uil, uil, 0.48)
 
     n = int(0.42 * SAMPLE_RATE)
     gcl = [0.0] * n
@@ -1117,7 +1192,14 @@ def generate_voice_quotes():
 
 
 def main():
+    import sys
+    sfx_only = ("--sfx-only" in sys.argv)
     os.makedirs(OUT_DIR, exist_ok=True)
+    if sfx_only:
+        print(f"Regenerating upgraded physical-modeling golf, cup & UI SFX WAVs in {OUT_DIR}...")
+        generate_sfx_assets()
+        print("Upgraded SFX WAVs generated cleanly!")
+        return
     tmp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "audio_tmp")
     os.makedirs(tmp_dir, exist_ok=True)
     print(f"Generating studio 44.1 kHz WAV assets in {OUT_DIR}...")

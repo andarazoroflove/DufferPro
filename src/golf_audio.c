@@ -19,6 +19,7 @@ void golf_audio_toggle_lounge_music(void) {}
 bool golf_audio_is_lounge_music_on(void) { return false; }
 void golf_audio_set_theme(int theme) { (void)theme; }
 void golf_audio_set_festival_proximity(int proximity_percent) { (void)proximity_percent; }
+void golf_audio_set_3d_focus(bool in_3d_focus) { (void)in_3d_focus; }
 #else
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_audio.h>
@@ -78,6 +79,9 @@ static float s_rave_current_vol = 0.0f;
 static uint32_t s_rave_clock = 0;
 static float s_ambient_wind_factor = 0.30f;
 static float s_duck_cur = 1.0f;
+static float s_3d_focus_target = 1.0f;
+static float s_3d_focus_cur = 1.0f;
+static Uint32 s_last_ui_click_ms = 0;
 static float s_env_lp_l = 0.0f;
 static float s_env_lp_r = 0.0f;
 
@@ -1232,12 +1236,17 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
                 if (s_voices[v].wav != NULL && s_voices[v].wav->samples != NULL) {
                     uint32_t pos = s_voices[v].sample_pos;
                     if (pos < s_voices[v].wav->frame_count) {
+                        uint32_t fc = s_voices[v].wav->frame_count;
+                        float edge = 1.0f;
+                        if (pos < 128) edge = (float)pos / 128.0f;
+                        else if (fc > 256 && pos > fc - 256) edge = (float)(fc - pos) / 256.0f;
                         float sl_v = (float)s_voices[v].wav->samples[pos * 2 + 0] / 32768.0f;
                         float sr_v = (float)s_voices[v].wav->samples[pos * 2 + 1] / 32768.0f;
                         float pan_l = 1.0f - (s_voices[v].pan > 0.0f ? s_voices[v].pan * 0.55f : 0.0f);
                         float pan_r = 1.0f + (s_voices[v].pan < 0.0f ? s_voices[v].pan * 0.55f : 0.0f);
-                        sfx_mix_left  += sl_v * s_voices[v].volume * pan_l;
-                        sfx_mix_right += sr_v * s_voices[v].volume * pan_r;
+                        float gain = s_voices[v].volume * edge;
+                        sfx_mix_left  += sl_v * gain * pan_l;
+                        sfx_mix_right += sr_v * gain * pan_r;
                     }
                     s_voices[v].sample_pos++;
                     if (s_voices[v].sample_pos >= s_voices[v].wav->frame_count) {
@@ -1293,8 +1302,9 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             }
         }
 
-        /* Crossfade smoothly into Course Music as intro fades out */
-        float course_gate = 1.0f - s_intro_music_vol;
+        /* Crossfade smoothly into Course Music as intro fades out (+ Links 2003 3D shot-focus music hush!) */
+        s_3d_focus_cur += (s_3d_focus_target - s_3d_focus_cur) * 0.00007f;
+        float course_gate = (1.0f - s_intro_music_vol) * s_3d_focus_cur;
         if (course_gate < 0.0f) course_gate = 0.0f;
 
         /* La Playa Burning Man Pulsing Rave Music (softened background level) */
@@ -1540,6 +1550,11 @@ void golf_audio_shutdown(void) {
 
 void golf_audio_play_sfx(GolfSfxType sfx) {
     if (!s_audio_ready || sfx <= SFX_NONE || sfx >= SFX_COUNT) return;
+    if (sfx == SFX_UI_CLICK) {
+        Uint32 now_ms = SDL_GetTicks();
+        if (now_ms - s_last_ui_click_ms < 65) return;
+        s_last_ui_click_ms = now_ms;
+    }
     
     if (s_audio_device != 0) {
         SDL_LockAudioDevice(s_audio_device);
@@ -1585,11 +1600,14 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
             v->total_samples = v->wav->frame_count;
             switch (sfx) {
                 case SFX_SWING_DRIVER:     v->volume = 0.78f; break;
-                case SFX_SWING_IRON:       v->volume = 0.72f; break;
-                case SFX_CUP_SINK:         v->volume = 0.80f; break;
+                case SFX_SWING_IRON:       v->volume = 0.74f; break;
+                case SFX_SWING_WEDGE:      v->volume = 0.70f; break;
+                case SFX_SWING_PUTTER:     v->volume = 0.68f; break;
+                case SFX_BALL_BOUNCE:      v->volume = 0.48f; break;
+                case SFX_CUP_SINK:         v->volume = 0.82f; break;
                 case SFX_CARL_EXPLOSION:   v->volume = 0.75f; break;
                 case SFX_SHOTGUN:          v->volume = 0.72f; break;
-                case SFX_UI_CLICK:         v->volume = 0.38f; break;
+                case SFX_UI_CLICK:         v->volume = 0.25f; break;
                 case SFX_FIST_FIGHT:
                 case SFX_GUMBALL_CRASH:
                 case SFX_BEVERAGE_WHISTLE:
@@ -1749,6 +1767,10 @@ void golf_audio_set_theme(int theme) {
     if (theme >= 0 && theme <= 2) {
         s_current_theme = theme;
     }
+}
+
+void golf_audio_set_3d_focus(bool in_3d_focus) {
+    s_3d_focus_target = in_3d_focus ? 0.42f : 1.0f;
 }
 
 #endif /* !USE_WIN32_GDI */

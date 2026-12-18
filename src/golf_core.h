@@ -12,9 +12,9 @@
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.85-noonan"
-#define DUFFER_VERSION_NAME "0.85-noonan"
-#define DUFFER_SEMVER       "0.8.5"
+#define DUFFER_VERSION      "0.90-noonan"
+#define DUFFER_VERSION_NAME "0.90-noonan"
+#define DUFFER_SEMVER       "0.9.0"
 
 /* Grid Dimensions (compact on bare-metal GBA, 96x96 giant resort on desktop/handheld) */
 #if defined(GBA_BUILD)
@@ -793,10 +793,19 @@ typedef struct {
     
     /* Player in Play Mode + PGA 2K / Microsoft Links 3D Controls */
     PlayCameraMode play_cam_mode;
-    int32_t target_power_pct; /* 25..105% adjustable distance/power slider */
+    int32_t target_power_pct; /* 25..125% adjustable distance/power slider */
     int32_t shot_spin;        /* -2 (topspin) .. 0 .. +2 (max backspin) */
     int32_t lie_quality_pct;  /* 55..100% carry efficiency from current lie */
     bool is_career_mode;      /* True in 1:1 SimGolf Career / Tycoon progression */
+    bool putt_reverse_cam;    /* Links 2003 reverse green-reading camera from behind cup */
+    int32_t overview_shot_plant_timer; /* Brief visual confirmation after planting shot in Overview -> switches to 3D */
+    int32_t swing_windup_ticks;        /* Pre-impact stationary golfer swing animation countdown */
+    int32_t swing_windup_total;        /* Total ticks of active pre-impact windup */
+    fixed pending_shot_pwr;            /* Queued shot power released at exact club-ball impact */
+    fixed pending_shot_acc;            /* Queued shot accuracy released at exact club-ball impact */
+    bool has_pending_shot;             /* True while golfer is swinging down toward impact */
+    int32_t post_impact_ticks;         /* Continuous ticks elapsed since ball impact across flight/bounce/roll */
+    int32_t post_shot_settle_ticks;    /* Flyover camera settle pause on stopped ball before cutting to golfer */
 #if !defined(GBA_BUILD)
     /* 1:1 Sid Meier's SimGolf 4-Pillar Course Ratings & Resort Economy */
     int32_t rating_length;       /* 0..100 */
@@ -968,7 +977,11 @@ void golf_set_target_power_pct(GolfState *gs, int32_t pct);
 void golf_set_shot_spin(GolfState *gs, int32_t spin);
 void golf_enter_links_3d_play(GolfState *gs);
 void golf_exit_to_overview_place_tee(GolfState *gs);
+void golf_enter_overview_place_shot(GolfState *gs);
+void golf_plant_overview_shot_and_enter_3d(GolfState *gs, fixed target_fx, fixed target_fy);
+void golf_nudge_aim_fine(GolfState *gs, int32_t dir, bool fine);
 int32_t golf_get_lie_quality_pct(SurfaceType surf);
+fixed golf_get_green_undulation_fixed(const GolfState *gs, fixed fx, fixed fy);
 fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy);
 
 #endif /* GOLF_CORE_H */

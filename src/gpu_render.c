@@ -333,44 +333,52 @@ static uint32_t sample_surface_color(CourseTheme theme, SurfaceType surf, int32_
     int32_t wy = gy * 64 + v / 4;
     int32_t n1 = (int32_t)(hash2d(wx >> 2, wy >> 2) & 31) - 15;
     int32_t n2 = (int32_t)(hash2d(wx, wy) & 15) - 7;
-    int32_t tex = (n1 * 2 + n2) / 3;
+    int32_t blade = (int32_t)(hash2d(wx * 3, wy * 3) & 7) - 3;
+    int32_t tex = (n1 * 2 + n2) / 3 + blade;
     int32_t stripe = ((gx + gy) & 1) ? 10 : -8;
-    if (surf == SURF_FAIRWAY) stripe = ((gx * 2 + (u >> 7)) & 1) ? 11 : -10;
-    if (surf == SURF_GREEN)   stripe = (((gx + gy) * 2 + ((u + v) >> 7)) & 1) ? 12 : -9;
+    if (surf == SURF_FAIRWAY) {
+        int32_t s1 = ((gx * 2 + (u >> 7)) & 1) ? 9 : -8;
+        int32_t s2 = ((gy * 2 + (v >> 7)) & 1) ? 4 : -3;
+        stripe = s1 + s2;
+    }
+    if (surf == SURF_GREEN) {
+        stripe = (((gx + gy) * 2 + ((u + v) >> 6)) & 1) ? 10 : -8;
+    }
+    int32_t rake = (surf == SURF_SAND) ? ((((u + v * 2) >> 3) & 1) ? 6 : -5) : 0;
 
     if (theme == THEME_LA_PLAYA) {
         switch (surf) {
-            case SURF_WATER:    return col_rgb(48 + tex / 3, 126 + tex / 2, 166 + tex / 2);
-            case SURF_FAIRWAY:  return col_rgb(104 + stripe + tex / 2, 146 + stripe + tex / 2, 74 + tex / 3);
-            case SURF_GREEN:    return col_rgb(92 + stripe + tex / 2, 168 + stripe + tex / 2, 78 + tex / 3);
-            case SURF_TEE:      return col_rgb(106 + stripe, 158 + stripe, 78);
-            case SURF_SAND:     return col_rgb(232 + tex / 2, 208 + tex / 2, 156 + tex / 2);
+            case SURF_WATER:    return col_rgb(44 + tex / 3, 128 + tex / 2, 172 + tex / 2);
+            case SURF_FAIRWAY:  return col_rgb(98 + stripe + tex / 2, 152 + stripe + tex / 2, 72 + tex / 3);
+            case SURF_GREEN:    return col_rgb(90 + stripe + tex / 2, 176 + stripe + tex / 2, 78 + tex / 3);
+            case SURF_TEE:      return col_rgb(104 + stripe, 162 + stripe, 78);
+            case SURF_SAND:     return col_rgb(234 + rake + tex / 3, 210 + rake + tex / 3, 158 + rake / 2 + tex / 3);
             case SURF_CARTPATH: return col_rgb(186 + tex / 2, 170 + tex / 2, 146 + tex / 2);
-            case SURF_BRIDGE:   return col_rgb(138 + tex / 2, 96 + tex / 2, 62 + tex / 3);
+            case SURF_BRIDGE:   return col_rgb(140 + tex / 2, 98 + tex / 2, 62 + tex / 3);
             default:            return col_rgb(198 + tex, 172 + tex, 128 + tex / 2);
         }
     } else if (theme == THEME_VALKENVANIA) {
         switch (surf) {
-            case SURF_WATER:    return col_rgb(22 + tex / 3, 40 + tex / 2, 72 + tex / 2);
-            case SURF_FAIRWAY:  return col_rgb(48 + stripe + tex / 2, 96 + stripe + tex / 2, 62 + tex / 3);
-            case SURF_GREEN:    return col_rgb(56 + stripe + tex / 2, 118 + stripe + tex / 2, 72 + tex / 3);
-            case SURF_TEE:      return col_rgb(62 + stripe, 108 + stripe, 66);
-            case SURF_SAND:     return col_rgb(148 + tex / 2, 138 + tex / 2, 116 + tex / 2);
-            case SURF_CARTPATH: return col_rgb(96 + tex / 2, 94 + tex / 2, 106 + tex / 2);
-            case SURF_BRIDGE:   return col_rgb(82 + tex / 2, 60 + tex / 2, 46 + tex / 3);
-            default:            return col_rgb(44 + tex / 2, 62 + tex / 2, 48 + tex / 2);
+            case SURF_WATER:    return col_rgb(20 + tex / 3, 38 + tex / 2, 74 + tex / 2);
+            case SURF_FAIRWAY:  return col_rgb(46 + stripe + tex / 2, 98 + stripe + tex / 2, 62 + tex / 3);
+            case SURF_GREEN:    return col_rgb(56 + stripe + tex / 2, 122 + stripe + tex / 2, 74 + tex / 3);
+            case SURF_TEE:      return col_rgb(60 + stripe, 110 + stripe, 66);
+            case SURF_SAND:     return col_rgb(150 + rake + tex / 3, 140 + rake + tex / 3, 118 + rake / 2 + tex / 3);
+            case SURF_CARTPATH: return col_rgb(96 + tex / 2, 94 + tex / 2, 108 + tex / 2);
+            case SURF_BRIDGE:   return col_rgb(84 + tex / 2, 62 + tex / 2, 46 + tex / 3);
+            default:            return col_rgb(42 + tex / 2, 64 + tex / 2, 48 + tex / 2);
         }
     }
     /* Bushwood Classic */
     switch (surf) {
-        case SURF_WATER:    return col_rgb(38 + tex / 3, 108 + tex / 2, 162 + tex / 2);
-        case SURF_FAIRWAY:  return col_rgb(82 + stripe + tex / 2, 168 + stripe + tex / 2, 62 + tex / 3);
-        case SURF_GREEN:    return col_rgb(96 + stripe + tex / 2, 192 + stripe + tex / 2, 74 + tex / 3);
-        case SURF_TEE:      return col_rgb(90 + stripe, 178 + stripe, 66);
-        case SURF_SAND:     return col_rgb(230 + tex / 2, 212 + tex / 2, 160 + tex / 2);
-        case SURF_CARTPATH: return col_rgb(168 + tex / 2, 168 + tex / 2, 160 + tex / 2);
-        case SURF_BRIDGE:   return col_rgb(138 + tex / 2, 94 + tex / 2, 56 + tex / 3);
-        default:            return col_rgb(56 + tex / 2, 122 + tex / 2, 46 + tex / 2);
+        case SURF_WATER:    return col_rgb(32 + tex / 3, 108 + tex / 2, 168 + tex / 2);
+        case SURF_FAIRWAY:  return col_rgb(76 + stripe + tex / 2, 172 + stripe + tex / 2, 58 + tex / 3);
+        case SURF_GREEN:    return col_rgb(94 + stripe + tex / 2, 200 + stripe + tex / 2, 74 + tex / 3);
+        case SURF_TEE:      return col_rgb(88 + stripe, 182 + stripe, 66);
+        case SURF_SAND:     return col_rgb(234 + rake + tex / 3, 214 + rake + tex / 3, 162 + rake / 2 + tex / 3);
+        case SURF_CARTPATH: return col_rgb(172 + tex / 2, 172 + tex / 2, 164 + tex / 2);
+        case SURF_BRIDGE:   return col_rgb(142 + tex / 2, 98 + tex / 2, 58 + tex / 3);
+        default:            return col_rgb(52 + tex / 2, 120 + tex / 2, 44 + tex / 2);
     }
 }
 
@@ -424,23 +432,39 @@ static void raster_chunk_tri(const GolfState *gs, int32_t gx, int32_t gy, Surfac
 
             uint32_t col = sample_surface_color(gs->theme, surf, gx, gy, u, v);
 
-            /* Soft organic beveled transitions along cardinal neighbors */
+            /* Carved 3D Bunker Sod Lips, Multi-Band Shoreline Foam & Intermediate First-Cut Collars */
             if (is_bunker) {
-                if ((v < 26 && nN != SURF_SAND) || (u < 26 && nW != SURF_SAND)) col = shade_256(col, 196);
-                else if ((v > 232 && nS != SURF_SAND) || (u > 232 && nE != SURF_SAND)) col = shade_256(col, 272);
+                if ((v < 14 && nN != SURF_SAND) || (u < 14 && nW != SURF_SAND)) {
+                    col = col_rgb(42, 76, 36); /* Carved grass sod rim */
+                } else if ((v < 34 && nN != SURF_SAND) || (u < 34 && nW != SURF_SAND)) {
+                    col = shade_256(col, 172); /* Recessed sunward bunker wall shadow */
+                } else if ((v > 228 && nS != SURF_SAND) || (u > 228 && nE != SURF_SAND)) {
+                    col = shade_256(col, 276); /* Sun-lit opposite sand bank */
+                }
             } else if (is_water) {
-                bool shore = (v < 20 && nN != SURF_WATER) || (v > 236 && nS != SURF_WATER) ||
-                             (u < 20 && nW != SURF_WATER) || (u > 236 && nE != SURF_WATER);
-                if (shore) col = blend_rgb(col, col_rgb(206, 232, 248), 90);
+                int32_t sd = 256;
+                if (v < 32 && nN != SURF_WATER && v < sd) sd = v;
+                if (u < 32 && nW != SURF_WATER && u < sd) sd = u;
+                if (v > 224 && nS != SURF_WATER && (255 - v) < sd) sd = 255 - v;
+                if (u > 224 && nE != SURF_WATER && (255 - u) < sd) sd = 255 - u;
+                if (sd < 10) col = blend_rgb(col, col_rgb(228, 244, 252), 145);
+                else if (sd < 32) col = blend_rgb(col, col_rgb(96, 198, 218), (32 - sd) * 5);
             } else if (surf == SURF_FAIRWAY || surf == SURF_GREEN) {
-                int32_t edge_blend = 0;
-                if (v < 24 && nN == SURF_ROUGH) edge_blend = (24 - v) * 6;
-                if (u < 24 && nW == SURF_ROUGH) edge_blend = ((24 - u) * 6 > edge_blend) ? (24 - u) * 6 : edge_blend;
-                if (v > 232 && nS == SURF_ROUGH) edge_blend = ((v - 232) * 6 > edge_blend) ? (v - 232) * 6 : edge_blend;
-                if (u > 232 && nE == SURF_ROUGH) edge_blend = ((u - 232) * 6 > edge_blend) ? (u - 232) * 6 : edge_blend;
-                if (edge_blend > 0) {
-                    uint32_t rough = sample_surface_color(gs->theme, SURF_ROUGH, gx, gy, u, v);
-                    col = blend_rgb(col, rough, edge_blend > 180 ? 180 : edge_blend);
+                int32_t edge_d = 99;
+                if (v < 32 && nN == SURF_ROUGH && v < edge_d) edge_d = v;
+                if (u < 32 && nW == SURF_ROUGH && u < edge_d) edge_d = u;
+                if (v > 223 && nS == SURF_ROUGH && (255 - v) < edge_d) edge_d = 255 - v;
+                if (u > 223 && nE == SURF_ROUGH && (255 - u) < edge_d) edge_d = 255 - u;
+                if (edge_d < 32) {
+                    /* Intermediate first-cut collar band + smooth outer rough feather */
+                    uint32_t collar = (gs->theme == THEME_VALKENVANIA) ? col_rgb(48, 92, 58) :
+                                      (gs->theme == THEME_LA_PLAYA ? col_rgb(122, 158, 86) : col_rgb(64, 146, 50));
+                    if (edge_d < 12) {
+                        uint32_t rough = sample_surface_color(gs->theme, SURF_ROUGH, gx, gy, u, v);
+                        col = blend_rgb(collar, rough, (12 - edge_d) * 16);
+                    } else {
+                        col = blend_rgb(col, collar, (32 - edge_d) * 9);
+                    }
                 }
             }
             row[px] = shade_256(col, sh);
@@ -711,8 +735,8 @@ static void draw_flagstick(const GpuRenderContext *rc, float fx, float fy, bool 
     if (active_hole) fill_rect(rc->renderer, ix + 2, iy - ph + 2, fw, fh, 232, 46, 44, 255);
     else             fill_rect(rc->renderer, ix + 2, iy - ph + 2, fw, fh, 242, 198, 56, 235);
     if (hole_num > 0 && z >= 0.45f) {
-        char nb[8];
-        snprintf(nb, sizeof(nb), "%d", hole_num);
+        char nb[16];
+        snprintf(nb, sizeof(nb), "%d", hole_num & 99);
         ui_font_draw(rc->renderer, UI_FONT_SM, ix + 5, iy - ph, nb, 255, 255, 255, 255, true);
     }
 }
@@ -1180,31 +1204,74 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
     }
 #endif
 
-    /* 5. Glowing 3D Parabolic Trajectory Arc & Aim Reticle in Shooting Mode */
+    /* 5. SimGolf Overhead Shot-Placement Trajectory Arc, Live Cursor Preview & Target Flag! */
     if (gs->mode == MODE_PLAY && gs->shooting_mode && gs->ball.state == BALL_IDLE) {
+        fixed disp_tx = gs->aim_target_x;
+        fixed disp_ty = gs->aim_target_y;
+        bool is_live_hover = false;
+        if (!gs->aim_planted && rc->mouse_valid && rc->mouse_sy < rc->height - 110 && rc->mouse_sy > 60) {
+            fixed hfx = 0, hfy = 0;
+            if (gpu_screen_to_world_fixed(rc, gs, rc->mouse_sx, rc->mouse_sy, &hfx, &hfy)) {
+                /* Gentle magnetic pin-lock when hovering right over the cup! */
+                if (gs->has_pin) {
+                    fixed pfx = TO_FIXED(gs->pin_gx) + FIXED_HALF;
+                    fixed pfy = TO_FIXED(gs->pin_gy) + FIXED_HALF;
+                    if (FABS(hfx - pfx) < (FIXED_ONE * 4 / 5) && FABS(hfy - pfy) < (FIXED_ONE * 4 / 5)) {
+                        hfx = pfx; hfy = pfy;
+                    }
+                }
+                disp_tx = hfx;
+                disp_ty = hfy;
+                is_live_hover = true;
+            }
+        }
+
         float bx, by, ax, ay;
         gpu_world_to_screen_fixed(rc, gs->ball.x, gs->ball.y, gs->ball.ground_z, &bx, &by);
-        fixed agz = golf_get_ground_z_fixed(gs, gs->aim_target_x, gs->aim_target_y);
-        gpu_world_to_screen_fixed(rc, gs->aim_target_x, gs->aim_target_y, agz, &ax, &ay);
+        fixed agz = golf_get_ground_z_fixed(gs, disp_tx, disp_ty);
+        gpu_world_to_screen_fixed(rc, disp_tx, disp_ty, agz, &ax, &ay);
+
+        /* Ground shadow line */
+        SDL_SetRenderDrawColor(rc->renderer, 10, 20, 14, 105);
+        SDL_RenderDrawLine(rc->renderer, (int)bx, (int)by, (int)ax, (int)ay);
 
         float arc_h = (gs->shot_shape == SHOT_HIGH_LOB) ? 180.0f : ((gs->shot_shape == SHOT_LOW_PUNCH) ? 55.0f : 115.0f);
         arc_h *= z;
-        int steps = 28;
+        int steps = 30;
         float px = bx, py = by;
         for (int s = 1; s <= steps; ++s) {
             float t = (float)s / (float)steps;
             float nx = bx + (ax - bx) * t;
             float ny = by + (ay - by) * t - sinf(t * (float)M_PI) * arc_h;
-            SDL_SetRenderDrawColor(rc->renderer, 255, 240, 130, 230);
+            SDL_SetRenderDrawColor(rc->renderer, 76, 234, 255, 220);
+            SDL_RenderDrawLine(rc->renderer, (int)px - 1, (int)py, (int)nx - 1, (int)ny);
+            SDL_SetRenderDrawColor(rc->renderer, 255, 240, 130, 245);
             SDL_RenderDrawLine(rc->renderer, (int)px, (int)py, (int)nx, (int)ny);
             SDL_RenderDrawLine(rc->renderer, (int)px, (int)py + 1, (int)nx, (int)ny + 1);
             px = nx; py = ny;
         }
+
+        /* Pulsing target landing ring + target flagstick */
+        int pulse = (int)(sinf((float)rc->tick_count * 0.14f) * 4.0f);
+        int rx_r = (int)(26.0f * z) + pulse;
+        int ry_r = (int)(13.0f * z) + pulse / 2;
+        draw_rect_border(rc->renderer, (int)ax - rx_r, (int)ay - ry_r, rx_r * 2, ry_r * 2, 255, 226, 92, 240);
         draw_flagstick(rc, ax, ay, true, 0);
-        char badge[64];
-        snprintf(badge, sizeof(badge), "%d yds | %s", gs->aim_distance_yds,
-                 golf_get_surface_name(golf_get_surface_at(gs, gs->aim_target_x, gs->aim_target_y)));
-        draw_speech_bubble_hd(rc, ax, ay - 76 * z, badge, 255, 244, 152);
+
+        fixed ddx = disp_tx - gs->ball.x;
+        fixed ddy = disp_ty - gs->ball.y;
+        int32_t d_yds = FROM_FIXED_ROUND(FMUL(fixed_sqrt(FMUL(ddx, ddx) + FMUL(ddy, ddy)), TO_FIXED(YARDS_PER_TILE)));
+        if (d_yds < 1) d_yds = 1;
+        SurfaceType t_surf = golf_get_surface_at(gs, disp_tx, disp_ty);
+        char badge[84];
+        if (gs->aim_planted && gs->overview_shot_plant_timer > 0) {
+            snprintf(badge, sizeof(badge), "TARGET LOCKED (%d YDS) -> 3D VIEW!", d_yds);
+        } else if (is_live_hover) {
+            snprintf(badge, sizeof(badge), "CLICK TO AIM HERE: %d YDS (%s) -> 3D", d_yds, golf_get_surface_name(t_surf));
+        } else {
+            snprintf(badge, sizeof(badge), "%d YDS (%s) - CLICK COURSE TO PLACE SHOT", d_yds, golf_get_surface_name(t_surf));
+        }
+        draw_speech_bubble_hd(rc, ax, ay - 78 * z, badge, 255, 244, 152);
     }
 }
 
@@ -1524,8 +1591,8 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
     draw_pill_button(r, rx_p + 212, ry + 84, 34, 22, skb, gs->skill_points > 0, false, 48, 142, 86);
 #endif
     draw_pill_button(r, rx_p + 10,  ry + 114, 54, 24, "SAVE", false, false, 44, 138, 72);
-    draw_pill_button(r, rx_p + 68,  ry + 114, 62, 24, (gs->mode == MODE_BUILD) ? "RESORT" : "BUILD", gs->mode == MODE_BUILD, false, 48, 128, 184);
-    draw_pill_button(r, rx_p + 134, ry + 114, 64, 24, "3D PGA", false, false, 44, 158, 86);
+    draw_pill_button(r, rx_p + 68,  ry + 114, 62, 24, (gs->mode == MODE_BUILD) ? "OVERVIEW" : "BUILD", gs->mode == MODE_BUILD, false, 48, 128, 184);
+    draw_pill_button(r, rx_p + 134, ry + 114, 64, 24, gs->shooting_mode ? "3D VIEW" : "PLAY", gs->shooting_mode, false, 44, 158, 86);
     draw_pill_button(r, rx_p + 202, ry + 114, 46, 24, "NEW", false, false, 148, 86, 48);
 
     /* Minimap Radar */
@@ -1607,8 +1674,8 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
             ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 72,
                                   cstr, 138, 238, 152, 240, true);
         }
-        /* Right Controls: PLAY 3D HOLE + Harmonious Mix / Brush Size */
-        draw_pill_button(r, W - 234, dock_y - 34, 214, 28, "PLAY HOLE (3D PGA VIEW) >>", true, false, 42, 158, 82);
+        /* Right Controls: PLAY HOLE (PLACE SHOT) + Harmonious Mix / Brush Size */
+        draw_pill_button(r, W - 234, dock_y - 34, 214, 28, "PLAY HOLE (PLACE SHOT) >>", true, false, 42, 158, 82);
         draw_pill_button(r, W - 234, dock_y + 10, 214, 30,
                          gs->harmonious_build ? "HARMONIOUS MIX: ON" : "HARMONIOUS MIX: OFF",
                          gs->harmonious_build, false, 48, 146, 86);
@@ -1616,54 +1683,42 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
         draw_pill_button(r, W - 161, dock_y + 50, 68, 28, "2x2", gs->brush_size == 2, false, 52, 122, 178);
         draw_pill_button(r, W - 88,  dock_y + 50, 68, 28, "3x3", gs->brush_size == 3, false, 52, 122, 178);
     } else if (!gs->shooting_mode && gs->ball.state == BALL_IDLE) {
-        /* SimGolf Resort Overview Dock + H1..H9 quick-jump + Prominent 3D PGA Play Button */
+        /* SimGolf Resort Overview Dock: Build & Edit OR Click PLAY HOLE to Place Your Shot -> 3D Golfer View! */
         ui_font_draw(r, UI_FONT_MD, 248, dock_y + 14,
-                     "SIMGOLF RESORT OVERVIEW  |  Watch guests, manage fees & build  |  Click 'PLAY 3D HOLE' to tee off!",
+                     "SIMGOLF OVERVIEW  |  Scroll, manage fees & click 'BUILD' to edit  |  Click 'PLAY HOLE' to place shot!",
                      244, 226, 144, 255, true);
         int n_vis_h = (gs->hole_count > 1) ? gs->hole_count : 1;
         for (int h = 0; h < n_vis_h; ++h) {
-            char hb[8];
-            snprintf(hb, sizeof(hb), "H%d", h + 1);
+            char hb[16];
+            snprintf(hb, sizeof(hb), "H%d", (h + 1) % 100);
             draw_pill_button(r, 248 + h * 46, dock_y + 52, 42, 28, hb, h == gs->current_hole, false, 44, 134, 82);
         }
+        int next_bx = 256 + n_vis_h * 46;
+        draw_pill_button(r, next_bx, dock_y + 52, 126, 28, "BUILD / EDIT", false, false, 48, 128, 184);
         if (gs->is_career_mode && gs->hole_count < MAX_HOLES) {
-            draw_pill_button(r, 256 + n_vis_h * 46, dock_y + 52, 148, 28, "+ BUILD NEXT HOLE", false, false, 46, 122, 184);
+            draw_pill_button(r, next_bx + 134, dock_y + 52, 148, 28, "+ BUILD NEXT HOLE", false, false, 46, 122, 184);
         }
-        draw_pill_button(r, W - 244, dock_y + 18, 222, 60,
-                         (gs->hole_completed && gs->hole_count > 1) ? "NEXT HOLE (3D) >>" : "PLAY 3D HOLE >>",
+        draw_pill_button(r, W - 262, dock_y + 18, 240, 60,
+                         (gs->hole_completed && gs->hole_count > 1) ? "NEXT HOLE >>" : "PLAY HOLE (PLACE SHOT) >>",
                          true, false, 42, 158, 82);
     } else {
-        /* Shooting Mode: 5 Shot-Shape Pills + Club Card + Gradient 3-Click Swing Meter */
+        /* Overhead Shot-Placement Dock: Move cursor & left-click map to place shot -> enters 3D Behind-Golfer View! */
         for (int s = 0; s < SHOT_SHAPE_COUNT; ++s) {
             draw_pill_button(r, 244 + s * 98, dock_y - 36, 92, 28,
                              golf_get_shot_shape_name((ShotShape)s), (int)gs->shot_shape == s, false, 50, 132, 184);
         }
-        const ClubData *cd = golf_get_club_data(gs->current_club);
-        fill_rect(r, 244, dock_y + 10, 210, 74, 24, 42, 66, 235);
-        draw_rect_border(r, 244, dock_y + 10, 210, 74, 118, 152, 192, 220);
-        ui_font_draw(r, UI_FONT_MD, 258, dock_y + 18, cd ? cd->name : "Driver", 252, 232, 136, 255, true);
-        char csub[48];
-        snprintf(csub, sizeof(csub), "Target: %d yds | Q/E Club", gs->aim_distance_yds);
-        ui_font_draw(r, UI_FONT_SM, 258, dock_y + 48, csub, 192, 218, 240, 255, true);
+        ui_font_draw(r, UI_FONT_MD, 248, dock_y + 16,
+                     "PLACE YOUR SHOT:  Left-click target on course to lock aim & switch to 3D Behind-Golfer View!",
+                     252, 234, 136, 255, true);
+        char pinfo[112];
+        snprintf(pinfo, sizeof(pinfo),
+                 "Hole %d (Par %d, %d yds to pin)  |  Current Lie: %s  |  Edge-scroll or WASD to inspect hazards",
+                 gs->current_hole + 1, gs->par, golf_distance_to_pin_yards(gs),
+                 golf_get_surface_name(gs->ball.current_surf));
+        ui_font_draw(r, UI_FONT_SM, 248, dock_y + 52, pinfo, 192, 220, 244, 255, true);
 
-        /* High-res Gradient Swing Meter */
-        int mx = 468, mw = W - 588, my = dock_y + 22, mh = 48;
-        if (mw < 160) mw = 160;
-        fill_rect(r, mx, my, mw, mh, 14, 20, 30, 245);
-        draw_rect_border(r, mx, my, mw, mh, 140, 168, 202, 230);
-        for (int i = 0; i < 40; ++i) {
-            int sx = mx + 2 + (i * (mw - 4)) / 40;
-            int sw = (mw - 4) / 40 + 1;
-            float u = (float)i / 40.0f;
-            Uint8 cr = (u < 0.22f) ? 62 : ((u < 0.78f) ? (Uint8)(62 + (u - 0.22f) * 320.0f) : 238);
-            Uint8 cg = (u < 0.65f) ? 208 : (Uint8)(208 - (u - 0.65f) * 420.0f);
-            fill_rect(r, sx, my + 4, sw, mh - 8, cr, cg, 62, 215);
-        }
-        /* Cursor bar */
-        float cpos = (float)gs->swing.cursor_pos / (float)FIXED_ONE;
-        int cur_x = mx + 2 + (int)(cpos * (float)(mw - 6));
-        fill_rect(r, cur_x - 3, my - 2, 6, mh + 4, 255, 255, 255, 255);
-        draw_pill_button(r, W - 106, dock_y + 24, 88, 44, "BROWSE", false, false, 64, 92, 128);
+        draw_pill_button(r, W - 278, dock_y + 18, 162, 60, "3D GOLFER VIEW >>", true, false, 42, 154, 84);
+        draw_pill_button(r, W - 108, dock_y + 18, 88,  60, "OVERVIEW", false, false, 64, 92, 128);
     }
 }
 
@@ -1836,7 +1891,7 @@ void gpu_render_setup(GpuRenderContext *rc, const GolfState *gs) {
     draw_pill_button(r, px + 394, by, 184, 52, golf_save_exists(DEFAULT_SAVE_PATH) ? "LOAD SAVED" : "NO SAVE",
                      golf_save_exists(DEFAULT_SAVE_PATH), false, 144, 108, 42);
     draw_pill_button(r, px + 594, by, 290, 52,
-                     is_car ? "START CAREER  >>" : (is9 ? "TEE OFF (9H 3D)  >>" : "TEE OFF (3D PGA)  >>"),
+                     is_car ? "OPEN RESORT  >>" : (is9 ? "OPEN 9-HOLE OVERVIEW  >>" : "OPEN COURSE OVERVIEW  >>"),
                      true, false, 42, 152, 78);
 }
 

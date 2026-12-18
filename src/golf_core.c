@@ -185,6 +185,42 @@ void golf_mark_all_chunks_dirty(GolfState *gs) {
     }
 }
 
+/* Deterministic fixed-point Links 2003 sub-tile putting green contour undulation (±3.2 vertical px) */
+fixed golf_get_green_undulation_fixed(const GolfState *gs, fixed fx, fixed fy) {
+    int32_t gw = active_gw(gs);
+    int32_t gh = active_gh(gs);
+    int32_t gx = FROM_FIXED(fx);
+    int32_t gy = FROM_FIXED(fy);
+    if (gx < 1 || gx >= gw - 1 || gy < 1 || gy >= gh - 1) return 0;
+    if (gs->grid[gx][gy].surface != SURF_GREEN) return 0;
+
+    /* Taper smoothly at green fringe boundary so green merges seamlessly with collar */
+    int32_t green_nb = 0;
+    if (gs->grid[gx - 1][gy].surface == SURF_GREEN) green_nb++;
+    if (gs->grid[gx + 1][gy].surface == SURF_GREEN) green_nb++;
+    if (gs->grid[gx][gy - 1].surface == SURF_GREEN) green_nb++;
+    if (gs->grid[gx][gy + 1].surface == SURF_GREEN) green_nb++;
+    fixed edge_scale = (green_nb == 4) ? FIXED_ONE : ((green_nb >= 2) ? (FIXED_ONE * 3 / 5) : (FIXED_ONE / 4));
+
+    /* Flatten gently right around the 4.25-inch cup rim so stopped tap-ins sit still */
+    if (gs->has_pin) {
+        fixed pdx = fx - (TO_FIXED(gs->pin_gx) + FIXED_HALF);
+        fixed pdy = fy - (TO_FIXED(gs->pin_gy) + FIXED_HALF);
+        if (FABS(pdx) < FIXED_ONE && FABS(pdy) < FIXED_ONE) {
+            fixed d = fixed_sqrt(FMUL(pdx, pdx) + FMUL(pdy, pdy));
+            if (d < (FIXED_ONE / 5)) {
+                edge_scale = FMUL(edge_scale, d * 5);
+            }
+        }
+    }
+
+    uint32_t h_seed = gs->current_seed ^ ((uint32_t)gs->pin_gx * 73u) ^ ((uint32_t)gs->pin_gy * 151u);
+    uint8_t ph1 = (uint8_t)((h_seed & 0xFFu) + (uint32_t)((fx * 21) >> 16) + (uint32_t)((fy * 14) >> 16));
+    uint8_t ph2 = (uint8_t)(((h_seed >> 8) & 0xFFu) + (uint32_t)((fx * 12) >> 16) - (uint32_t)((fy * 23) >> 16));
+    fixed wave = FMUL(TO_FIXED(2), g_sin_lut[ph1]) + FMUL((TO_FIXED(5) / 4), g_sin_lut[ph2]);
+    return FMUL(wave, edge_scale);
+}
+
 fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy) {
     int32_t gw = active_gw(gs);
     int32_t gh = active_gh(gs);
@@ -211,10 +247,10 @@ fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy) {
     float h10 = (float)gs->grid[x1][y0].elevation;
     float h01 = (float)gs->grid[x0][y1].elevation;
     float h11 = (float)gs->grid[x1][y1].elevation;
-    if (gs->grid[x0][y0].surface == SURF_SAND)  h00 -= 0.28f;
-    if (gs->grid[x1][y0].surface == SURF_SAND)  h10 -= 0.28f;
-    if (gs->grid[x0][y1].surface == SURF_SAND)  h01 -= 0.28f;
-    if (gs->grid[x1][y1].surface == SURF_SAND)  h11 -= 0.28f;
+    if (gs->grid[x0][y0].surface == SURF_SAND)  h00 -= 0.32f;
+    if (gs->grid[x1][y0].surface == SURF_SAND)  h10 -= 0.32f;
+    if (gs->grid[x0][y1].surface == SURF_SAND)  h01 -= 0.32f;
+    if (gs->grid[x1][y1].surface == SURF_SAND)  h11 -= 0.32f;
     if (gs->grid[x0][y0].surface == SURF_WATER) h00 = -0.35f;
     if (gs->grid[x1][y0].surface == SURF_WATER) h10 = -0.35f;
     if (gs->grid[x0][y1].surface == SURF_WATER) h01 = -0.35f;
@@ -223,7 +259,8 @@ fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy) {
     float h0 = h00 + (h10 - h00) * fx;
     float h1 = h01 + (h11 - h01) * fx;
     float h  = (h0 + (h1 - h0) * fy) * (float)HEIGHT_STEP_PX;
-    return (fixed)(h * (float)FIXED_ONE);
+    fixed und = golf_get_green_undulation_fixed(gs, (fixed)(wx * (float)FIXED_ONE), (fixed)(wy * (float)FIXED_ONE));
+    return (fixed)(h * (float)FIXED_ONE) + und;
 }
 
 int32_t golf_get_lie_quality_pct(SurfaceType surf) {
@@ -1832,6 +1869,13 @@ void golf_reset_ball_to_tee(GolfState *gs) {
     gs->swing.cursor_pos = gs->swing.sweetspot_center;
     gs->aim_planted = false;
     gs->shooting_mode = false;
+    gs->overview_shot_plant_timer = 0;
+    gs->has_pending_shot = false;
+    gs->swing_windup_ticks = 0;
+    gs->swing_windup_total = 0;
+    gs->post_impact_ticks = 0;
+    gs->post_shot_settle_ticks = 0;
+    gs->putt_reverse_cam = false;
     gs->strokes = 0;
     gs->score_rel_par = 0;
     gs->hole_completed = false;
@@ -2457,19 +2501,63 @@ void golf_adjust_aim(GolfState *gs, int delta_angle) {
 
 void golf_set_target_power_pct(GolfState *gs, int32_t pct) {
     if (!gs) return;
-    if (pct < 25) pct = 25;
-    if (pct > 105) pct = 105;
-    gs->target_power_pct = pct;
     const ClubData *club = golf_get_club_data(gs->current_club);
+    int32_t min_pct = (club && club->is_putter) ? 3 : 20;
+    int32_t max_pct = (club && club->is_putter) ? 140 : 125;
+    if (pct < min_pct) pct = min_pct;
+    if (pct > max_pct) pct = max_pct;
+    gs->target_power_pct = pct;
     int32_t p_bonus = 100;
 #if !defined(GBA_BUILD)
     p_bonus = 96 + gs->skill_power * 2;
 #endif
-    gs->aim_distance_yds = (club->nominal_yards * pct * p_bonus) / 10000;
+    /* Preserve exact sub-degree aim vector direction while scaling target distance */
+    fixed adx = gs->aim_target_x - gs->ball.x;
+    fixed ady = gs->aim_target_y - gs->ball.y;
+    fixed cur_d = fixed_sqrt(FMUL(adx, adx) + FMUL(ady, ady));
+    fixed new_tiles = FDIV(TO_FIXED(club->nominal_yards) * pct / 100, TO_FIXED(YARDS_PER_TILE));
+    if (!club->is_putter) new_tiles = (new_tiles * p_bonus) / 100;
+    if (new_tiles < (FIXED_ONE / 12)) new_tiles = FIXED_ONE / 12;
+    gs->aim_distance_yds = FROM_FIXED_ROUND(FMUL(new_tiles, TO_FIXED(YARDS_PER_TILE)));
     if (gs->aim_distance_yds < 1) gs->aim_distance_yds = 1;
-    fixed dist_tiles = FDIV(TO_FIXED(gs->aim_distance_yds), TO_FIXED(YARDS_PER_TILE));
-    gs->aim_target_x = gs->ball.x + FMUL(dist_tiles, fixed_cos(gs->aim_angle));
-    gs->aim_target_y = gs->ball.y + FMUL(dist_tiles, fixed_sin(gs->aim_angle));
+    if (cur_d > 512) {
+        gs->aim_target_x = gs->ball.x + FMUL(FDIV(adx, cur_d), new_tiles);
+        gs->aim_target_y = gs->ball.y + FMUL(FDIV(ady, cur_d), new_tiles);
+    } else {
+        gs->aim_target_x = gs->ball.x + FMUL(new_tiles, fixed_cos(gs->aim_angle));
+        gs->aim_target_y = gs->ball.y + FMUL(new_tiles, fixed_sin(gs->aim_angle));
+    }
+    gs->has_custom_aim = true;
+}
+
+void golf_nudge_aim_fine(GolfState *gs, int32_t dir, bool fine) {
+    if (!gs || dir == 0) return;
+    fixed dx = gs->aim_target_x - gs->ball.x;
+    fixed dy = gs->aim_target_y - gs->ball.y;
+    fixed d = fixed_sqrt(FMUL(dx, dx) + FMUL(dy, dy));
+    if (d < 1024) {
+        golf_adjust_aim(gs, dir * 2);
+        return;
+    }
+    /* Right-hand perpendicular vector in world space: (-dy/d, +dx/d) */
+    fixed rx = -FDIV(dy, d);
+    fixed ry =  FDIV(dx, d);
+    bool is_putt = (gs->current_club == CLUB_PT || gs->ball.current_surf == SURF_GREEN);
+    /* Sub-inch putting precision (~1.5 in fine / ~3 in normal) vs smooth angular step on full shots */
+    fixed step = is_putt ? (fine ? 380 : 780) : (d / (fine ? 48 : 24));
+    if (step < 320) step = 320;
+    fixed nx = dx + rx * (dir > 0 ? 1 : -1) * step / FIXED_ONE * FIXED_ONE;
+    fixed ny = dy + ry * (dir > 0 ? 1 : -1) * step / FIXED_ONE * FIXED_ONE;
+    nx = dx + FMUL(rx, step) * (dir > 0 ? 1 : -1);
+    ny = dy + FMUL(ry, step) * (dir > 0 ? 1 : -1);
+    /* Preserve exact aim distance d along rotated vector */
+    fixed nd = fixed_sqrt(FMUL(nx, nx) + FMUL(ny, ny));
+    if (nd > 512) {
+        gs->aim_target_x = gs->ball.x + FMUL(FDIV(nx, nd), d);
+        gs->aim_target_y = gs->ball.y + FMUL(FDIV(ny, nd), d);
+    }
+    gs->aim_angle = fixed_atan2(gs->aim_target_y - gs->ball.y, gs->aim_target_x - gs->ball.x);
+    gs->golfer.facing_angle = gs->aim_angle;
     gs->has_custom_aim = true;
 }
 
@@ -2478,27 +2566,78 @@ void golf_set_shot_spin(GolfState *gs, int32_t spin) {
     if (spin < -2) spin = -2;
     if (spin > 2) spin = 2;
     gs->shot_spin = spin;
-    gs->audio_event = AUDIO_EVT_UI_CLICK;
+}
+
+void golf_enter_overview_place_shot(GolfState *gs) {
+    if (!gs) return;
+    if (gs->golfer.state == GOLFER_STATE_WALKING || gs->golfer.state == GOLFER_STATE_JUMPING) {
+        golf_golfer_arrive_at_ball(gs);
+    }
+    gs->mode = MODE_PLAY;
+    gs->play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    gs->shooting_mode = true;
+    gs->aim_planted = false;
+    gs->overview_shot_plant_timer = 0;
+    gs->has_pending_shot = false;
+    gs->swing_windup_ticks = 0;
+    gs->swing.state = SWING_STATE_READY;
+    set_banner(gs, "PLACE YOUR SHOT: CLICK TARGET ON COURSE TO SWITCH TO 3D GOLFER VIEW", 180);
+}
+
+void golf_plant_overview_shot_and_enter_3d(GolfState *gs, fixed target_fx, fixed target_fy) {
+    if (!gs) return;
+    if (gs->golfer.state == GOLFER_STATE_WALKING || gs->golfer.state == GOLFER_STATE_JUMPING) {
+        golf_golfer_arrive_at_ball(gs);
+    }
+    gs->has_custom_club = false;
+    golf_set_aim_target(gs, target_fx, target_fy);
+    gs->mode = MODE_PLAY;
+    gs->play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    gs->shooting_mode = true;
+    gs->aim_planted = true;
+    gs->overview_shot_plant_timer = 15; /* Linger ~0.25s on planted flag, then switch cleanly to 3D behind golfer! */
+    gs->audio_event = AUDIO_EVT_BUILD_PLACE;
+    set_banner(gs, "SHOT TARGET LOCKED - SWITCHING TO 3D GOLFER VIEW...", 45);
 }
 
 void golf_enter_links_3d_play(GolfState *gs) {
     if (!gs) return;
+    if (gs->golfer.state == GOLFER_STATE_WALKING || gs->golfer.state == GOLFER_STATE_JUMPING) {
+        golf_golfer_arrive_at_ball(gs);
+    }
     gs->mode = MODE_PLAY;
     gs->play_cam_mode = PLAY_CAM_LINKS_3D;
     gs->shooting_mode = true;
     gs->aim_planted = true;
+    gs->overview_shot_plant_timer = 0;
+    gs->post_shot_settle_ticks = 0;
+    gs->putt_reverse_cam = false;
+    gs->golfer.x = gs->ball.x;
+    gs->golfer.y = gs->ball.y;
+    gs->golfer.current_z = gs->ball.ground_z;
+    gs->golfer.state = GOLFER_STATE_READY;
     gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
+    if (gs->ball.current_surf == SURF_GREEN && !gs->has_custom_club) {
+        gs->current_club = CLUB_PT;
+    }
     const ClubData *cd = golf_get_club_data(gs->current_club);
-    if (cd && cd->nominal_yards > 0 && gs->aim_distance_yds > 0) {
-        int32_t pct = (gs->aim_distance_yds * 100) / cd->nominal_yards;
-        if (pct < 25) pct = 25;
-        if (pct > 105) pct = 105;
+    fixed adx = gs->aim_target_x - gs->ball.x;
+    fixed ady = gs->aim_target_y - gs->ball.y;
+    fixed dist_t = fixed_sqrt(FMUL(adx, adx) + FMUL(ady, ady));
+    fixed exact_yds_fx = FMUL(dist_t, TO_FIXED(YARDS_PER_TILE));
+    if (cd && cd->nominal_yards > 0 && exact_yds_fx > 0) {
+        int32_t min_pct = cd->is_putter ? 3 : 20;
+        int32_t max_pct = cd->is_putter ? 140 : 125;
+        int32_t pct = FROM_FIXED_ROUND((exact_yds_fx * 100) / cd->nominal_yards);
+        if (pct < min_pct) pct = min_pct;
+        if (pct > max_pct) pct = max_pct;
         gs->target_power_pct = pct;
     } else {
         gs->target_power_pct = 100;
     }
-    gs->audio_event = AUDIO_EVT_UI_CLICK;
-    set_banner(gs, "3D PGA / LINKS VIEW - CLICK FAIRWAY TO AIM | SET POWER & SPIN", 90);
+    set_banner(gs, (gs->current_club == CLUB_PT || gs->ball.current_surf == SURF_GREEN)
+               ? "LINKS 3D PUTTING - READ GREEN BREAK, SET WEIGHT & STROKE!"
+               : "3D BEHIND GOLFER - FINE-TUNE AIM/POWER OR SWING! [TAB: OVERHEAD AIM]", 110);
 }
 
 void golf_exit_to_overview_place_tee(GolfState *gs) {
@@ -2540,9 +2679,12 @@ void golf_set_aim_target(GolfState *gs, fixed target_fx, fixed target_fy) {
     }
     const ClubData *cd_aim = golf_get_club_data(gs->current_club);
     if (cd_aim && cd_aim->nominal_yards > 0) {
-        int32_t pct = (gs->aim_distance_yds * 100) / cd_aim->nominal_yards;
-        if (pct < 25) pct = 25;
-        if (pct > 105) pct = 105;
+        int32_t min_pct = cd_aim->is_putter ? 3 : 20;
+        int32_t max_pct = cd_aim->is_putter ? 140 : 125;
+        fixed exact_yds_fx = FMUL(dist_tiles, TO_FIXED(YARDS_PER_TILE));
+        int32_t pct = FROM_FIXED_ROUND((exact_yds_fx * 100) / cd_aim->nominal_yards);
+        if (pct < min_pct) pct = min_pct;
+        if (pct > max_pct) pct = max_pct;
         gs->target_power_pct = pct;
     }
     gs->lie_quality_pct = golf_get_lie_quality_pct(gs->ball.current_surf);
@@ -2556,6 +2698,8 @@ static void launch_player_shot(GolfState *gs, fixed pwr, fixed acc) {
     gs->shot_origin_gx = gs->prev_ball_gx;
     gs->shot_origin_gy = gs->prev_ball_gy;
     gs->ball_trail_len = 0;
+    gs->post_impact_ticks = 0;
+    gs->post_shot_settle_ticks = 0;
 
     if (club->is_putter) {
         gs->audio_event = AUDIO_EVT_SWING_PUTTER;
@@ -2599,12 +2743,30 @@ static void launch_player_shot(GolfState *gs, fixed pwr, fixed acc) {
     gs->ball.spin_rate = TO_FIXED(gs->shot_spin);
 
     if (club->is_putter) {
-        fixed target_yds = (gs->aim_distance_yds > 0) ? gs->aim_distance_yds : 10;
-        if (target_yds > 25) target_yds = 25;
-        fixed roll_speed = FMUL(target_yds * 385, pwr);
-        if (roll_speed < 1200) roll_speed = 1200;
-        gs->ball.vx = FMUL(roll_speed, fixed_cos(final_angle));
-        gs->ball.vy = FMUL(roll_speed, fixed_sin(final_angle));
+        /* Exact sub-inch Links 2003 16.16 putting vector & geometric roll calibration! */
+        fixed adx = gs->aim_target_x - gs->ball.x;
+        fixed ady = gs->aim_target_y - gs->ball.y;
+        fixed aim_dist_fx = fixed_sqrt(FMUL(adx, adx) + FMUL(ady, ady));
+        if (aim_dist_fx < (FIXED_ONE / 16)) aim_dist_fx = FIXED_ONE / 16;
+        if (aim_dist_fx > TO_FIXED(5)) aim_dist_fx = TO_FIXED(5);
+
+        /* Calibrated to SURF_GREEN fric=63500 & STOP_SPEED_THRESHOLD=800 so pwr=1.0 rolls exact aim_dist_fx */
+        fixed base_v0 = FMUL(aim_dist_fx, 2105) + 825;
+        fixed roll_speed = FMUL(base_v0, pwr);
+        if (roll_speed < 920) roll_speed = 920;
+
+        fixed ux = FDIV(adx, aim_dist_fx);
+        fixed uy = FDIV(ady, aim_dist_fx);
+        if (angle_dev != 0) {
+            /* Subtle lateral deflection when missing putter sweetspot */
+            fixed lat = (angle_dev * 1150); /* ~1 deg per unit */
+            fixed nx = ux - FMUL(uy, lat);
+            fixed ny = uy + FMUL(ux, lat);
+            fixed nl = fixed_sqrt(FMUL(nx, nx) + FMUL(ny, ny));
+            if (nl > 1024) { ux = FDIV(nx, nl); uy = FDIV(ny, nl); }
+        }
+        gs->ball.vx = FMUL(roll_speed, ux);
+        gs->ball.vy = FMUL(roll_speed, uy);
         gs->ball.vz = 0;
         gs->ball.state = BALL_ROLLING;
     } else {
@@ -2644,7 +2806,21 @@ void golf_execute_shot(GolfState *gs) {
         return;
     }
     if (gs->golfer.state == GOLFER_STATE_DRINKING) return;
-    if (gs->ball.state != BALL_IDLE) return;
+    if (gs->ball.state != BALL_IDLE || gs->has_pending_shot) return;
+
+    bool in_3d = (gs->play_cam_mode == PLAY_CAM_LINKS_3D || gs->play_cam_mode == PLAY_CAM_SCOUT_3D);
+    if (in_3d) {
+        /* Play full stationary Links 2003 backswing -> downswing -> impact animation before ball leaves tee! */
+        gs->play_cam_mode = PLAY_CAM_LINKS_3D;
+        gs->golfer.state = GOLFER_STATE_SWINGING;
+        gs->swing.state = SWING_STATE_RESOLVED;
+        gs->has_pending_shot = true;
+        gs->pending_shot_pwr = FIXED_ONE;
+        gs->pending_shot_acc = 0;
+        gs->swing_windup_total = (gs->current_club == CLUB_PT) ? 18 : 26;
+        gs->swing_windup_ticks = gs->swing_windup_total;
+        return;
+    }
 
     gs->golfer.state = GOLFER_STATE_WATCHING;
     gs->swing.state = SWING_STATE_RESOLVED;
@@ -2701,14 +2877,12 @@ void golf_swing_click(GolfState *gs) {
             gs->swing.moving_up = false;
             break;
             
-        case SWING_STATE_ACCURACY:
+        case SWING_STATE_ACCURACY: {
             /* Press 2 (if auto-bounced at 100%) or Press 3: Lock accuracy & strike ball */
             gs->swing.locked_accuracy = gs->swing.cursor_pos - gs->swing.sweetspot_center;
             gs->swing.state = SWING_STATE_RESOLVED;
-            gs->golfer.state = GOLFER_STATE_WATCHING;
             gs->aim_planted = false;
 
-            launch_player_shot(gs, gs->swing.locked_power, gs->swing.locked_accuracy);
             if (FABS(gs->swing.locked_accuracy) <= gs->swing.sweetspot_width) {
                 set_banner(gs, "CRACK! SWEET SPOT! 'BE THE BALL!'", 90);
                 adjust_golfer_mood(gs, 6, (core_rand() % 2 == 0) ? "Be the ball!" : "Clean and shiny!");
@@ -2719,7 +2893,21 @@ void golf_swing_click(GolfState *gs) {
                 set_banner(gs, "SLICE / FADE!", 90);
                 adjust_golfer_mood(gs, -2, "Fore right!!");
             }
+
+            if (gs->play_cam_mode == PLAY_CAM_LINKS_3D || gs->play_cam_mode == PLAY_CAM_SCOUT_3D) {
+                gs->play_cam_mode = PLAY_CAM_LINKS_3D;
+                gs->golfer.state = GOLFER_STATE_SWINGING;
+                gs->has_pending_shot = true;
+                gs->pending_shot_pwr = gs->swing.locked_power;
+                gs->pending_shot_acc = gs->swing.locked_accuracy;
+                gs->swing_windup_total = (gs->current_club == CLUB_PT) ? 6 : 8;
+                gs->swing_windup_ticks = gs->swing_windup_total;
+            } else {
+                gs->golfer.state = GOLFER_STATE_WATCHING;
+                launch_player_shot(gs, gs->swing.locked_power, gs->swing.locked_accuracy);
+            }
             break;
+        }
             
         case SWING_STATE_RESOLVED:
             break;
@@ -3194,6 +3382,39 @@ void golf_tick(GolfState *gs) {
     if (gs->banner_timer > 0) gs->banner_timer--;
     if (gs->golfer_speech_timer > 0) gs->golfer_speech_timer--;
     if (gs->carl_speech_timer > 0) gs->carl_speech_timer--;
+
+    /* 0a. Overhead Shot-Placement Plant Linger -> Automatic Smooth Switch into 3D Behind-The-Golfer View */
+    if (gs->mode == MODE_PLAY && gs->overview_shot_plant_timer > 0) {
+        gs->overview_shot_plant_timer--;
+        if (gs->overview_shot_plant_timer == 0) {
+            golf_enter_links_3d_play(gs);
+        }
+    }
+
+    /* 0b. Stationary 3D Golfer Downswing-to-Impact Release */
+    if (gs->mode == MODE_PLAY && gs->has_pending_shot) {
+        if (gs->swing_windup_ticks > 0) {
+            gs->swing_windup_ticks--;
+        }
+        if (gs->swing_windup_ticks <= 0) {
+            gs->has_pending_shot = false;
+            gs->golfer.state = GOLFER_STATE_WATCHING;
+            launch_player_shot(gs, gs->pending_shot_pwr, gs->pending_shot_acc);
+        }
+    }
+
+    /* 0c. Continuous Post-Impact Flight/Roll Timer + 3D Flyover Landing Settle -> Snap Golfer to Ball */
+    if (gs->ball.state == BALL_IN_FLIGHT || gs->ball.state == BALL_BOUNCING || gs->ball.state == BALL_ROLLING) {
+        gs->post_impact_ticks++;
+    } else if (gs->mode == MODE_PLAY && gs->post_shot_settle_ticks > 0) {
+        gs->post_shot_settle_ticks--;
+        if (gs->post_shot_settle_ticks == 0 && gs->ball.state == BALL_IDLE && !gs->hole_completed) {
+            golf_golfer_arrive_at_ball(gs);
+            if (gs->play_cam_mode == PLAY_CAM_LINKS_3D || gs->play_cam_mode == PLAY_CAM_SCOUT_3D) {
+                golf_enter_links_3d_play(gs);
+            }
+        }
+    }
     
     /* Enforce locked terrain elevations during Play Mode so elevations never glitch or pop up mid-hole */
     if (gs->mode == MODE_PLAY && gs->elevation_locked) {
@@ -3470,12 +3691,24 @@ void golf_tick(GolfState *gs) {
         gs->ball.vx = FMUL(gs->ball.vx, fric);
         gs->ball.vy = FMUL(gs->ball.vy, fric);
         
-        /* Slope vector acceleration */
+        /* Slope vector acceleration (+ Links 2003 sub-tile green contour break on putting greens!) */
         if (bgx > 0 && bgx < GRID_W - 1 && bgy > 0 && bgy < GRID_H - 1) {
             int32_t de_x = gs->grid[bgx + 1][bgy].elevation - gs->grid[bgx - 1][bgy].elevation;
             int32_t de_y = gs->grid[bgx][bgy + 1].elevation - gs->grid[bgx][bgy - 1].elevation;
             gs->ball.vx -= de_x * SLOPE_ACCEL_FIXED;
             gs->ball.vy -= de_y * SLOPE_ACCEL_FIXED;
+            if (surf == SURF_GREEN) {
+                fixed eps = FIXED_ONE / 8;
+                fixed zx = golf_get_green_undulation_fixed(gs, gs->ball.x + eps, gs->ball.y) -
+                           golf_get_green_undulation_fixed(gs, gs->ball.x - eps, gs->ball.y);
+                fixed zy = golf_get_green_undulation_fixed(gs, gs->ball.x, gs->ball.y + eps) -
+                           golf_get_green_undulation_fixed(gs, gs->ball.x, gs->ball.y - eps);
+                fixed cur_spd = fixed_sqrt(FMUL(gs->ball.vx, gs->ball.vx) + FMUL(gs->ball.vy, gs->ball.vy));
+                /* Smooth stiction taper near stop threshold so dying putts settle cleanly without creeping backward */
+                int32_t stic = (cur_spd >= 1400) ? 256 : (int32_t)((cur_spd * 256) / 1400);
+                gs->ball.vx -= ((zx / 5200) * stic) >> 8;
+                gs->ball.vy -= ((zy / 5200) * stic) >> 8;
+            }
         }
         
         gs->ball.x += gs->ball.vx;
@@ -3616,20 +3849,26 @@ void golf_tick(GolfState *gs) {
             }
 #endif
             
-            /* Start golfer walking to ball */
-            fixed gdx = gs->ball.x - gs->golfer.x;
-            fixed gdy = gs->ball.y - gs->golfer.y;
-            fixed gdist = fixed_sqrt(FMUL(gdx, gdx) + FMUL(gdy, gdy));
-            if (gdist > TO_FIXED(1) / 2) {
-                gs->golfer.state = GOLFER_STATE_WALKING;
-                gs->golfer.target_x = gs->ball.x;
-                gs->golfer.target_y = gs->ball.y;
-                gs->golfer.facing_angle = fixed_atan2(gdy, gdx);
-                gs->golfer.walk_ticks = 0;
-                gs->golfer.step_timer = 0;
-                gs->caddy.state = CADDY_STATE_FOLLOWING;
+            /* In 3D Links View: linger camera on resting ball (~0.60s), then switch straight to golfer at ball!
+             * In 2D Isometric Overview: let golfer walk across the fairway as before. */
+            if (gs->play_cam_mode == PLAY_CAM_LINKS_3D || gs->play_cam_mode == PLAY_CAM_SCOUT_3D) {
+                gs->post_shot_settle_ticks = (gs->ball.current_surf == SURF_GREEN) ? 24 : 38;
+                gs->golfer.state = GOLFER_STATE_WATCHING;
             } else {
-                golf_golfer_arrive_at_ball(gs);
+                fixed gdx = gs->ball.x - gs->golfer.x;
+                fixed gdy = gs->ball.y - gs->golfer.y;
+                fixed gdist = fixed_sqrt(FMUL(gdx, gdx) + FMUL(gdy, gdy));
+                if (gdist > TO_FIXED(1) / 2) {
+                    gs->golfer.state = GOLFER_STATE_WALKING;
+                    gs->golfer.target_x = gs->ball.x;
+                    gs->golfer.target_y = gs->ball.y;
+                    gs->golfer.facing_angle = fixed_atan2(gdy, gdx);
+                    gs->golfer.walk_ticks = 0;
+                    gs->golfer.step_timer = 0;
+                    gs->caddy.state = CADDY_STATE_FOLLOWING;
+                } else {
+                    golf_golfer_arrive_at_ball(gs);
+                }
             }
             
             /* Aim toward pin / fairway */

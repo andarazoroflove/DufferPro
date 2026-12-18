@@ -75,6 +75,7 @@ void golf_audio_toggle_lounge_music(void);
 bool golf_audio_is_lounge_music_on(void);
 void golf_audio_set_theme(int theme);
 void golf_audio_set_festival_proximity(int proximity_percent);
+void golf_audio_set_3d_focus(bool in_3d_focus);
 
 /* Play one-shot SFX or Caddyshack voice-acted clip */
 void golf_audio_play_sfx(GolfSfxType sfx);

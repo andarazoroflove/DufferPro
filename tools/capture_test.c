@@ -406,23 +406,7 @@ int main(void) {
     printf("[ASSERT] 3D Links Fairway Click-to-Aim (consumed=%d, switched_ov=%d, aim_yds=%d): PASS\n",
            (int)clicked_fw, (int)switched_ov, gs.aim_distance_yds);
 
-    /* 8. Capture ALL 7 1920x1080 Verification Screenshots */
-    /* 8a. Splash (4 cards including SIMGOLF CAREER) */
-    gs.mode = MODE_SPLASH;
-    rc.tick_count = 45;
-    gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_splash.bmp");
-    printf("[1/7] Saved verify_v3_splash.bmp\n");
-
-    /* 8b. Setup (SimGolf Career / 1-Hole / 9-Hole selector) */
-    gs.mode = MODE_SETUP;
-    gs.setup_hole_count = 0; /* SimGolf Career selected */
-    rc.tick_count = 60;
-    gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_setup.bmp");
-    printf("[2/7] Saved verify_v3_setup.bmp\n");
-
-    /* 8c. SimGolf 9-Hole Resort Overview (Guests, Thought Bubbles, Cash Floats, 4-Pillar Tycoon HUD, Resort Village) */
+    /* 8. End-to-End Flow Test: Overview -> Place Shot -> 3D Golfer -> Stationary Swing -> Flyover -> Golfer at Ball! */
     golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 1234567u);
@@ -431,7 +415,9 @@ int main(void) {
     golf_set_mode(&gs, MODE_PLAY);
     gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
     gs.shooting_mode = false;
-    for (int t = 0; t < 420; ++t) golf_tick(&gs);
+    for (int t = 0; t < 360; ++t) golf_tick(&gs);
+
+    /* 8.1 Save Overview Start Screenshot */
     rc.zoom = 0.72f;
     rc.zoom_idx = 2;
     int focus_gx = (gs.clubhouse_gx + gs.tee_gx) / 2;
@@ -439,73 +425,183 @@ int main(void) {
     gpu_center_camera_on(&rc, focus_gx, focus_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
     rc.tick_count = 150;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_simgolf_overview.bmp");
-    printf("[3/7] Saved verify_v3_simgolf_overview.bmp (GuestsServed=%d, Funds=$%d)\n",
-           gs.guests_served, gs.club_funds);
+    SDL_SaveBMP(surf, "verify_v4_1_overview_start.bmp");
+    printf("[1/8] Saved verify_v4_1_overview_start.bmp (Funds=$%d)\n", gs.club_funds);
 
-    /* 8d. SimGolf 5-Tab Architect Build Dock (Tab 4: RESORT CLUB facilities & $cost tags) */
+    /* 8.2 Save 4x-Detailed SimGolf Architect Build Mode Screenshot */
     golf_set_mode(&gs, MODE_BUILD);
     golf_set_build_category(&gs, BUILD_CAT_RESORT);
     golf_set_tool(&gs, TOOL_RESORT_HOTEL);
     rc.mouse_gx = focus_gx + 2;
     rc.mouse_gy = focus_gy + 1;
     rc.mouse_valid = true;
-    rc.tick_count = 175;
+    rc.tick_count = 165;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_simgolf_build.bmp");
-    printf("[4/7] Saved verify_v3_simgolf_build.bmp\n");
+    SDL_SaveBMP(surf, "verify_v4_2_overview_build.bmp");
+    printf("[2/8] Saved verify_v4_2_overview_build.bmp\n");
 
-    /* 8e. Behind-The-Player 3D PGA 2K / Microsoft Links Tee View (Bushwood Hole 1) */
-    golf_enter_links_3d_play(&gs);
-    golf_set_target_power_pct(&gs, 95);
-    golf_set_shot_spin(&gs, 1);
+    /* 8.3 Click PLAY -> Enter Overhead Shot-Placement Mode + Hover Cursor Preview */
+    golf_enter_overview_place_shot(&gs);
+    if (gs.mode != MODE_PLAY || gs.play_cam_mode != PLAY_CAM_OVERVIEW_ISO || !gs.shooting_mode) {
+        printf("[FAIL] golf_enter_overview_place_shot state mismatch!\n");
+        return 1;
+    }
+    int mid_gx = (FROM_FIXED(gs.ball.x) * 3 + FROM_FIXED(gs.aim_target_x) * 2) / 5;
+    int mid_gy = (FROM_FIXED(gs.ball.y) * 3 + FROM_FIXED(gs.aim_target_y) * 2) / 5;
+    gpu_center_camera_on(&rc, mid_gx, mid_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
+    float aim_sx = 0, aim_sy = 0;
+    gpu_world_to_screen_fixed(&rc, gs.aim_target_x, gs.aim_target_y,
+                              golf_get_ground_z_fixed(&gs, gs.aim_target_x, gs.aim_target_y), &aim_sx, &aim_sy);
+    rc.mouse_sx = (int32_t)aim_sx;
+    rc.mouse_sy = (int32_t)aim_sy;
+    rc.mouse_valid = true;
+    rc.tick_count = 180;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v4_3_overview_place_shot.bmp");
+    printf("[3/8] Saved verify_v4_3_overview_place_shot.bmp\n");
+
+    /* 8.4 Plant Shot in Overview -> Tick 16 frames -> Verify Auto-Switch to 3D Behind-The-Golfer Address! */
+    fixed target_fx = gs.aim_target_x;
+    fixed target_fy = gs.aim_target_y;
+    golf_plant_overview_shot_and_enter_3d(&gs, target_fx, target_fy);
+    for (int t = 0; t < 16; ++t) golf_tick(&gs);
+    if (gs.play_cam_mode != PLAY_CAM_LINKS_3D || gs.ball.state != BALL_IDLE) {
+        printf("[FAIL] Overview shot plant did not transition to PLAY_CAM_LINKS_3D!\n");
+        return 1;
+    }
+    /* Select Driver so we inspect crisp full-length tee framing too */
+    golf_select_club(&gs, CLUB_7I);
+    golf_set_aim_target(&gs, target_fx, target_fy);
     rc.tick_count = 200;
     gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_links3d_tee.bmp");
-    printf("[5/7] Saved verify_v3_links3d_tee.bmp (Hole 1, %d yds, Par %d, Club=%s)\n",
-           gs.hole_yards, gs.par, golf_get_club_data(gs.current_club)->name);
+    SDL_SaveBMP(surf, "verify_v4_4_links3d_address.bmp");
+    printf("[4/8] Saved verify_v4_4_links3d_address.bmp (Club=%s, Power=%d%%)\n",
+           golf_get_club_data(gs.current_club)->name, gs.target_power_pct);
 
-    /* 8f. Behind-The-Player 3D Contoured Putting Green View (Slope-Break Bead Grid near Pin!) */
+    /* 8.5 Trigger Shot -> Capture Stationary Golfer at Coiled Top of Backswing -> Flyover Camera -> Settle -> Golfer at Ball! */
+    fixed tee_golfer_x = gs.golfer.x;
+    fixed tee_golfer_y = gs.golfer.y;
+    golf_execute_shot(&gs);
+    if (!gs.has_pending_shot) {
+        printf("[FAIL] golf_execute_shot in 3D did not start stationary swing windup!\n");
+        return 1;
+    }
+    for (int t = 0; t < 12; ++t) golf_tick(&gs); /* Mid-top of backswing! */
+    if (gs.golfer.x != tee_golfer_x || gs.golfer.y != tee_golfer_y || gs.ball.state != BALL_IDLE) {
+        printf("[FAIL] Golfer moved during pre-impact backswing!\n");
+        return 1;
+    }
+    rc.tick_count = 212;
+    gpu_render_frame(&rc, &gs);
+    SDL_SaveBMP(surf, "verify_v4_5_links3d_top_swing.bmp");
+    printf("[5/8] Saved verify_v4_5_links3d_top_swing.bmp (Stationary backswing verified!)\n");
+
+    /* Tick into aerial ball flight & capture 3D Flyover Camera following ball down fairway! */
+    bool captured_flyover = false;
+    int safety = 0;
+    while ((gs.has_pending_shot || gs.ball.state != BALL_IDLE || gs.post_shot_settle_ticks > 0) && safety < 900) {
+        golf_tick(&gs);
+        safety++;
+        if (gs.ball.state == BALL_IN_FLIGHT && gs.post_impact_ticks == 34 && !captured_flyover) {
+            /* Assert golfer is STILL back on the tee box while camera flies down the fairway with the ball! */
+            if (gs.golfer.x != tee_golfer_x || gs.golfer.y != tee_golfer_y) {
+                printf("[FAIL] Golfer drifted from tee during ball flight!\n");
+                return 1;
+            }
+            rc.tick_count = 246;
+            gpu_render_frame(&rc, &gs);
+            SDL_SaveBMP(surf, "verify_v4_6_links3d_flyover.bmp");
+            printf("[6/8] Saved verify_v4_6_links3d_flyover.bmp (3D Aerial Flyover at tick 34!)\n");
+            captured_flyover = true;
+        }
+    }
+    if (!captured_flyover) {
+        printf("[FAIL] Did not capture 3D aerial ball-flight flyover!\n");
+        return 1;
+    }
+    if (gs.golfer.x != gs.ball.x || gs.golfer.y != gs.ball.y || gs.golfer.state != GOLFER_STATE_READY ||
+        gs.play_cam_mode != PLAY_CAM_LINKS_3D) {
+        printf("[FAIL] View did not switch cleanly to golfer at the new ball position after settle! state=%d cam=%d\n",
+               (int)gs.golfer.state, (int)gs.play_cam_mode);
+        return 1;
+    }
+    /* Verify player can switch back to Overhead to place the next shot and return to 3D! */
+    golf_enter_overview_place_shot(&gs);
+    if (gs.play_cam_mode != PLAY_CAM_OVERVIEW_ISO || !gs.shooting_mode) {
+        printf("[FAIL] Could not switch back to Overhead Shot-Placement for 2nd shot!\n");
+        return 1;
+    }
+    golf_plant_overview_shot_and_enter_3d(&gs, TO_FIXED(gs.pin_gx) + FIXED_HALF, TO_FIXED(gs.pin_gy) + FIXED_HALF);
+    for (int t = 0; t < 16; ++t) golf_tick(&gs);
+    if (gs.play_cam_mode != PLAY_CAM_LINKS_3D) {
+        printf("[FAIL] Did not return to 3D Links View after placing 2nd shot in Overhead!\n");
+        return 1;
+    }
+    printf("[ASSERT] Full Shot Flow (Overview -> Place Shot -> 3D Swing -> Flyover -> Golfer at Ball -> Overhead 2nd Shot -> 3D): PASS\n");
+
+    /* 8.6 Links 2003 / PGA Tour 3D Contoured Putting View + Reverse Green Cam + Tap-In Cup Sink Assertion! */
     {
         int32_t pgx = gs.pin_gx;
         int32_t pgy = gs.pin_gy;
-        /* Place ball 1.2 tiles (~8 yds) back toward tee on the green */
         float dx = (float)(gs.tee_gx - pgx);
         float dy = (float)(gs.tee_gy - pgy);
         float len = SDL_sqrtf(dx * dx + dy * dy);
         if (len < 0.01f) { dx = 0.0f; dy = 1.0f; len = 1.0f; }
-        float bx = (float)pgx + 0.5f + (dx / len) * 1.35f;
-        float by = (float)pgy + 0.5f + (dy / len) * 1.35f;
+        /* 0.90 tiles = ~19 feet putt on the green */
+        float bx = (float)pgx + 0.5f + (dx / len) * 0.90f;
+        float by = (float)pgy + 0.5f + (dy / len) * 0.90f;
         gs.ball.x = (fixed)(bx * 65536.0f);
         gs.ball.y = (fixed)(by * 65536.0f);
         gs.ball.ground_z = golf_get_ground_z_fixed(&gs, gs.ball.x, gs.ball.y);
         gs.ball.z = gs.ball.ground_z;
         gs.ball.current_surf = SURF_GREEN;
         gs.ball.state = BALL_IDLE;
+        gs.post_shot_settle_ticks = 0;
+        gs.has_pending_shot = false;
+        gs.hole_completed = false;
         gs.golfer.x = gs.ball.x;
         gs.golfer.y = gs.ball.y;
         gs.golfer.current_z = gs.ball.ground_z;
         gs.golfer.state = GOLFER_STATE_READY;
         golf_select_club(&gs, CLUB_PT);
-        golf_set_aim_target(&gs, TO_FIXED(pgx) + FIXED_HALF, TO_FIXED(pgy) + FIXED_HALF);
-        golf_set_target_power_pct(&gs, 45);
-        gs.lie_quality_pct = 100;
-        rc.tick_count = 230;
+        /* Aim slightly past cup with fine lateral nudge to showcase curved break guide */
+        fixed pin_fx = TO_FIXED(pgx) + FIXED_HALF;
+        fixed pin_fy = TO_FIXED(pgy) + FIXED_HALF;
+        golf_set_aim_target(&gs, pin_fx, pin_fy);
+        golf_enter_links_3d_play(&gs);
+        golf_nudge_aim_fine(&gs, -2, false);
+        rc.tick_count = 300;
         gpu_render_frame(&rc, &gs);
-        SDL_SaveBMP(surf, "verify_v3_links3d_putting.bmp");
-        printf("[6/7] Saved verify_v3_links3d_putting.bmp (Putting Grid, %d yds to pin)\n",
-               golf_distance_to_pin_yards(&gs));
-    }
+        SDL_SaveBMP(surf, "verify_v4_7_links3d_putting.bmp");
+        printf("[7/8] Saved verify_v4_7_links3d_putting.bmp (Links 2003 Putting Break Mesh & Curved Guide)\n");
 
-    /* 8g. Behind-The-Player 3D View on Valkenvania (Nocturnal Haunted Sky, Mountains & Gothic Trees) */
-    golf_init(&gs);
-    golf_set_theme(&gs, THEME_VALKENVANIA);
-    golf_generate_9hole_course(&gs, 999321u);
-    golf_enter_links_3d_play(&gs);
-    rc.tick_count = 260;
-    gpu_render_frame(&rc, &gs);
-    SDL_SaveBMP(surf, "verify_v3_links3d_valkenvania.bmp");
-    printf("[7/7] Saved verify_v3_links3d_valkenvania.bmp\n");
+        /* Reverse Green-Reading Camera behind cup looking back at ball & golfer! */
+        gs.putt_reverse_cam = true;
+        rc.tick_count = 315;
+        gpu_render_frame(&rc, &gs);
+        SDL_SaveBMP(surf, "verify_v4_8_links3d_putt_reverse.bmp");
+        printf("[8/8] Saved verify_v4_8_links3d_putt_reverse.bmp (Links 2003 Reverse Cup Camera)\n");
+
+        /* Verify calibrated short 5-ft putt rolls smoothly into the cup! */
+        gs.putt_reverse_cam = false;
+        float tap_bx = (float)pgx + 0.5f + (dx / len) * 0.24f;
+        float tap_by = (float)pgy + 0.5f + (dy / len) * 0.24f;
+        gs.ball.x = (fixed)(tap_bx * 65536.0f);
+        gs.ball.y = (fixed)(tap_by * 65536.0f);
+        gs.golfer.x = gs.ball.x;
+        gs.golfer.y = gs.ball.y;
+        /* Aim 1.5 ft past cup center so putt drops firmly in the heart */
+        float firm_tx = (float)pgx + 0.5f - (dx / len) * 0.08f;
+        float firm_ty = (float)pgy + 0.5f - (dy / len) * 0.08f;
+        golf_set_aim_target(&gs, (fixed)(firm_tx * 65536.0f), (fixed)(firm_ty * 65536.0f));
+        golf_execute_shot(&gs);
+        for (int t = 0; t < 180 && !gs.hole_completed; ++t) golf_tick(&gs);
+        if (!gs.hole_completed || gs.ball.state != BALL_HOLED) {
+            printf("[FAIL] Calibrated 5-ft Links putt did not drop in cup! state=%d\n", (int)gs.ball.state);
+            return 1;
+        }
+        printf("[ASSERT] Links 2003 Sub-Inch Putting Calibration & Cup Capture: PASS\n");
+    }
 
     gpu_render_shutdown(&rc);
     links3d_shutdown();

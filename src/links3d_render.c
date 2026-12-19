@@ -1776,6 +1776,7 @@ static int collect_course_billboards_3d(const GpuRenderContext *rc, const GolfSt
     }
 
     for (int i = 0; i < MAX_RIVALS && bb_cnt < MAX_BB_3D; ++i) {
+        if (!gs->rivals[i].name[0] || !gs->rivals[i].on_course) continue;
         float wx = (float)gs->rivals[i].x / (float)FIXED_ONE;
         float wy = (float)gs->rivals[i].y / (float)FIXED_ONE;
         float ddx = wx - p_bx, ddy = wy - p_by;
@@ -1796,6 +1797,7 @@ static int collect_course_billboards_3d(const GpuRenderContext *rc, const GolfSt
 
     if (gs->theme == THEME_LA_PLAYA && gs->has_festival) {
         for (int i = 0; i < MAX_FESTIVAL_GOERS && bb_cnt < MAX_BB_3D; ++i) {
+            if (!gs->festival_goers[i].active) continue;
             float wx = (float)gs->festival_goers[i].x / (float)FIXED_ONE;
             float wy = (float)gs->festival_goers[i].y / (float)FIXED_ONE;
             float sx, sy, rz;

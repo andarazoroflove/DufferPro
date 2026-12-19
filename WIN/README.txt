@@ -1,4 +1,4 @@
-DUFFER PRO 4.5 (v0.95-noonan) - Portable Windows Edition
+DUFFER PRO 4.6 (v0.96-noonan) - Portable Windows Edition
 =========================================================
 
 Run duffer_pro.exe from anywhere in this folder.

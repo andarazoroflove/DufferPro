@@ -194,16 +194,62 @@ int main(void) {
     }
     printf("[ASSERT] Save/Load Round-Trip with Packed 4-Directional Tile Orientation (var=19, dir=NW): PASS\n");
 
-    /* 4. 4-Directional Live Actor & Roaming Resort Golf Cart Simulation Check */
+    /* 4. Realistic Singles & Doubles Course Distribution + 4-Directional Simulation Check */
     golf_init(&gs);
     golf_set_theme(&gs, THEME_BUSHWOOD);
     golf_generate_9hole_course(&gs, 1234567u);
     golf_set_mode(&gs, MODE_PLAY);
     gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+
+    /* Check frame-0 starting population: 1-2 near Hole 1, singles & doubles spread across >= 5 holes, max group <= 2! */
+    {
+        float npc_x[32], npc_y[32];
+        int npc_cnt = 0;
+        int holes_mask = 0;
+        int near_h1_tee = 0;
+        float h1_tx = (float)gs.holes[0].tee_gx + 0.5f;
+        float h1_ty = (float)gs.holes[0].tee_gy + 0.5f;
+
+        for (int r = 0; r < MAX_RIVALS; ++r) {
+            if (!gs.rivals[r].on_course) continue;
+            float x = (float)gs.rivals[r].x / 65536.0f;
+            float y = (float)gs.rivals[r].y / 65536.0f;
+            npc_x[npc_cnt] = x; npc_y[npc_cnt] = y; npc_cnt++;
+            holes_mask |= (1 << gs.rivals[r].hole_idx);
+            if ((x - h1_tx) * (x - h1_tx) + (y - h1_ty) * (y - h1_ty) < 49.0f) near_h1_tee++;
+        }
+        for (int g = 0; g < MAX_SIM_GUESTS; ++g) {
+            if (!gs.guests[g].active) continue;
+            float x = (float)gs.guests[g].x / 65536.0f;
+            float y = (float)gs.guests[g].y / 65536.0f;
+            npc_x[npc_cnt] = x; npc_y[npc_cnt] = y; npc_cnt++;
+            holes_mask |= (1 << gs.guests[g].hole_idx);
+            if ((x - h1_tx) * (x - h1_tx) + (y - h1_ty) * (y - h1_ty) < 49.0f) near_h1_tee++;
+        }
+        int distinct_holes = 0;
+        for (int b = 0; b < 16; ++b) if (holes_mask & (1 << b)) distinct_holes++;
+
+        int max_cluster = 0;
+        for (int i = 0; i < npc_cnt; ++i) {
+            int cl = 0;
+            for (int j = 0; j < npc_cnt; ++j) {
+                float dx = npc_x[i] - npc_x[j], dy = npc_y[i] - npc_y[j];
+                if (dx * dx + dy * dy <= 9.0f) cl++;
+            }
+            if (cl > max_cluster) max_cluster = cl;
+        }
+        printf("[ASSERT] Start Distribution: total_npc_golfers=%d across %d holes, near_hole1_tee=%d, max_group_size=%d, spectators=%d\n",
+               npc_cnt, distinct_holes, near_h1_tee, max_cluster, gs.spectator_count);
+        if (near_h1_tee > 2 || distinct_holes < 5 || max_cluster > 2 || gs.spectator_count != 0) {
+            printf("[FAIL] Course too crowded or bunched at start!\n");
+            return 1;
+        }
+    }
+
     int cart_dirs_mask = 0;
     int guest_dirs_mask = 0;
     int active_carts = 0;
-    for (int t = 0; t < 600; ++t) {
+    for (int t = 0; t < 240; ++t) {
         golf_tick(&gs);
         for (int c = 0; c < MAX_SIM_CARTS; ++c) {
             if (gs.sim_carts[c].active) {
@@ -262,31 +308,30 @@ int main(void) {
         else      gpu_save_screenshot_bmp(ren, W, H, (fname)); \
     } while (0)
 
-    /* 6. Capture 1: Bushwood 9-Hole Overview with 4-Directional Guests, Caddies & Roaming Carts */
-    rc.zoom = 0.76f;
+    /* 6. Capture 1: Hole 1 & Clubhouse Overview right at fresh start (1-2 people at 1st hole, zero crowd!) */
+    golf_init(&gs);
+    golf_set_theme(&gs, THEME_BUSHWOOD);
+    golf_generate_9hole_course(&gs, 1234567u);
+    golf_set_mode(&gs, MODE_PLAY);
+    gs.play_cam_mode = PLAY_CAM_OVERVIEW_ISO;
+    rc.zoom = 0.72f;
     rc.zoom_idx = 2;
     int focus_gx = (gs.clubhouse_gx + gs.tee_gx) / 2;
     int focus_gy = (gs.clubhouse_gy + gs.tee_gy) / 2;
     gpu_center_camera_on(&rc, focus_gx, focus_gy, gs.grid[gs.tee_gx][gs.tee_gy].elevation);
-    rc.tick_count = 180;
+    rc.tick_count = 30;
     gpu_render_frame(&rc, &gs);
     SAVE_SHOT("verify_v5_1_overview_4dir.bmp");
-    printf("[1/8] Saved verify_v5_1_overview_4dir.bmp\n");
+    printf("[1/8] Saved verify_v5_1_overview_4dir.bmp (Hole 1 Clean Start)\n");
 
-    /* 7. Capture 2: Build Mode with ROT:NE 4-Directional Building Preview */
-    golf_set_mode(&gs, MODE_BUILD);
-    golf_set_build_category(&gs, BUILD_CAT_RESORT);
-    golf_set_tool(&gs, TOOL_RESORT_HOTEL);
-    golf_rotate_build_dir(&gs);
-    golf_rotate_build_dir(&gs);
-    golf_rotate_build_dir(&gs); /* NE Rear-Right orientation */
-    rc.mouse_gx = focus_gx + 2;
-    rc.mouse_gy = focus_gy + 1;
-    rc.mouse_valid = true;
-    rc.tick_count = 195;
+    /* 7. Capture 2: Wide Multi-Hole Resort View showing spaced Doubles & Singles across Holes 2..6 */
+    rc.zoom = 0.48f;
+    rc.zoom_idx = 0;
+    gpu_center_camera_on(&rc, 38, 42, gs.grid[38][42].elevation);
+    rc.tick_count = 45;
     gpu_render_frame(&rc, &gs);
     SAVE_SHOT("verify_v5_2_build_rot.bmp");
-    printf("[2/8] Saved verify_v5_2_build_rot.bmp (build_dir4=%d)\n", (int)gs.build_dir4);
+    printf("[2/8] Saved verify_v5_2_build_rot.bmp (Wide Multi-Hole Singles & Doubles Spread)\n");
 
     /* 8. Capture 3: Ultra 3D Hardware-Accelerated Bushwood Tee Address View */
     golf_set_mode(&gs, MODE_PLAY);

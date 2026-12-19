@@ -12,9 +12,9 @@
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.95-noonan"
-#define DUFFER_VERSION_NAME "0.95-noonan"
-#define DUFFER_SEMVER       "0.9.5"
+#define DUFFER_VERSION      "0.96-noonan"
+#define DUFFER_VERSION_NAME "0.96-noonan"
+#define DUFFER_SEMVER       "0.9.6"
 
 /* Canonical 4-Directional Sprite Views (Equal 4 views for EVERY sprite in Overview & 3D Ultra!) */
 typedef enum {
@@ -566,6 +566,7 @@ typedef enum {
 } ShackKidState;
 
 typedef struct {
+    bool active;
     fixed x, y, current_z;
     fixed target_x, target_y;
     uint32_t shirt_color;
@@ -582,6 +583,7 @@ typedef struct {
 /* Expanded Burning Man Festival-Goers wandering across La Playa */
 #define MAX_FESTIVAL_GOERS 16
 typedef struct {
+    bool active;
     fixed x, y, current_z;
     fixed target_x, target_y;
     uint32_t shirt_color;
@@ -610,6 +612,9 @@ typedef enum {
 
 typedef struct {
     char name[20];
+    bool on_course;
+    int32_t hole_idx;
+    fixed partner_ox, partner_oy;
     uint32_t shirt_color;
     uint32_t hat_color;
     int32_t skill;          /* 1..10 */
@@ -736,6 +741,7 @@ typedef struct {
     int32_t hole_strokes;
     fixed x, y, current_z;
     fixed target_x, target_y;
+    fixed partner_ox, partner_oy;
     int32_t energy;         /* 0..100 (restored by benches) */
     int32_t thirst;         /* 0..100 (satisfied by snack bar / bev cart / cabana) */
     int32_t happiness;      /* 0..100 */

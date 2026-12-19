@@ -943,6 +943,8 @@ static void init_rivals(GolfState *gs) {
 
     int32_t gw = active_gw(gs);
     int32_t gh = active_gh(gs);
+    bool multi = (gs->hole_count > 1);
+
     for (int i = 0; i < MAX_RIVALS; ++i) {
         RivalGolfer *rv = &gs->rivals[i];
         memset(rv, 0, sizeof(*rv));
@@ -950,20 +952,76 @@ static void init_rivals(GolfState *gs) {
         rv->shirt_color = shirts[i];
         rv->hat_color = hats[i];
         rv->skill = skills[i];
-        rv->state = RIVAL_STATE_WAITING;
-        rv->x = TO_FIXED(gs->tee_gx - 1 + (i % 3)) + FIXED_HALF;
-        rv->y = TO_FIXED(gs->tee_gy + 1 + (i / 3)) + FIXED_HALF;
-        if (FROM_FIXED(rv->x) < 1) rv->x = TO_FIXED(2);
-        if (FROM_FIXED(rv->x) >= gw - 1) rv->x = TO_FIXED(gw - 3);
-        if (FROM_FIXED(rv->y) >= gh - 1) rv->y = TO_FIXED(gh - 3);
+        rv->mood = 68 + (i % 3) * 6;
+
+        /* Group into realistic Doubles (twosomes: 0+1, 2+3) and a Single (4)
+         * spread out across the course — NEVER bunched at the 1st Tee! */
+        fixed pox = 0, poy = 0;
+        if (i == 0 || i == 2) { pox = -46000; poy =  26000; } /* ~0.70 tiles left-side partner */
+        if (i == 1 || i == 3) { pox =  46000; poy = -26000; } /* ~0.70 tiles right-side partner */
+        rv->partner_ox = pox;
+        rv->partner_oy = poy;
+
+        fixed start_x, start_y, pin_fx, pin_fy;
+        if (multi) {
+            /* 9-Hole Resort:
+             * - Double #1 (Ty & Smails)   out on Hole 3 mid-fairway
+             * - Double #2 (Al & Beeper)   out on Hole 6 early fairway
+             * - Single #1 (Lacey)         out on Hole 8 mid-fairway */
+            int h_assign = (i < 2) ? 2 : ((i < 4) ? 5 : 7);
+            if (h_assign >= gs->hole_count) h_assign = gs->hole_count - 1;
+            rv->on_course = true;
+            rv->hole_idx = h_assign;
+            const HoleInfo *hi = &gs->holes[h_assign];
+            if (i >= 2 && i < 4) {
+                start_x = TO_FIXED((hi->tee_gx * 2 + hi->dogleg_gx) / 3) + FIXED_HALF + pox;
+                start_y = TO_FIXED((hi->tee_gy * 2 + hi->dogleg_gy) / 3) + FIXED_HALF + poy;
+                rv->strokes = 1;
+            } else {
+                start_x = TO_FIXED(hi->dogleg_gx) + FIXED_HALF + pox;
+                start_y = TO_FIXED(hi->dogleg_gy) + FIXED_HALF + poy;
+                rv->strokes = 1;
+            }
+            pin_fx = TO_FIXED(hi->pin_gx) + FIXED_HALF;
+            pin_fy = TO_FIXED(hi->pin_gy) + FIXED_HALF;
+        } else {
+            /* 1-Hole Course:
+             * - Keep 1st Tee clean (just Danny & his Caddy)!
+             * - Double #1 (0 & 1) up near the distant green approach (~76% down hole)
+             * - Single #1 (4) solo at mid-fairway (~46% down hole)
+             * - Slots 2 & 3 stay off-course (names kept on scoreboard only) */
+            rv->hole_idx = 0;
+            if (i == 2 || i == 3) {
+                rv->on_course = false;
+                continue;
+            }
+            rv->on_course = true;
+            int pct = (i < 2) ? 76 : 46;
+            int bx = gs->tee_gx + ((gs->pin_gx - gs->tee_gx) * pct) / 100;
+            int by = gs->tee_gy + ((gs->pin_gy - gs->tee_gy) * pct) / 100;
+            start_x = TO_FIXED(bx) + FIXED_HALF + pox;
+            start_y = TO_FIXED(by) + FIXED_HALF + poy;
+            rv->strokes = (i < 2) ? 2 : 1;
+            pin_fx = TO_FIXED(gs->pin_gx) + FIXED_HALF;
+            pin_fy = TO_FIXED(gs->pin_gy) + FIXED_HALF;
+        }
+
+        if (start_x < TO_FIXED(2)) start_x = TO_FIXED(2);
+        if (start_x > TO_FIXED(gw - 2)) start_x = TO_FIXED(gw - 2);
+        if (start_y < TO_FIXED(2)) start_y = TO_FIXED(2);
+        if (start_y > TO_FIXED(gh - 2)) start_y = TO_FIXED(gh - 2);
+
+        rv->x = start_x;
+        rv->y = start_y;
         rv->current_z = golf_get_ground_z_fixed(gs, rv->x, rv->y);
         rv->ball_x = rv->x;
         rv->ball_y = rv->y;
         rv->ball_ground_z = rv->current_z;
         rv->ball_z = rv->ball_ground_z;
-        rv->facing_angle = 192;
-        rv->mood = 68 + (i % 3) * 6;
-        rv->wait_timer = 110 + i * 240;
+        rv->facing_angle = fixed_atan2(pin_fy - rv->y, pin_fx - rv->x);
+        rv->state = RIVAL_STATE_AIMING;
+        /* Partners in a double take turns smoothly (~0.8s apart), singles on their own rhythm */
+        rv->wait_timer = 55 + ((i & 1) ? 48 : 0) + (i / 2) * 75;
     }
 }
 
@@ -976,13 +1034,13 @@ static void init_caddy_shack_crew(GolfState *gs) {
     };
     gs->gumball_knocked = false;
     gs->gumball_knock_timer = 0;
-    gs->shack_fight_cooldown = 1800 + (int32_t)(core_rand() % 1800); /* 30..60s spaced background fights */
+    gs->shack_fight_cooldown = 2200 + (int32_t)(core_rand() % 1800); /* 36..66s spaced background fights */
     gs->shack_quote_idx = 0;
     gs->shack_quote_timer = 0;
     gs->shack_quote_text[0] = '\0';
 
+    memset(gs->shack_kids, 0, sizeof(gs->shack_kids));
     if (!gs->has_caddy_shack) {
-        memset(gs->shack_kids, 0, sizeof(gs->shack_kids));
         return;
     }
 
@@ -991,10 +1049,12 @@ static void init_caddy_shack_crew(GolfState *gs) {
     int32_t cx = gs->caddy_shack_gx;
     int32_t cy = gs->caddy_shack_gy;
     fixed z_home = golf_get_ground_z_fixed(gs, TO_FIXED(cx) + FIXED_HALF, TO_FIXED(cy) + FIXED_HALF);
-    for (int i = 0; i < MAX_SHACK_KIDS; ++i) {
+    /* Only 2 off-duty caddies hanging out by the off-course Caddy Shack (never a 5-person mob!) */
+    for (int i = 0; i < 2; ++i) {
         ShackKidEntity *k = &gs->shack_kids[i];
-        int ox = (i % 3) - 1;
-        int oy = (i / 3) + 1;
+        k->active = true;
+        int ox = (i == 0) ? -1 : 1;
+        int oy = 1;
         int kx = cx + ox;
         int ky = cy + oy;
         if (kx < 1) kx = 1;
@@ -1006,19 +1066,17 @@ static void init_caddy_shack_crew(GolfState *gs) {
             kx = cx;
             ky = cy;
         }
-        k->x = TO_FIXED(kx) + FIXED_HALF + (int32_t)(core_rand() % 10000) - 5000;
-        k->y = TO_FIXED(ky) + FIXED_HALF + (int32_t)(core_rand() % 10000) - 5000;
+        k->x = TO_FIXED(kx) + FIXED_HALF;
+        k->y = TO_FIXED(ky) + FIXED_HALF;
         k->target_x = k->x;
         k->target_y = k->y;
         k->current_z = z_home;
         k->shirt_color = shirt_cols[i];
         k->hat_color = hat_cols[i];
         k->state = SHACK_KID_IDLE;
-        k->timer = 30 + (int32_t)(core_rand() % 90);
+        k->timer = 45 + (int32_t)(core_rand() % 90);
         k->anim_frame = i;
         k->partner_idx = -1;
-        k->speech_timer = 0;
-        k->speech_text[0] = '\0';
     }
 }
 
@@ -1040,16 +1098,17 @@ static void init_festival_goers(GolfState *gs) {
     int32_t gh = active_gh(gs);
     int32_t fx_base = gs->has_festival ? gs->festival_gx : (gw / 2 + 6);
     int32_t fy_base = gs->has_festival ? gs->festival_gy : (gh / 2 - 4);
-    for (int i = 0; i < MAX_FESTIVAL_GOERS; ++i) {
+    /* Just 5 spaced festival-goers (two doubles + a single) strictly at the Burning Man camp */
+    static const int8_t camp_offs[5][2] = {
+        { -3, -1 }, { -2,  0 },   /* Pair 1 by left tent */
+        {  2, -1 }, {  3,  0 },   /* Pair 2 by right tent */
+        {  0,  3 }                /* Solo dancer near effigy */
+    };
+    for (int i = 0; i < 5; ++i) {
         FestivalGoerEntity *f = &gs->festival_goers[i];
-        int32_t tx, ty;
-        if (i < 9) {
-            tx = fx_base + ((int32_t)(core_rand() % 11) - 5);
-            ty = fy_base + ((int32_t)(core_rand() % 11) - 5);
-        } else {
-            tx = 3 + (int32_t)(core_rand() % (gw - 6));
-            ty = 4 + (int32_t)(core_rand() % (gh - 8));
-        }
+        f->active = true;
+        int32_t tx = fx_base + camp_offs[i][0];
+        int32_t ty = fy_base + camp_offs[i][1];
         if (tx < 1) tx = 1; if (tx >= gw - 1) tx = gw - 2;
         if (ty < 1) ty = 1; if (ty >= gh - 1) ty = gh - 2;
         f->x = TO_FIXED(tx) + FIXED_HALF;
@@ -1061,10 +1120,8 @@ static void init_festival_goers(GolfState *gs) {
         f->hat_color = raver_shirts[(i + 3) % 8];
         f->glow_color = raver_glows[i % 6];
         f->anim_frame = i * 5;
-        f->dancing = (i < 6);
-        f->wait_timer = (int32_t)(core_rand() % 80);
-        f->speech_timer = 0;
-        f->speech_text[0] = '\0';
+        f->dancing = (i < 4);
+        f->wait_timer = 40 + (int32_t)(core_rand() % 90);
     }
 }
 
@@ -1410,62 +1467,8 @@ void golf_place_default_routing(GolfState *gs) {
         gs->grid[gs->tee_gx - 3][gs->tee_gy + 1].feature = FEAT_CART;
     }
     
-    /* 8. Setup Spectators */
+    /* 8. Keep tee boxes & greens clean and uncluttered (zero static spectator mobs!) */
     gs->spectator_count = 0;
-    
-    /* Clubhouse patio spectators */
-    if (gs->has_clubhouse) {
-        int sx = gs->clubhouse_gx + 2;
-        int sy = gs->clubhouse_gy + 3;
-        for (int i = 0; i < 4; ++i) {
-            if (gs->spectator_count < MAX_SPECTATORS) {
-                SpectatorEntity *sp = &gs->spectators[gs->spectator_count++];
-                sp->gx = sx + (i % 2);
-                sp->gy = sy + (i / 2);
-                sp->current_z = golf_get_ground_z_fixed(gs, TO_FIXED(sp->gx) + FIXED_HALF, TO_FIXED(sp->gy) + FIXED_HALF);
-                sp->state = SPEC_STATE_IDLE;
-                sp->shirt_color_idx = (uint8_t)(i % 5);
-                sp->facing_angle = 192; /* facing North towards course */
-                sp->anim_frame = i % 2;
-                sp->timer = i * 15;
-                sp->active = true;
-            }
-        }
-    }
-    
-    /* Tee box spectators */
-    for (int i = 0; i < 3; ++i) {
-        if (gs->spectator_count < MAX_SPECTATORS) {
-            SpectatorEntity *sp = &gs->spectators[gs->spectator_count++];
-            sp->gx = gs->tee_gx + 3;
-            sp->gy = gs->tee_gy - 1 + i;
-            sp->current_z = golf_get_ground_z_fixed(gs, TO_FIXED(sp->gx) + FIXED_HALF, TO_FIXED(sp->gy) + FIXED_HALF);
-            sp->state = SPEC_STATE_IDLE;
-            sp->shirt_color_idx = (uint8_t)((i + 2) % 5);
-            sp->facing_angle = 192;
-            sp->anim_frame = 0;
-            sp->timer = i * 20;
-            sp->active = true;
-        }
-    }
-    
-    /* Green-side gallery spectators */
-    for (int i = 0; i < 4; ++i) {
-        if (gs->spectator_count < MAX_SPECTATORS) {
-            SpectatorEntity *sp = &gs->spectators[gs->spectator_count++];
-            sp->gx = gs->pin_gx - 4;
-            sp->gy = gs->pin_gy - 2 + i * 2;
-            if (sp->gx >= 0 && sp->gy >= 0 && sp->gy < GRID_H) {
-                sp->current_z = golf_get_ground_z_fixed(gs, TO_FIXED(sp->gx) + FIXED_HALF, TO_FIXED(sp->gy) + FIXED_HALF);
-                sp->state = SPEC_STATE_IDLE;
-                sp->shirt_color_idx = (uint8_t)((i + 1) % 5);
-                sp->facing_angle = 0; /* facing East towards green */
-                sp->anim_frame = 0;
-                sp->timer = i * 10;
-                sp->active = true;
-            }
-        }
-    }
     
     /* 9. Setup Beverage Cart Girl */
     gs->bev_cart.active = true;
@@ -3250,22 +3253,54 @@ static void update_rivals(GolfState *gs) {
     if (gs->mode != MODE_PLAY || gs->sim_speed <= 0 || !gs->has_pin || !gs->has_tee) return;
 
     int32_t steps = (gs->sim_speed >= 2) ? 2 : 1;
-    fixed pin_x = TO_FIXED(gs->pin_gx) + FIXED_HALF;
-    fixed pin_y = TO_FIXED(gs->pin_gy) + FIXED_HALF;
+    bool multi = (gs->hole_count > 1);
 
     for (int step = 0; step < steps; ++step) {
         for (int i = 0; i < MAX_RIVALS; ++i) {
             RivalGolfer *rv = &gs->rivals[i];
+            if (!rv->on_course) continue;
             if (rv->speech_timer > 0) rv->speech_timer--;
+
+            int h_cur = (multi && rv->hole_idx >= 0 && rv->hole_idx < gs->hole_count && gs->holes[rv->hole_idx].active)
+                        ? rv->hole_idx : 0;
+            int32_t h_tx = multi ? gs->holes[h_cur].tee_gx : gs->tee_gx;
+            int32_t h_ty = multi ? gs->holes[h_cur].tee_gy : gs->tee_gy;
+            int32_t h_px = multi ? gs->holes[h_cur].pin_gx : gs->pin_gx;
+            int32_t h_py = multi ? gs->holes[h_cur].pin_gy : gs->pin_gy;
+            int32_t h_par = multi ? gs->holes[h_cur].par : gs->par;
+            fixed pin_x = TO_FIXED(h_px) + FIXED_HALF;
+            fixed pin_y = TO_FIXED(h_py) + FIXED_HALF;
 
             switch (rv->state) {
                 case RIVAL_STATE_WAITING:
                     if (rv->wait_timer > 0) {
                         rv->wait_timer--;
                     } else {
-                        rv->strokes = 0;
-                        rv->ball_x = TO_FIXED(gs->tee_gx) + FIXED_HALF + (fixed)((i - 2) * 8000);
-                        rv->ball_y = TO_FIXED(gs->tee_gy) + FIXED_HALF;
+                        if (multi) {
+                            /* Advance doubles (0+1, 2+3) and single (4) to next open hole, keeping 1st Tee clear! */
+                            int next_h;
+                            if ((i == 1 || i == 3) && gs->rivals[i - 1].on_course) {
+                                next_h = gs->rivals[i - 1].hole_idx;
+                            } else {
+                                next_h = (h_cur + 1) % gs->hole_count;
+                                if (next_h == gs->current_hole && gs->hole_count > 2) {
+                                    next_h = (next_h + 1) % gs->hole_count;
+                                }
+                            }
+                            rv->hole_idx = next_h;
+                            h_tx = gs->holes[next_h].tee_gx;
+                            h_ty = gs->holes[next_h].tee_gy;
+                            rv->strokes = 0;
+                            rv->ball_x = TO_FIXED(h_tx) + FIXED_HALF + rv->partner_ox;
+                            rv->ball_y = TO_FIXED(h_ty) + FIXED_HALF + rv->partner_oy;
+                        } else {
+                            /* 1-Hole: start partway down the fairway (~38% to pin) so 1st Tee never gets crowded! */
+                            int bx = h_tx + ((h_px - h_tx) * 38) / 100;
+                            int by = h_ty + ((h_py - h_ty) * 38) / 100;
+                            rv->strokes = 1;
+                            rv->ball_x = TO_FIXED(bx) + FIXED_HALF + rv->partner_ox;
+                            rv->ball_y = TO_FIXED(by) + FIXED_HALF + rv->partner_oy;
+                        }
                         rv->ball_ground_z = golf_get_ground_z_fixed(gs, rv->ball_x, rv->ball_y);
                         rv->ball_z = rv->ball_ground_z;
                         rv->x = rv->ball_x;
@@ -3274,11 +3309,7 @@ static void update_rivals(GolfState *gs) {
                         rv->ball_in_flight = false;
                         rv->trail_len = 0;
                         rv->state = RIVAL_STATE_AIMING;
-                        rv->wait_timer = 45 + (core_rand() % 45);
-                        if (i == 1) strncpy(rv->speech_text, "Clean and shiny!", sizeof(rv->speech_text) - 1);
-                        else if (i == 2) strncpy(rv->speech_text, "Hey, move over pal!", sizeof(rv->speech_text) - 1);
-                        else strncpy(rv->speech_text, "Nice layout!", sizeof(rv->speech_text) - 1);
-                        rv->speech_timer = 110;
+                        rv->wait_timer = 55 + ((i & 1) ? 45 : 0);
                     }
                     break;
 
@@ -3375,15 +3406,15 @@ static void update_rivals(GolfState *gs) {
                             fixed pdist = fixed_sqrt(FMUL(pdx, pdx) + FMUL(pdy, pdy));
                             if (pdist < TO_FIXED(2) && rv->strokes >= 2) {
                                 /* Hole out cleanly */
-                                rv->total_rel_par += (rv->strokes - gs->par);
+                                rv->total_rel_par += (rv->strokes - h_par);
                                 rv->holes_finished++;
                                 rv->state = RIVAL_STATE_FINISHED;
-                                rv->wait_timer = 150 + (core_rand() % 180);
+                                rv->wait_timer = multi ? (90 + ((i & 1) ? 30 : 0)) : (360 + (core_rand() % 180));
                                 /* Pay green fees to club treasury */
                                 int32_t fee = 65 + (gs->happiness_rating / 2);
                                 gs->club_funds += fee;
                                 if (gs->audio_event == AUDIO_EVT_NONE) gs->audio_event = AUDIO_EVT_CASH_REGISTER;
-                                if (rv->strokes <= gs->par) {
+                                if (rv->strokes <= h_par) {
                                     rv->mood += 8;
                                     if (rv->mood > 99) rv->mood = 99;
                                     strncpy(rv->speech_text, (i == 0) ? "Nice hole! Thanks!" : "Top notch course!", sizeof(rv->speech_text) - 1);
@@ -3393,8 +3424,8 @@ static void update_rivals(GolfState *gs) {
                                 rv->speech_timer = 150;
                             } else {
                                 rv->state = RIVAL_STATE_WALKING;
-                                rv->target_x = rv->ball_x;
-                                rv->target_y = rv->ball_y;
+                                rv->target_x = rv->ball_x + rv->partner_ox / 3;
+                                rv->target_y = rv->ball_y + rv->partner_oy / 3;
                             }
                         }
                     }
@@ -3470,9 +3501,9 @@ static void update_caddy_shack(GolfState *gs) {
     for (int st = 0; st < steps; ++st) {
         if (gs->shack_fight_cooldown > 0) {
             gs->shack_fight_cooldown--;
-        } else {
-            int k0 = (int)(core_rand() % MAX_SHACK_KIDS);
-            int k1 = (k0 + 1 + (int)(core_rand() % (MAX_SHACK_KIDS - 1))) % MAX_SHACK_KIDS;
+        } else if (gs->shack_kids[0].active && gs->shack_kids[1].active) {
+            int k0 = 0;
+            int k1 = 1;
             gs->shack_kids[k0].state = SHACK_KID_FIGHTING;
             gs->shack_kids[k0].timer = 110;
             gs->shack_kids[k0].partner_idx = k1;
@@ -3498,6 +3529,7 @@ static void update_caddy_shack(GolfState *gs) {
 
         for (int i = 0; i < MAX_SHACK_KIDS; ++i) {
             ShackKidEntity *k = &gs->shack_kids[i];
+            if (!k->active) continue;
             if (k->speech_timer > 0) k->speech_timer--;
             k->anim_frame++;
 
@@ -3559,20 +3591,15 @@ static void update_festival_goers(GolfState *gs) {
     for (int st = 0; st < steps; ++st) {
         for (int i = 0; i < MAX_FESTIVAL_GOERS; ++i) {
             FestivalGoerEntity *f = &gs->festival_goers[i];
+            if (!f->active) continue;
             f->anim_frame++;
             if (f->speech_timer > 0) f->speech_timer--;
 
             if (f->wait_timer > 0) {
                 f->wait_timer--;
                 if (f->wait_timer == 0) {
-                    int nx, ny;
-                    if (i < 8 && gs->has_festival) {
-                        nx = gs->festival_gx + (int)(core_rand() % 11) - 5;
-                        ny = gs->festival_gy + (int)(core_rand() % 11) - 5;
-                    } else {
-                        nx = FROM_FIXED(f->x) + (int)(core_rand() % 13) - 6;
-                        ny = FROM_FIXED(f->y) + (int)(core_rand() % 13) - 6;
-                    }
+                    int nx = gs->festival_gx + (int)(core_rand() % 9) - 4;
+                    int ny = gs->festival_gy + (int)(core_rand() % 9) - 4;
                     int gw = active_gw(gs), gh = active_gh(gs);
                     if (nx < 2) nx = 2; if (nx >= gw - 2) nx = gw - 3;
                     if (ny < 3) ny = 3; if (ny >= gh - 3) ny = gh - 4;
@@ -5649,20 +5676,8 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
     init_festival_goers(gs);
     init_rivals(gs);
 
-    /* Spectators around Tee #1 and Clubhouse */
+    /* Keep Tee #1 and Clubhouse clean (zero artificial spectator mobs!) */
     gs->spectator_count = 0;
-    for (int i = 0; i < 6 && gs->spectator_count < MAX_SPECTATORS; ++i) {
-        SpectatorEntity *sp = &gs->spectators[gs->spectator_count++];
-        sp->gx = gs->tee_gx + 3 + (i / 3);
-        sp->gy = gs->tee_gy - 1 + (i % 3);
-        if (sp->gx >= 95) sp->gx = 94;
-        if (sp->gy < 1) sp->gy = 1; if (sp->gy >= 95) sp->gy = 94;
-        sp->current_z = golf_get_ground_z_fixed(gs, TO_FIXED(sp->gx) + FIXED_HALF, TO_FIXED(sp->gy) + FIXED_HALF);
-        sp->state = SPEC_STATE_IDLE;
-        sp->shirt_color_idx = (uint8_t)(i % 5);
-        sp->facing_angle = 192;
-        sp->active = true;
-    }
 
     /* Beverage Cart roaming near Hole 1 */
     gs->bev_cart.active = true;
@@ -5735,16 +5750,19 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
         }
     }
 
-    /* Initialize SimGolf Resort Staff, Live Roaming Golf Carts & Paying Guests */
+    /* Initialize SimGolf Resort Staff, Sparse Roaming Carts & Pre-Spread Singles/Doubles! */
     memset(gs->guests, 0, sizeof(gs->guests));
     memset(gs->staff, 0, sizeof(gs->staff));
     memset(gs->sim_carts, 0, sizeof(gs->sim_carts));
     memset(gs->cash_floats, 0, sizeof(gs->cash_floats));
-    for (int ci = 0; ci < MAX_SIM_CARTS; ++ci) {
+
+    /* Only 3 well-spaced roaming golf carts out on Holes 3, 6 & 8 (none crowding Hole 1!) */
+    static const int cart_holes[3] = { 2, 5, 7 };
+    for (int ci = 0; ci < 3; ++ci) {
         SimCartEntity *ct = &gs->sim_carts[ci];
-        int h_idx = (ci * 2) % gs->hole_count;
-        int sx = gs->holes[h_idx].tee_gx + ((ci & 1) ? 2 : -2);
-        int sy = gs->holes[h_idx].tee_gy;
+        int h_idx = cart_holes[ci] % gs->hole_count;
+        int sx = gs->holes[h_idx].dogleg_gx + 2;
+        int sy = gs->holes[h_idx].dogleg_gy;
         if (sx < 2) sx = 2; if (sx >= 94) sx = 93;
         if (sy < 2) sy = 2; if (sy >= 94) sy = 93;
         ct->active = true;
@@ -5752,23 +5770,58 @@ void golf_generate_9hole_course(GolfState *gs, uint32_t seed) {
         ct->x = TO_FIXED(sx) + FIXED_HALF;
         ct->y = TO_FIXED(sy) + FIXED_HALF;
         ct->current_z = golf_get_ground_z_fixed(gs, ct->x, ct->y);
-        ct->target_x = TO_FIXED(gs->holes[h_idx].dogleg_gx) + FIXED_HALF;
-        ct->target_y = TO_FIXED(gs->holes[h_idx].dogleg_gy) + FIXED_HALF;
+        ct->target_x = TO_FIXED(gs->holes[h_idx].pin_gx + 2) + FIXED_HALF;
+        ct->target_y = TO_FIXED(gs->holes[h_idx].pin_gy + 2) + FIXED_HALF;
         ct->facing_angle = fixed_atan2(ct->target_y - ct->y, ct->target_x - ct->x);
-        ct->speed = 2350 + (ci % 3) * 220;
+        ct->speed = 2350 + ci * 200;
         ct->variant = (uint8_t)((ci * 5 + 1) & 31);
-        ct->wait_timer = ci * 25;
+        ct->wait_timer = ci * 35;
     }
+
     gs->greenskeeper_count = 0;
     gs->marshal_count = 0;
-    golf_hire_staff(gs, 0); /* 1 starter Greenskeeper */
-    golf_hire_staff(gs, 1); /* 1 starter Course Marshal */
-    gs->club_funds += 900;  /* Refund starter staff sign-on */
+    golf_hire_staff(gs, 0); /* 1 starter Greenskeeper out on mid-course rough */
+    gs->club_funds += 400;  /* Refund starter Greenskeeper sign-on */
     gs->audio_event = AUDIO_EVT_NONE;
     gs->green_fee = 85;
-    gs->guest_spawn_timer = 20;
+    gs->guest_spawn_timer = 480;
     gs->weed_spawn_timer = 720;
     gs->upkeep_timer = 1800;
+
+    /* Pre-seed 1 Double (on Hole 5) + 2 Singles (on Hole 2 & mid-Hole 1 fairway) so the course
+     * starts immediately with realistic spaced singles & doubles instead of a clump at Tee #1! */
+    {
+        static const char *init_gnames[4] = { "A. Palmer", "J. Nick", "F. Couples", "A. Sorenstam" };
+        static const int   init_gholes[4] = { 4, 4, 1, 0 }; /* Double on Hole 5, Single on Hole 2, Single ahead on Hole 1 */
+        static const fixed init_pox[4]    = { -44000, 44000, 0, 0 };
+        static const fixed init_poy[4]    = {  24000,-24000, 0, 0 };
+        for (int gi = 0; gi < 4; ++gi) {
+            SimGuest *g = &gs->guests[gi];
+            int h = init_gholes[gi] % gs->hole_count;
+            memset(g, 0, sizeof(*g));
+            g->active = true;
+            strncpy(g->name, init_gnames[gi], sizeof(g->name) - 1);
+            g->hole_idx = h;
+            g->partner_ox = init_pox[gi];
+            g->partner_oy = init_poy[gi];
+            g->state = GUEST_PLAYING_HOLE;
+            int sx = (h == 0) ? ((gs->holes[0].tee_gx + gs->holes[0].dogleg_gx * 2) / 3) : gs->holes[h].dogleg_gx;
+            int sy = (h == 0) ? ((gs->holes[0].tee_gy + gs->holes[0].dogleg_gy * 2) / 3) : gs->holes[h].dogleg_gy;
+            g->x = TO_FIXED(sx) + FIXED_HALF + g->partner_ox;
+            g->y = TO_FIXED(sy) + FIXED_HALF + g->partner_oy;
+            g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
+            g->target_x = TO_FIXED(gs->holes[h].pin_gx) + FIXED_HALF + g->partner_ox;
+            g->target_y = TO_FIXED(gs->holes[h].pin_gy) + FIXED_HALF + g->partner_oy;
+            g->facing_angle = fixed_atan2(g->target_y - g->y, g->target_x - g->x);
+            g->energy = 88;
+            g->thirst = 22;
+            g->happiness = 78;
+            g->wallet = 220;
+            g->skill_len = 6; g->skill_acc = 6; g->skill_imag = 6;
+            g->sprite_idx = (uint8_t)((gi * 5 + 3) & 31u);
+            g->timer = 35 + gi * 30;
+        }
+    }
 
     /* Smooth championship grading across all 9 holes, lock elevations & snapshot */
     golf_smooth_course_grading(gs);
@@ -5850,10 +5903,17 @@ bool golf_hire_staff(GolfState *gs, int32_t staff_type) {
             memset(st, 0, sizeof(*st));
             st->active = true;
             st->type = (staff_type == 1) ? STAFF_MARSHAL : STAFF_GREENSKEEPER;
-            int sx = gs->has_clubhouse ? (gs->clubhouse_gx + 2) : gs->tee_gx;
-            int sy = gs->has_clubhouse ? (gs->clubhouse_gy + 2) : gs->tee_gy;
-            if (sx >= active_gw(gs) - 1) sx = active_gw(gs) - 2;
-            if (sy >= active_gh(gs) - 1) sy = active_gh(gs) - 2;
+            int sx, sy;
+            if (gs->hole_count > 3) {
+                int sh = (3 + i * 2) % gs->hole_count;
+                sx = gs->holes[sh].dogleg_gx + 3;
+                sy = gs->holes[sh].dogleg_gy;
+            } else {
+                sx = (gs->tee_gx + gs->pin_gx) / 2 + 4;
+                sy = (gs->tee_gy + gs->pin_gy) / 2;
+            }
+            if (sx < 2) sx = 2; if (sx >= active_gw(gs) - 1) sx = active_gw(gs) - 2;
+            if (sy < 2) sy = 2; if (sy >= active_gh(gs) - 1) sy = active_gh(gs) - 2;
             st->x = TO_FIXED(sx) + FIXED_HALF;
             st->y = TO_FIXED(sy) + FIXED_HALF;
             st->current_z = golf_get_ground_z_fixed(gs, st->x, st->y);
@@ -5942,6 +6002,10 @@ void golf_start_simgolf_career(GolfState *gs, uint32_t seed) {
     gs->hole_count = 1;
     gs->current_hole = 0;
     gs->total_par = h0.par;
+    memset(gs->guests, 0, sizeof(gs->guests));
+    memset(gs->sim_carts, 0, sizeof(gs->sim_carts));
+    gs->guest_spawn_timer = 35; /* First single/double arrives shortly to pay Hole 1 Green Fee */
+    init_rivals(gs);
     golf_smooth_course_grading(gs);
     golf_update_autotile_masks(gs);
     golf_recalc_course_rating(gs);
@@ -6229,47 +6293,71 @@ static void update_simgolf_tycoon(GolfState *gs) {
             ct->current_z = golf_get_ground_z_fixed(gs, ct->x, ct->y);
         }
 
-        /* 5. Spawn & Simulate Paying SimGolf Resort Guests */
-        int max_active_guests = 3 + gs->hole_count + (gs->fun_rating / 22);
-        if (max_active_guests > MAX_SIM_GUESTS) max_active_guests = MAX_SIM_GUESTS;
+        /* 5. Spawn & Simulate Paying SimGolf Resort Guests (Realistic Singles & Doubles with Tee-Time Spacing!) */
+        int max_active_guests = (gs->hole_count <= 1) ? 2 : (2 + (gs->hole_count + 1) / 2);
+        if (max_active_guests > 7) max_active_guests = 7;
         if (--gs->guest_spawn_timer <= 0) {
-            gs->guest_spawn_timer = 180 + (int32_t)(core_rand() % 180);
             int cur_g = 0;
-            int free_slot = -1;
+            bool hole1_busy = false;
+            int free_slots[2] = { -1, -1 };
+            int free_cnt = 0;
             for (int i = 0; i < MAX_SIM_GUESTS; ++i) {
-                if (gs->guests[i].active) cur_g++;
-                else if (free_slot < 0) free_slot = i;
+                if (gs->guests[i].active) {
+                    cur_g++;
+                    if (gs->guests[i].hole_idx == 0 &&
+                        (gs->guests[i].state == GUEST_WALK_TO_TEE || gs->guests[i].state == GUEST_TEEING_OFF)) {
+                        hole1_busy = true;
+                    }
+                } else if (free_cnt < 2) {
+                    free_slots[free_cnt++] = i;
+                }
             }
-            if (cur_g < max_active_guests && free_slot >= 0 && gs->has_tee) {
-                SimGuest *g = &gs->guests[free_slot];
-                memset(g, 0, sizeof(*g));
-                g->active = true;
-                int hx = -1, hy = -1;
-                bool has_vip_facility = find_feature_near(gs, FEAT_HELIPAD, 48, 48, 120, &hx, &hy) ||
-                                        find_feature_near(gs, FEAT_RESORT_HOTEL, 48, 48, 120, &hx, &hy);
-                g->is_vip = has_vip_facility && ((core_rand() % 3) == 0);
-                strncpy(g->name, guest_names[core_rand() % 16], sizeof(g->name) - 1);
-                g->state = GUEST_WALK_TO_TEE;
-                g->hole_idx = 0;
-                int start_x = gs->has_clubhouse ? (gs->clubhouse_gx + 2) : gs->tee_gx;
-                int start_y = gs->has_clubhouse ? (gs->clubhouse_gy + 2) : gs->tee_gy;
-                if (start_x >= gw - 1) start_x = gw - 2;
-                if (start_y >= gh - 1) start_y = gh - 2;
-                g->x = TO_FIXED(start_x) + FIXED_HALF;
-                g->y = TO_FIXED(start_y) + FIXED_HALF;
-                g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
-                int t0x = (gs->hole_count > 1) ? gs->holes[0].tee_gx : gs->tee_gx;
-                int t0y = (gs->hole_count > 1) ? gs->holes[0].tee_gy : gs->tee_gy;
-                g->target_x = TO_FIXED(t0x) + FIXED_HALF;
-                g->target_y = TO_FIXED(t0y) + FIXED_HALF;
-                g->energy = 85 + (int32_t)(core_rand() % 15);
-                g->thirst = 15 + (int32_t)(core_rand() % 25);
-                g->happiness = 72;
-                g->wallet = g->is_vip ? 450 : 180;
-                g->skill_len  = 3 + (int32_t)(core_rand() % 7);
-                g->skill_acc  = 3 + (int32_t)(core_rand() % 7);
-                g->skill_imag = 3 + (int32_t)(core_rand() % 7);
-                g->sprite_idx = (uint8_t)(core_rand() & 31u);
+
+            if (hole1_busy) {
+                /* Starter holds next tee time until Hole 1 tee is clear — zero crowding! */
+                gs->guest_spawn_timer = 150;
+            } else {
+                gs->guest_spawn_timer = 480 + (int32_t)(core_rand() % 360);
+                if (cur_g < max_active_guests && free_cnt > 0 && gs->has_tee) {
+                    /* Spawn either a Single (1 golfer) or a Double (2 golfers side-by-side) */
+                    int group_sz = ((core_rand() % 100) < 48 && free_cnt >= 2 && cur_g + 2 <= max_active_guests) ? 2 : 1;
+                    int hx = -1, hy = -1;
+                    bool has_vip_facility = find_feature_near(gs, FEAT_HELIPAD, 48, 48, 120, &hx, &hy) ||
+                                            find_feature_near(gs, FEAT_RESORT_HOTEL, 48, 48, 120, &hx, &hy);
+                    int start_x = gs->has_clubhouse ? (gs->clubhouse_gx + 2) : gs->tee_gx;
+                    int start_y = gs->has_clubhouse ? (gs->clubhouse_gy + 2) : gs->tee_gy;
+                    if (start_x >= gw - 1) start_x = gw - 2;
+                    if (start_y >= gh - 1) start_y = gh - 2;
+                    int t0x = (gs->hole_count > 1) ? gs->holes[0].tee_gx : gs->tee_gx;
+                    int t0y = (gs->hole_count > 1) ? gs->holes[0].tee_gy : gs->tee_gy;
+
+                    for (int m = 0; m < group_sz; ++m) {
+                        SimGuest *g = &gs->guests[free_slots[m]];
+                        memset(g, 0, sizeof(*g));
+                        g->active = true;
+                        g->is_vip = has_vip_facility && ((core_rand() % 3) == 0);
+                        strncpy(g->name, guest_names[core_rand() % 16], sizeof(g->name) - 1);
+                        g->state = GUEST_WALK_TO_TEE;
+                        g->hole_idx = 0;
+                        g->partner_ox = (group_sz == 2) ? ((m == 0) ? -44000 : 44000) : 0;
+                        g->partner_oy = (group_sz == 2) ? ((m == 0) ?  24000 :-24000) : 0;
+                        g->x = TO_FIXED(start_x) + FIXED_HALF + g->partner_ox;
+                        g->y = TO_FIXED(start_y) + FIXED_HALF + g->partner_oy;
+                        g->current_z = golf_get_ground_z_fixed(gs, g->x, g->y);
+                        g->target_x = TO_FIXED(t0x) + FIXED_HALF + g->partner_ox;
+                        g->target_y = TO_FIXED(t0y) + FIXED_HALF + g->partner_oy;
+                        g->facing_angle = fixed_atan2(g->target_y - g->y, g->target_x - g->x);
+                        g->energy = 85 + (int32_t)(core_rand() % 15);
+                        g->thirst = 15 + (int32_t)(core_rand() % 25);
+                        g->happiness = 74;
+                        g->wallet = g->is_vip ? 450 : 180;
+                        g->skill_len  = 3 + (int32_t)(core_rand() % 7);
+                        g->skill_acc  = 3 + (int32_t)(core_rand() % 7);
+                        g->skill_imag = 3 + (int32_t)(core_rand() % 7);
+                        g->sprite_idx = (uint8_t)(core_rand() & 31u);
+                        g->timer = m * 18;
+                    }
+                }
             }
         }
 
@@ -6338,19 +6426,19 @@ static void update_simgolf_tycoon(GolfState *gs) {
                 int h = g->hole_idx;
                 int mx = (gs->hole_count > 1) ? gs->holes[h].dogleg_gx : ((gs->tee_gx + gs->pin_gx) / 2);
                 int my = (gs->hole_count > 1) ? gs->holes[h].dogleg_gy : ((gs->tee_gy + gs->pin_gy) / 2);
-                g->target_x = TO_FIXED(mx) + FIXED_HALF;
-                g->target_y = TO_FIXED(my) + FIXED_HALF;
+                g->target_x = TO_FIXED(mx) + FIXED_HALF + g->partner_ox;
+                g->target_y = TO_FIXED(my) + FIXED_HALF + g->partner_oy;
                 g->state = GUEST_PLAYING_HOLE;
-                g->timer = 40;
+                g->timer = 45;
             } else if (g->state == GUEST_PLAYING_HOLE) {
                 int h = g->hole_idx;
                 int px = (gs->hole_count > 1) ? gs->holes[h].pin_gx : gs->pin_gx;
                 int py = (gs->hole_count > 1) ? gs->holes[h].pin_gy : gs->pin_gy;
-                if (abs(FROM_FIXED(g->x) - px) > 1 || abs(FROM_FIXED(g->y) - py) > 1) {
-                    /* Approach green */
-                    g->target_x = TO_FIXED(px) + FIXED_HALF;
-                    g->target_y = TO_FIXED(py) + FIXED_HALF;
-                    g->timer = 45;
+                if (abs(FROM_FIXED(g->x) - px) > 2 || abs(FROM_FIXED(g->y) - py) > 2) {
+                    /* Approach green while keeping partner side-by-side spacing */
+                    g->target_x = TO_FIXED(px) + FIXED_HALF + g->partner_ox;
+                    g->target_y = TO_FIXED(py) + FIXED_HALF + g->partner_oy;
+                    g->timer = 50;
                 } else {
                     /* Finished hole! Evaluate SimGolf hole design & resort amenities */
                     g->energy -= 14;
@@ -6386,10 +6474,10 @@ static void update_simgolf_tycoon(GolfState *gs) {
 
                     if (g->hole_idx + 1 < gs->hole_count && gs->holes[g->hole_idx + 1].active) {
                         g->hole_idx++;
-                        g->target_x = TO_FIXED(gs->holes[g->hole_idx].tee_gx) + FIXED_HALF;
-                        g->target_y = TO_FIXED(gs->holes[g->hole_idx].tee_gy) + FIXED_HALF;
+                        g->target_x = TO_FIXED(gs->holes[g->hole_idx].tee_gx) + FIXED_HALF + g->partner_ox;
+                        g->target_y = TO_FIXED(gs->holes[g->hole_idx].tee_gy) + FIXED_HALF + g->partner_oy;
                         g->state = GUEST_WALK_TO_TEE;
-                        g->timer = 35;
+                        g->timer = 45;
                     } else {
                         /* Visit Pro Shop / Hotel / Marina before departing! */
                         g->state = GUEST_VISITING_FACILITY;

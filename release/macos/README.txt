@@ -1,4 +1,4 @@
-DUFFER PRO 4.5 (v0.95-noonan) - Portable macOS Edition (Universal 2: Apple Silicon + Intel)
+DUFFER PRO 4.6 (v0.96-noonan) - Portable macOS Edition (Universal 2: Apple Silicon + Intel)
 ============================================================================================
 
 Contents:

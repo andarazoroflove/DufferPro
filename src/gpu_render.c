@@ -978,7 +978,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->ball.x + gs->ball.y, TO_FIXED(32))) + 2, GD_BALL, 0, 0, 0, sx, sy };
         for (int i = 0; i < MAX_RIVALS && s_gdraw_cnt < MAX_GDRAW; ++i) {
             const RivalGolfer *rv = &gs->rivals[i];
-            if (!rv->name[0]) continue;
+            if (!rv->name[0] || !rv->on_course) continue;
             gpu_world_to_screen_fixed(rc, rv->x, rv->y, rv->current_z, &sx, &sy);
             s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(rv->x + rv->y, TO_FIXED(32))) + 2, GD_RIVAL, 0, 0, i, sx, sy };
         }
@@ -994,6 +994,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
     if (gs->has_caddy_shack) {
         for (int k = 0; k < MAX_SHACK_KIDS && s_gdraw_cnt < MAX_GDRAW; ++k) {
             const ShackKidEntity *kid = &gs->shack_kids[k];
+            if (!kid->active) continue;
             float sx, sy; gpu_world_to_screen_fixed(rc, kid->x, kid->y, kid->current_z, &sx, &sy);
             s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(kid->x + kid->y, TO_FIXED(32))) + 6, GD_SHACK_KID, 0, 0, k, sx, sy };
         }
@@ -1004,6 +1005,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (gs->festival_gx + gs->festival_gy) * 32 + 20, GD_BURNING_MAN, gs->festival_gx, gs->festival_gy, 0, sx, sy };
         for (int f = 0; f < MAX_FESTIVAL_GOERS && s_gdraw_cnt < MAX_GDRAW; ++f) {
             const FestivalGoerEntity *fg = &gs->festival_goers[f];
+            if (!fg->active) continue;
             gpu_world_to_screen_fixed(rc, fg->x, fg->y, fg->current_z, &sx, &sy);
             s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(fg->x + fg->y, TO_FIXED(32))) + 4, GD_FESTIVAL_GOER, 0, 0, f, sx, sy };
         }

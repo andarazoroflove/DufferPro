@@ -1,5 +1,6 @@
 #include "gpu_render.h"
 #include "links3d_render.h"
+#include "char_anim.h"
 #include "sim_sprites.h"
 #include "ui_font.h"
 #include "golf_save.h"
@@ -253,6 +254,7 @@ void gpu_render_shutdown(GpuRenderContext *rc) {
             if (s_spr_tex[i][d]) { SDL_DestroyTexture(s_spr_tex[i][d]); s_spr_tex[i][d] = NULL; }
         }
     }
+    char_anim_shutdown();
     ui_font_shutdown();
     sim_sprites_free();
 }
@@ -419,7 +421,7 @@ static float eval_surf_density(const GolfState *gs, int32_t gw, int32_t gh,
                                SurfaceType target, bool include_green_in_fw,
                                float *out_gx_grad, float *out_gy_grad) {
     float sum = 0.0f, wsum = 0.0f, dx_sum = 0.0f, dy_sum = 0.0f;
-    const float inv_r = 1.0f / 1.18f;
+    const float inv_r = 1.0f / 1.36f;
     for (int oy = -1; oy <= 1; ++oy) {
         int32_t ny = gy + oy;
         float cy = (float)ny + 0.5f;
@@ -540,7 +542,7 @@ static uint32_t eval_curved_simgolf_pixel(const GolfState *gs, int32_t gw, int32
         col = blend_rgb(col, bank, (int32_t)((0.045f + d_water) * (180.0f / 0.045f)));
     }
 
-    float d_fw = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_FAIRWAY, true, NULL, NULL) + lobe * 0.35f - 0.43f;
+    float d_fw = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_FAIRWAY, true, NULL, NULL) + lobe * 0.20f - 0.45f;
     if (d_fw > -0.10f) {
         uint32_t collar = (gs->theme == THEME_VALKENVANIA) ? col_rgb(48, 92, 58) :
                           (gs->theme == THEME_LA_PLAYA ? col_rgb(116, 156, 82) : col_rgb(64, 148, 50));
@@ -900,6 +902,43 @@ static void draw_sprite_dir_ex(const GpuRenderContext *rc, SimSpriteId id, int d
 static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4,
                             float foot_sx, float foot_sy, float scale, bool cast_shadow) {
     draw_sprite_dir_ex(rc, id, dir4, foot_sx, foot_sy, scale, cast_shadow, 0.0f, 1.0f);
+}
+
+static void draw_animated_person_hd(const GpuRenderContext *rc, CharAnimEntityKind kind, int ent_idx,
+                                    SimSpriteId sid, int dir4,
+                                    float world_x, float world_y,
+                                    float foot_sx, float foot_sy, float scale,
+                                    bool is_walking, bool allow_quirks) {
+    CharAnimPose pose = char_anim_update_entity(kind, ent_idx, rc->tick_count, world_x, world_y, is_walking, allow_quirks);
+    if (pose.mode == CHAR_ANIM_IDLE) {
+        draw_sprite_dir_ex(rc, sid, dir4, foot_sx, foot_sy, scale, true, 0.0f, 1.0f);
+        return;
+    }
+    int fw = 0, fh = 0, ax = 0, ay = 0, nframes = 0;
+    SDL_Texture *strip = char_anim_get_sdl_strip(rc->renderer, sid, dir4, pose.mode, &fw, &fh, &ax, &ay, &nframes);
+    if (!strip || fw <= 0 || fh <= 0 || nframes <= 0) {
+        draw_sprite_dir_ex(rc, sid, dir4, foot_sx, foot_sy, scale, true, 0.0f, 1.0f);
+        return;
+    }
+    float dw = (float)fw * scale;
+    float dh = (float)fh * scale;
+    float dx = foot_sx - (float)ax * scale;
+    float dy = foot_sy - (float)ay * scale - pose.foot_lift_px * scale;
+    if (dx + dw < -16 || dy + dh < -16 || dx > (float)rc->width + 16 || dy > (float)rc->height + 16) return;
+
+    if (s_shadow_tex) {
+        float sh_w = dw * 0.56f * pose.shadow_scale;
+        float sh_h = dw * 0.24f * pose.shadow_scale;
+        SDL_SetTextureAlphaMod(s_shadow_tex, 128);
+        SDL_Rect sdst = { (int)lroundf(foot_sx + 4.0f * scale - sh_w * 0.5f),
+                          (int)lroundf(foot_sy - sh_h * 0.55f),
+                          (int)lroundf(sh_w), (int)lroundf(sh_h) };
+        SDL_RenderCopy(rc->renderer, s_shadow_tex, NULL, &sdst);
+    }
+    int fidx = (pose.frame_idx >= 0 && pose.frame_idx < nframes) ? pose.frame_idx : 0;
+    SDL_Rect src = { fidx * fw, 0, fw, fh };
+    SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
+    SDL_RenderCopy(rc->renderer, strip, &src, &dst);
 }
 
 static void draw_fountain_plumes_hd(const GpuRenderContext *rc, float fx, float fy, float z, uint32_t seed) {
@@ -1391,42 +1430,43 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_SPEC: {
                 const SpectatorEntity *sp = &gs->spectators[it->data];
                 int sv = (it->data * 3 + sp->shirt_color_idx) % 24;
-                float bob = ((sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) && ((sp->anim_frame / 2) & 1)) ? -4.0f * z : 0.0f;
-                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), (int)golf_angle_to_dir4(sp->facing_angle), it->fx, it->fy + bob, z, true);
+                if (sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) {
+                    float bob = ((sp->anim_frame / 2) & 1) ? -4.0f * z : 0.0f;
+                    draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), (int)golf_angle_to_dir4(sp->facing_angle), it->fx, it->fy + bob, z, true);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_SPEC, it->data, (SimSpriteId)(SIM_SPR_SPEC_0 + sv),
+                                            (int)golf_angle_to_dir4(sp->facing_angle), (float)sp->gx + 0.5f, (float)sp->gy + 0.5f,
+                                            it->fx, it->fy, z, false, true);
+                }
                 break;
             }
             case GD_CADDY: {
                 SimSpriteId cid = (gs->tee_gx & 1) ? SIM_SPR_CADDY_0 : SIM_SPR_CADDY_2;
-                float bob = 0.0f, stride_deg = 0.0f, spulse = 1.0f;
-                if (gs->caddy.state == CADDY_STATE_FOLLOWING) {
-                    float ph = (float)rc->tick_count * 0.34f;
-                    cid = (((int)(ph / 1.57f)) & 1) ? SIM_SPR_CADDY_1 : SIM_SPR_CADDY_0;
-                    bob = -fabsf(sinf(ph)) * 3.4f * z;
-                    stride_deg = sinf(ph) * 2.4f;
-                    spulse = 1.0f - fabsf(sinf(ph)) * 0.14f;
-                } else if (gs->caddy.state == CADDY_STATE_CELEBRATING) {
-                    cid = SIM_SPR_CADDY_3;
-                    bob = -fabsf(sinf((float)rc->tick_count * 0.4f)) * 4.5f * z;
+                int cdir = (int)golf_angle_to_dir4(gs->caddy.facing_angle);
+                if (gs->caddy.state == CADDY_STATE_CELEBRATING) {
+                    float bob = -fabsf(sinf((float)rc->tick_count * 0.4f)) * 4.5f * z;
+                    draw_sprite_dir_ex(rc, SIM_SPR_CADDY_3, cdir, it->fx, it->fy + bob, z, true, 0.0f, 1.0f);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_CADDY, 0, cid, cdir,
+                                            (float)gs->caddy.x / (float)FIXED_ONE, (float)gs->caddy.y / (float)FIXED_ONE,
+                                            it->fx, it->fy, z, (gs->caddy.state == CADDY_STATE_FOLLOWING), true);
                 }
-                draw_sprite_dir_ex(rc, cid, (int)golf_angle_to_dir4(gs->caddy.facing_angle), it->fx, it->fy + bob, z, true, stride_deg, spulse);
                 break;
             }
             case GD_GOLFER: {
-                SimSpriteId gid = SIM_SPR_DANNY_0;
-                float bob = 0.0f, stride_deg = 0.0f, spulse = 1.0f;
-                if (gs->golfer.state == GOLFER_STATE_WALKING) {
-                    float ph = (float)rc->tick_count * 0.36f;
-                    gid = (((int)(ph / 1.57f)) & 1) ? SIM_SPR_DANNY_3 : SIM_SPR_DANNY_0;
-                    bob = -fabsf(sinf(ph)) * 3.6f * z;
-                    stride_deg = sinf(ph) * 2.6f;
-                    spulse = 1.0f - fabsf(sinf(ph)) * 0.15f;
-                } else if (gs->golfer.state == GOLFER_STATE_JUMPING) {
-                    gid = SIM_SPR_DANNY_2;
+                int gdir = (int)golf_angle_to_dir4(gs->golfer.facing_angle);
+                float bob = 0.0f;
+                if (gs->golfer.state == GOLFER_STATE_JUMPING) {
                     bob = -fabsf(sinf((float)rc->tick_count * 0.45f)) * 7.0f * z;
+                    draw_sprite_dir_ex(rc, SIM_SPR_DANNY_2, gdir, it->fx, it->fy + bob, z, true, 0.0f, 1.0f);
                 } else if (gs->golfer.state == GOLFER_STATE_SWINGING) {
-                    gid = (((rc->tick_count / 4) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
+                    SimSpriteId gid = (((rc->tick_count / 4) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
+                    draw_sprite_dir_ex(rc, gid, gdir, it->fx, it->fy, z, true, 0.0f, 1.0f);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_DANNY, 0, SIM_SPR_DANNY_0, gdir,
+                                            (float)gs->golfer.x / (float)FIXED_ONE, (float)gs->golfer.y / (float)FIXED_ONE,
+                                            it->fx, it->fy, z, (gs->golfer.state == GOLFER_STATE_WALKING), true);
                 }
-                draw_sprite_dir_ex(rc, gid, (int)golf_angle_to_dir4(gs->golfer.facing_angle), it->fx, it->fy + bob, z, true, stride_deg, spulse);
                 ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 6 * z), "Danny", 148, 255, 168, 255, true);
                 draw_mood_badge_hd(rc->renderer, it->fx, it->fy - 102 * z + bob, gs->golfer_mood);
                 if (gs->golfer_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 116 * z + bob, gs->golfer_speech, 255, 255, 255);
@@ -1435,11 +1475,10 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_RIVAL: {
                 const RivalGolfer *rv = &gs->rivals[it->data];
                 SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + (it->data & 15));
-                float ph = (float)rc->tick_count * 0.32f + (float)it->data * 1.1f;
-                float bob = (rv->state == RIVAL_STATE_WALKING) ? (-fabsf(sinf(ph)) * 3.2f * z) : 0.0f;
-                float tilt = (rv->state == RIVAL_STATE_WALKING) ? (sinf(ph) * 2.3f) : 0.0f;
-                draw_sprite_dir_ex(rc, rid, (int)golf_angle_to_dir4(rv->facing_angle), it->fx, it->fy + bob, z, true, tilt, 1.0f);
-                if (rv->speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 112 * z + bob, rv->speech_text, 255, 240, 175);
+                draw_animated_person_hd(rc, CHAR_ENT_RIVAL, it->data, rid, (int)golf_angle_to_dir4(rv->facing_angle),
+                                        (float)rv->x / (float)FIXED_ONE, (float)rv->y / (float)FIXED_ONE,
+                                        it->fx, it->fy, z, (rv->state == RIVAL_STATE_WALKING), true);
+                if (rv->speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 112 * z, rv->speech_text, 255, 240, 175);
                 break;
             }
             case GD_BALL: {
@@ -1468,17 +1507,21 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_CARL: {
                 int cdir = (int)golf_angle_to_dir4(gs->carl.facing_angle);
-                float cph = (float)rc->tick_count * 0.28f;
-                float cbob = -fabsf(sinf(cph)) * 2.2f * z;
+                float cwx = (float)gs->carl.x / (float)FIXED_ONE;
+                float cwy = (float)gs->carl.y / (float)FIXED_ONE;
                 if (gs->theme == THEME_VALKENVANIA) {
-                    draw_sprite_dir_ex(rc, SIM_SPR_ASH, cdir, it->fx, it->fy + cbob, z, true, sinf(cph) * 1.8f, 1.0f);
+                    draw_animated_person_hd(rc, CHAR_ENT_CARL, 0, SIM_SPR_ASH, cdir, cwx, cwy, it->fx, it->fy, z,
+                                            (gs->carl.state == CARL_STATE_APPROACHING || gs->carl.state == CARL_STATE_LEAVING), true);
                 } else if (gs->theme == THEME_LA_PLAYA) {
                     draw_sprite_dir(rc, SIM_SPR_RANGER, cdir, it->fx, it->fy, z, true);
-                } else {
+                } else if (gs->carl.state == CARL_STATE_CELEBRATING || gs->carl.state == CARL_STATE_HOSE_SPRAY ||
+                           gs->carl.state == CARL_STATE_DYNAMITE_PLANT || gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) {
                     SimSpriteId cid = (gs->carl.state == CARL_STATE_CELEBRATING) ? SIM_SPR_CARL_3 :
-                                      (gs->carl.state == CARL_STATE_HOSE_SPRAY) ? SIM_SPR_CARL_2 :
-                                      (gs->carl.state == CARL_STATE_DYNAMITE_PLANT || gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) ? SIM_SPR_CARL_1 : SIM_SPR_CARL_0;
-                    draw_sprite_dir_ex(rc, cid, cdir, it->fx, it->fy + cbob, z, true, sinf(cph) * 1.8f, 1.0f);
+                                      (gs->carl.state == CARL_STATE_HOSE_SPRAY) ? SIM_SPR_CARL_2 : SIM_SPR_CARL_1;
+                    draw_sprite_dir_ex(rc, cid, cdir, it->fx, it->fy, z, true, 0.0f, 1.0f);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_CARL, 0, SIM_SPR_CARL_0, cdir, cwx, cwy, it->fx, it->fy, z,
+                                            (gs->carl.state == CARL_STATE_APPROACHING || gs->carl.state == CARL_STATE_LEAVING), true);
                 }
                 if (gs->carl_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 110 * z, gs->carl_speech, 255, 240, 145);
                 break;
@@ -1486,16 +1529,18 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_SHACK_KID: {
                 const ShackKidEntity *kid = &gs->shack_kids[it->data];
                 SimSpriteId kid_id = (SimSpriteId)(SIM_SPR_SHACK_KID_0 + (it->data & 3));
-                float jx = 0, ktilt = 0.0f;
                 if (kid->state == SHACK_KID_FIGHTING) {
                     int jab = (kid->anim_frame / 4) & 1;
                     kid_id = jab ? SIM_SPR_SHACK_KID_1 : SIM_SPR_SHACK_KID_3;
-                    jx = jab ? -4.5f * z : 4.5f * z;
-                    ktilt = jab ? -5.0f : 5.0f;
-                }
-                draw_sprite_dir_ex(rc, kid_id, (int)golf_angle_to_dir4(kid->facing_angle), it->fx + jx, it->fy, z, true, ktilt, 1.0f);
-                if (kid->state == SHACK_KID_FIGHTING && ((kid->anim_frame / 6) % 2 == 0)) {
-                    ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy - 98 * z), "*POW!*", 255, 232, 72, 255, true);
+                    float jx = jab ? -4.5f * z : 4.5f * z;
+                    draw_sprite_dir_ex(rc, kid_id, (int)golf_angle_to_dir4(kid->facing_angle), it->fx + jx, it->fy, z, true, jab ? -5.0f : 5.0f, 1.0f);
+                    if ((kid->anim_frame / 6) % 2 == 0) {
+                        ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy - 98 * z), "*POW!*", 255, 232, 72, 255, true);
+                    }
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_SHACK_KID, it->data, kid_id, (int)golf_angle_to_dir4(kid->facing_angle),
+                                            (float)kid->x / (float)FIXED_ONE, (float)kid->y / (float)FIXED_ONE,
+                                            it->fx, it->fy, z, (kid->state == SHACK_KID_WALKING), true);
                 }
                 break;
             }
@@ -1522,11 +1567,16 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_FESTIVAL_GOER: {
                 const FestivalGoerEntity *fg = &gs->festival_goers[it->data];
-                float dph = (float)rc->tick_count * 0.35f + (float)it->data * 1.3f;
-                float bounce = fg->dancing ? (-fabsf(sinf(dph)) * 5.5f * z) : 0.0f;
-                float dtilt = fg->dancing ? (sinf(dph) * 4.2f) : 0.0f;
-                draw_sprite_dir_ex(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 15)),
-                                   (int)golf_angle_to_dir4(fg->facing_angle), it->fx, it->fy + bounce, z, true, dtilt, 1.0f);
+                SimSpriteId fid = (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 15));
+                if (fg->dancing) {
+                    float dph = (float)rc->tick_count * 0.35f + (float)it->data * 1.3f;
+                    float bounce = -fabsf(sinf(dph)) * 5.5f * z;
+                    draw_sprite_dir_ex(rc, fid, (int)golf_angle_to_dir4(fg->facing_angle), it->fx, it->fy + bounce, z, true, sinf(dph) * 4.2f, 1.0f);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_FESTIVAL, it->data, fid, (int)golf_angle_to_dir4(fg->facing_angle),
+                                            (float)fg->x / (float)FIXED_ONE, (float)fg->y / (float)FIXED_ONE,
+                                            it->fx, it->fy, z, true, true);
+                }
                 break;
             }
             case GD_RANGER:
@@ -1536,31 +1586,32 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
 #if !defined(GBA_BUILD)
             case GD_SIM_GUEST: {
                 const SimGuest *g = &gs->guests[it->data];
-                float gph = (float)rc->tick_count * 0.29f + (float)it->data * 0.9f;
                 bool moving = (g->state == GUEST_WALK_TO_TEE || g->state == GUEST_PLAYING_HOLE || g->state == GUEST_LEAVING);
-                float bob = moving ? (-fabsf(sinf(gph)) * 2.8f * z) : 0.0f;
-                float gtilt = moving ? (sinf(gph) * 2.1f) : 0.0f;
-                draw_sprite_dir_ex(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)),
-                                   (int)golf_angle_to_dir4(g->facing_angle), it->fx, it->fy + bob, z, true, gtilt,
-                                   moving ? (1.0f - fabsf(sinf(gph)) * 0.12f) : 1.0f);
+                draw_animated_person_hd(rc, CHAR_ENT_GUEST, it->data, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)),
+                                        (int)golf_angle_to_dir4(g->facing_angle),
+                                        (float)g->x / (float)FIXED_ONE, (float)g->y / (float)FIXED_ONE,
+                                        it->fx, it->fy, z, moving, true);
                 if (z >= 0.52f) {
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 5 * z),
                                           g->name, g->is_vip ? 255 : 210, g->is_vip ? 218 : 234, g->is_vip ? 92 : 252, 230, true);
                 }
                 if (g->thought_timer > 0 && g->thought[0]) {
-                    draw_speech_bubble_hd(rc, it->fx, it->fy - 102 * z + bob, g->thought, 255, 248, 198);
+                    draw_speech_bubble_hd(rc, it->fx, it->fy - 102 * z, g->thought, 255, 248, 198);
                 }
                 break;
             }
             case GD_SIM_STAFF: {
                 const SimStaff *sf = &gs->staff[it->data];
-                float sph = (float)rc->tick_count * 0.27f + (float)it->data * 1.4f;
-                float bob = -fabsf(sinf(sph)) * 2.3f * z;
-                float stilt = (sf->type == STAFF_MARSHAL) ? 0.0f : (sinf(sph) * 1.9f);
                 SimSpriteId sid = (SimSpriteId)((sf->type == STAFF_MARSHAL ? SIM_SPR_STAFF_MARSHAL_0 : SIM_SPR_STAFF_GK_0) + (sf->sprite_variant & 7u));
-                draw_sprite_dir_ex(rc, sid, (int)golf_angle_to_dir4(sf->facing_angle), it->fx, it->fy + bob, z, true, stilt, 1.0f);
+                if (sf->type == STAFF_MARSHAL) {
+                    draw_sprite_dir_ex(rc, sid, (int)golf_angle_to_dir4(sf->facing_angle), it->fx, it->fy, z, true, 0.0f, 1.0f);
+                } else {
+                    draw_animated_person_hd(rc, CHAR_ENT_STAFF, it->data, sid, (int)golf_angle_to_dir4(sf->facing_angle),
+                                            (float)sf->x / (float)FIXED_ONE, (float)sf->y / (float)FIXED_ONE,
+                                            it->fx, it->fy, z, true, true);
+                }
                 if (sf->speech_timer > 0 && sf->speech_text[0]) {
-                    draw_speech_bubble_hd(rc, it->fx, it->fy - 100 * z + bob, sf->speech_text, 172, 255, 196);
+                    draw_speech_bubble_hd(rc, it->fx, it->fy - 100 * z, sf->speech_text, 172, 255, 196);
                 }
                 break;
             }

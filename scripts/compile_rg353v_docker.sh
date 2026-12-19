@@ -31,6 +31,7 @@ SRCS=(
 CXX_SRCS=(
     "src/gl_ultra.cpp"
     "src/dsp_audio.cpp"
+    "src/char_anim.cpp"
 )
 
 echo "[1/2] Compiling C99 + C++14 sources in parallel for aarch64..."

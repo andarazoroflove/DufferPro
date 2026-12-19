@@ -419,7 +419,7 @@ int main(int argc, char *argv[]) {
     SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
     {
         const char *glu = SDL_getenv("DUFFER_GL_ULTRA");
-        if (glu && glu[0] == '1' && !SDL_getenv("SDL_RENDER_DRIVER")) {
+        if (!(glu && glu[0] == '0') && !SDL_getenv("SDL_RENDER_DRIVER")) {
 #if defined(_WIN32) || defined(__APPLE__)
             SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
 #else
@@ -455,6 +455,10 @@ int main(int argc, char *argv[]) {
     }
 
     SDL_Renderer *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) {
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "");
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    }
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
     if (!renderer) {
         SDL_DestroyWindow(window);

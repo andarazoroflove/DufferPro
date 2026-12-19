@@ -50,7 +50,8 @@ $ZIG_BIN cc -target aarch64-macos -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -
 $ZIG_BIN cc -target aarch64-macos -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/main.c" -o "$OBJ_DIR/main_arm64.o"
 $ZIG_BIN c++ -target aarch64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/gl_ultra.cpp" -o "$OBJ_DIR/gl_ultra_arm64.o"
 $ZIG_BIN c++ -target aarch64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/dsp_audio.cpp" -o "$OBJ_DIR/dsp_audio_arm64.o"
-$ZIG_BIN c++ -target aarch64-macos "$OBJ_DIR/golf_core_arm64.o" "$OBJ_DIR/golf_save_arm64.o" "$OBJ_DIR/sim_sprites_arm64.o" "$OBJ_DIR/ui_font_arm64.o" "$OBJ_DIR/gpu_render_arm64.o" "$OBJ_DIR/links3d_render_arm64.o" "$OBJ_DIR/golf_audio_arm64.o" "$OBJ_DIR/main_arm64.o" "$OBJ_DIR/gl_ultra_arm64.o" "$OBJ_DIR/dsp_audio_arm64.o" "$SDL_FRAMEWORK/Versions/A/SDL2" $RPATH_FLAGS -o "$OBJ_DIR/duffer_pro_arm64"
+$ZIG_BIN c++ -target aarch64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/char_anim.cpp" -o "$OBJ_DIR/char_anim_arm64.o"
+$ZIG_BIN c++ -target aarch64-macos "$OBJ_DIR/golf_core_arm64.o" "$OBJ_DIR/golf_save_arm64.o" "$OBJ_DIR/sim_sprites_arm64.o" "$OBJ_DIR/ui_font_arm64.o" "$OBJ_DIR/gpu_render_arm64.o" "$OBJ_DIR/links3d_render_arm64.o" "$OBJ_DIR/golf_audio_arm64.o" "$OBJ_DIR/main_arm64.o" "$OBJ_DIR/gl_ultra_arm64.o" "$OBJ_DIR/dsp_audio_arm64.o" "$OBJ_DIR/char_anim_arm64.o" "$SDL_FRAMEWORK/Versions/A/SDL2" $RPATH_FLAGS -o "$OBJ_DIR/duffer_pro_arm64"
 
 echo "[3/7] Compiling Intel (x86_64) slice..."
 $ZIG_BIN cc -target x86_64-macos -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/golf_core.c" -o "$OBJ_DIR/golf_core_x86.o"
@@ -63,7 +64,8 @@ $ZIG_BIN cc -target x86_64-macos -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I
 $ZIG_BIN cc -target x86_64-macos -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/main.c" -o "$OBJ_DIR/main_x86.o"
 $ZIG_BIN c++ -target x86_64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/gl_ultra.cpp" -o "$OBJ_DIR/gl_ultra_x86.o"
 $ZIG_BIN c++ -target x86_64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/dsp_audio.cpp" -o "$OBJ_DIR/dsp_audio_x86.o"
-$ZIG_BIN c++ -target x86_64-macos "$OBJ_DIR/golf_core_x86.o" "$OBJ_DIR/golf_save_x86.o" "$OBJ_DIR/sim_sprites_x86.o" "$OBJ_DIR/ui_font_x86.o" "$OBJ_DIR/gpu_render_x86.o" "$OBJ_DIR/links3d_render_x86.o" "$OBJ_DIR/golf_audio_x86.o" "$OBJ_DIR/main_x86.o" "$OBJ_DIR/gl_ultra_x86.o" "$OBJ_DIR/dsp_audio_x86.o" "$SDL_FRAMEWORK/Versions/A/SDL2" $RPATH_FLAGS -o "$OBJ_DIR/duffer_pro_x86"
+$ZIG_BIN c++ -target x86_64-macos -std=c++14 -fno-exceptions -fno-rtti -O2 -I "$PROJECT_ROOT/src" -I "$INCLUDE_DIR" -I "$INCLUDE_DIR/SDL2" -c "$PROJECT_ROOT/src/char_anim.cpp" -o "$OBJ_DIR/char_anim_x86.o"
+$ZIG_BIN c++ -target x86_64-macos "$OBJ_DIR/golf_core_x86.o" "$OBJ_DIR/golf_save_x86.o" "$OBJ_DIR/sim_sprites_x86.o" "$OBJ_DIR/ui_font_x86.o" "$OBJ_DIR/gpu_render_x86.o" "$OBJ_DIR/links3d_render_x86.o" "$OBJ_DIR/golf_audio_x86.o" "$OBJ_DIR/main_x86.o" "$OBJ_DIR/gl_ultra_x86.o" "$OBJ_DIR/dsp_audio_x86.o" "$OBJ_DIR/char_anim_x86.o" "$SDL_FRAMEWORK/Versions/A/SDL2" $RPATH_FLAGS -o "$OBJ_DIR/duffer_pro_x86"
 
 echo "[4/7] Generating Universal 2 Mach-O fat binary..."
 $LIPO_BIN -create -output "$PROJECT_ROOT/build/macos/duffer_pro" "$OBJ_DIR/duffer_pro_x86" "$OBJ_DIR/duffer_pro_arm64"

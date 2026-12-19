@@ -1503,8 +1503,22 @@ static void draw_single_billboard_3d(const GpuRenderContext *rc, const GolfState
         if (pole_h < 16) pole_h = 16;
         int cup_rx = (int)(10.0f * sc);
         if (cup_rx >= 3) {
-            fill_r(r, (int)b->sx - cup_rx - 1, (int)b->sy - cup_rx / 3 - 1, cup_rx * 2 + 2, cup_rx * 2 / 3 + 3, 238, 244, 240, 238);
-            fill_r(r, (int)b->sx - cup_rx, (int)b->sy - cup_rx / 3, cup_rx * 2, cup_rx * 2 / 3 + 1, 12, 18, 12, 250);
+            int cup_ry = cup_rx * 38 / 100;
+            if (cup_ry < 2) cup_ry = 2;
+            int out_rx = cup_rx + 2, out_ry = cup_ry + 1;
+            /* Outer white PVC cup liner ellipse (smooth scanline filled) */
+            for (int dy = -out_ry; dy <= out_ry; ++dy) {
+                float yf = (float)dy / (float)out_ry;
+                int hw = (int)(sqrtf(fmaxf(0.0f, 1.0f - yf * yf)) * (float)out_rx + 0.45f);
+                fill_r(r, (int)b->sx - hw, (int)b->sy + dy, hw * 2 + 1, 1, 240, 246, 242, 242);
+            }
+            /* Dark recessed circular cup interior with subtle lip shadow */
+            for (int dy = -cup_ry; dy <= cup_ry; ++dy) {
+                float yf = (float)dy / (float)cup_ry;
+                int hw = (int)(sqrtf(fmaxf(0.0f, 1.0f - yf * yf)) * (float)cup_rx + 0.35f);
+                Uint8 shade = (dy < 0) ? 10 : (Uint8)(14 + (dy * 18) / (cup_ry > 0 ? cup_ry : 1));
+                fill_r(r, (int)b->sx - hw, (int)b->sy + dy, hw * 2 + 1, 1, shade, (Uint8)(shade + 5), shade, 252);
+            }
         }
         bool is_cur = (b->hole_flag_num == gs->current_hole + 1);
         if (is_putting && gs->putt_reverse_cam && is_cur) {
@@ -2524,8 +2538,22 @@ void links3d_render_frame(GpuRenderContext *rc, const GolfState *gs) {
         if (project_3d(rc, tx, ty, tgz + 0.8f, &tsx, &tsy, &trz)) {
             int rx_px = clamp_i((int)((s_cam.focal_px / trz) * 0.85f), 10, 90);
             int ry_px = rx_px / 3 + 2;
-            border_r(r, (int)tsx - rx_px, (int)tsy - ry_px, rx_px * 2, ry_px * 2, 255, 232, 92, 245);
-            border_r(r, (int)tsx - rx_px / 2, (int)tsy - ry_px / 2, rx_px, ry_px, 84, 242, 255, 235);
+            const int ESEG = 32;
+            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+            for (int ring = 0; ring < 2; ++ring) {
+                float erx = (ring == 0) ? (float)rx_px : ((float)rx_px * 0.50f);
+                float ery = (ring == 0) ? (float)ry_px : ((float)ry_px * 0.50f);
+                if (ring == 0) SDL_SetRenderDrawColor(r, 255, 232, 92, 240);
+                else           SDL_SetRenderDrawColor(r, 84, 242, 255, 235);
+                for (int s = 0; s < ESEG; ++s) {
+                    float a0 = (float)s * (2.0f * (float)M_PI / (float)ESEG);
+                    float a1 = (float)(s + 1) * (2.0f * (float)M_PI / (float)ESEG);
+                    int x0 = (int)(tsx + cosf(a0) * erx), y0 = (int)(tsy + sinf(a0) * ery);
+                    int x1 = (int)(tsx + cosf(a1) * erx), y1 = (int)(tsy + sinf(a1) * ery);
+                    SDL_RenderDrawLine(r, x0, y0, x1, y1);
+                    if (ring == 0) SDL_RenderDrawLine(r, x0, y0 + 1, x1, y1 + 1);
+                }
+            }
             float roll_tiles = (2.4f - (float)gs->shot_spin * 1.1f);
             float rwx = tx + s_cam.fwd_x * roll_tiles;
             float rwy = ty + s_cam.fwd_y * roll_tiles;
@@ -2562,6 +2590,29 @@ void links3d_render_frame(GpuRenderContext *rc, const GolfState *gs) {
     }
 
     update_and_draw_impact_particles_3d(rc, gs);
+
+    /* Active pin distance HUD badge drawn ABOVE shot arc so the trajectory line never obscures it */
+    if (used_gl_shaders && !is_putting && gs->has_pin) {
+        float px = (float)gs->pin_gx + 0.5f;
+        float py = (float)gs->pin_gy + 0.5f;
+        float pin_gz = sample_height_3d(gs, px, py);
+        float tsx, tsy, trz;
+        if (project_3d(rc, px, py, pin_gz + 28.0f, &tsx, &tsy, &trz) && trz < 185.0f) {
+            float ball_gz = sample_height_3d(gs, bx, by);
+            int32_t pin_yds = golf_distance_to_pin_yards(gs);
+            int elev_ft = (int)roundf((pin_gz - ball_gz) * 0.75f);
+            char pbuf[64];
+            snprintf(pbuf, sizeof(pbuf), "PIN %d YDS (%+d FT)", pin_yds, elev_ft);
+            int32_t tw = 0, th = 0;
+            ui_font_measure(UI_FONT_SM, pbuf, &tw, &th);
+            int bx0 = (int)tsx - tw / 2 - 8, by0 = (int)tsy - 34;
+            if (by0 > 64 && bx0 > 4 && bx0 + tw + 16 < W - 4) {
+                fill_r(r, bx0, by0, tw + 16, 22, 14, 22, 34, 232);
+                border_r(r, bx0, by0, tw + 16, 22, 248, 214, 102, 242);
+                ui_font_draw(r, UI_FONT_SM, bx0 + 8, by0 + 2, pbuf, 255, 238, 138, 255, true);
+            }
+        }
+    }
 
     float ball_air = (float)(gs->ball.z - gs->ball.ground_z) / (float)FIXED_ONE;
     if (ball_air < 0.0f) ball_air = 0.0f;
@@ -3127,7 +3178,7 @@ bool links3d_handle_click(GpuRenderContext *rc, GolfState *gs, int32_t mx, int32
         float rdx = s_cam.fwd_x + u * s_cam.rgt_x;
         float rdy = s_cam.fwd_y + u * s_cam.rgt_y;
         int gw = active_w3d(gs), gh = active_h3d(gs);
-        for (float d = 0.7f; d < 88.0f; d += (is_putting ? 0.08f : 0.20f)) {
+        for (float d = 0.7f; d < 150.0f; d += (is_putting ? 0.08f : 0.22f)) {
             float wx = s_cam.cam_x + rdx * d;
             float wy = s_cam.cam_y + rdy * d;
             if (wx < 0.5f || wy < 0.5f || wx >= (float)gw - 0.5f || wy >= (float)gh - 0.5f) continue;

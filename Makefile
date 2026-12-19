@@ -7,8 +7,8 @@ CFLAGS ?= -std=c99 -Wall -Wextra -O2
 CXXFLAGS ?= -std=c++14 -fno-exceptions -fno-rtti -Wall -Wextra -O2
 
 SRCS = src/golf_core.c src/golf_save.c src/sim_sprites.c src/ui_font.c src/gpu_render.c src/links3d_render.c src/golf_audio.c src/main.c
-CXX_SRCS = src/gl_ultra.cpp src/dsp_audio.cpp
-OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/links3d_render.o src/golf_audio.o src/main.o src/gl_ultra.o src/dsp_audio.o
+CXX_SRCS = src/gl_ultra.cpp src/dsp_audio.cpp src/char_anim.cpp
+OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/links3d_render.o src/golf_audio.o src/main.o src/gl_ultra.o src/dsp_audio.o src/char_anim.o
 
 ifeq ($(OS),Windows_NT)
     TARGET = build/duffer.exe

@@ -11,7 +11,9 @@
 #include "gpu_render.h"
 #include "links3d_render.h"
 #include "gl_ultra.h"
+#include "char_anim.h"
 #include "dsp_audio.h"
+#include "ui_font.h"
 
 static bool is_playing_surf(uint8_t s) {
     return (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN ||
@@ -322,8 +324,11 @@ int main(void) {
         printf("[FAIL] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    if (!SDL_getenv("SDL_RENDER_DRIVER") && SDL_getenv("DUFFER_GL_ULTRA")) {
-        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+    {
+        const char *glu = SDL_getenv("DUFFER_GL_ULTRA");
+        if (!SDL_getenv("SDL_RENDER_DRIVER") && !(glu && glu[0] == '0')) {
+            SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+        }
     }
     const int W = 1920, H = 1080;
     SDL_Window   *win = SDL_CreateWindow("DufferVerify", 0, 0, 640, 360, SDL_WINDOW_HIDDEN);
@@ -503,12 +508,101 @@ int main(void) {
     SAVE_SHOT("verify_v5_8_links3d_valkenvania.bmp");
     printf("[8/8] Saved verify_v5_8_links3d_valkenvania.bmp\n");
 
+    /* 13. Phase 3 Character Animation & Random Quirks Unit Assertion + Contact Sheet */
+    {
+        char_anim_reset_entities();
+        int walk_mask = 0;
+        for (int t = 1; t <= 120; ++t) {
+            CharAnimPose p = char_anim_update_entity(CHAR_ENT_DANNY, 0, (uint32_t)t, 10.0f + (float)t * 0.04f, 10.0f, true, false);
+            if (p.mode == CHAR_ANIM_WALK) walk_mask |= (1 << (p.frame_idx & 7));
+        }
+        int quirk_mask = 0;
+        int idle_ticks = 0;
+        for (int t = 1; t <= 3500; ++t) {
+            CharAnimPose p = char_anim_update_entity(CHAR_ENT_GUEST, 3, (uint32_t)t, 20.0f, 20.0f, false, true);
+            if (p.mode == CHAR_ANIM_IDLE) idle_ticks++;
+            else if (p.mode >= CHAR_ANIM_QUIRK_LOOK_AROUND) quirk_mask |= (1 << (int)p.mode);
+        }
+        int distinct_quirks = 0;
+        for (int b = 0; b < 16; ++b) if (quirk_mask & (1 << b)) distinct_quirks++;
+        printf("[ASSERT] Articulated Walk Cycle & Quirks: walk_frames_mask=0x%02X, idle_ticks=%d, distinct_quirks=%d\n",
+               walk_mask, idle_ticks, distinct_quirks);
+        if (walk_mask != 0xFF || idle_ticks < 200 || distinct_quirks < 2) {
+            printf("[FAIL] Character walk cycle or random quirks did not trigger as expected!\n");
+            return 1;
+        }
+
+        /* Render 1280x720 contact sheet (saved cleanly as BMP) */
+        const int SW = 1280, SH = 720;
+        SDL_Texture *sheet = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, SW, SH);
+        if (sheet) {
+            SDL_SetRenderTarget(ren, sheet);
+            SDL_SetRenderDrawColor(ren, 26, 62, 34, 255);
+            SDL_RenderClear(ren);
+            ui_font_draw(ren, UI_FONT_MD, 24, 14, "PHASE 3: ARTICULATED 8-FRAME WALK CYCLES (SE / SW / NE) & 6 HUMAN QUIRKS", 248, 224, 128, 255, true);
+
+            const SimSpriteId row_sids[3] = { SIM_SPR_DANNY_0, SIM_SPR_GUEST_0, SIM_SPR_STAFF_GK_0 };
+            const int         row_dirs[3] = { 0, 1, 3 };
+            const char       *row_lbls[3] = { "DANNY (SE)", "GUEST (SW)", "GK (NE)" };
+            for (int row = 0; row < 3; ++row) {
+                int y0 = 56 + row * 162;
+                SDL_SetRenderDrawColor(ren, 34, 78, 42, 255);
+                SDL_Rect band = { 16, y0, SW - 32, 148 };
+                SDL_RenderFillRect(ren, &band);
+                ui_font_draw(ren, UI_FONT_SM, 24, y0 + 6, row_lbls[row], 228, 248, 220, 255, true);
+                int fw = 0, fh = 0, ax = 0, ay = 0, nf = 0;
+                SDL_Texture *strip = char_anim_get_sdl_strip(ren, row_sids[row], row_dirs[row], CHAR_ANIM_WALK, &fw, &fh, &ax, &ay, &nf);
+                if (strip && fw > 0 && fh > 0 && nf == 8) {
+                    float sc = 112.0f / (float)fh;
+                    int dw = (int)((float)fw * sc), dh = (int)((float)fh * sc);
+                    for (int k = 0; k < 8; ++k) {
+                        int cx = 148 + k * 138;
+                        SDL_Rect src = { k * fw, 0, fw, fh };
+                        SDL_Rect dst = { cx - dw / 2, y0 + 22 + (116 - dh), dw, dh };
+                        SDL_RenderCopy(ren, strip, &src, &dst);
+                        char fl[16];
+                        snprintf(fl, sizeof(fl), "F%d", k);
+                        ui_font_draw_centered(ren, UI_FONT_SM, cx, y0 + 128, fl, 200, 232, 200, 220, true);
+                    }
+                }
+            }
+
+            /* Row 4: All 6 Human Quirk Animations at peak frame */
+            int qy0 = 542;
+            SDL_SetRenderDrawColor(ren, 28, 52, 62, 255);
+            SDL_Rect qband = { 16, qy0, SW - 32, 162 };
+            SDL_RenderFillRect(ren, &qband);
+            ui_font_draw(ren, UI_FONT_SM, 24, qy0 + 6, "6 HUMAN QUIRKS (DANNY SE)", 248, 224, 132, 255, true);
+            const char *qlbls[6] = { "LOOK AROUND", "CHECK WATCH", "WIPE BROW", "ADJUST HAT", "STRETCH BACK", "WAVE / HOP" };
+            const int   qpeak[6] = { 1, 3, 3, 3, 3, 3 };
+            for (int q = 0; q < 6; ++q) {
+                CharAnimMode m = (CharAnimMode)(CHAR_ANIM_QUIRK_LOOK_AROUND + q);
+                int fw = 0, fh = 0, ax = 0, ay = 0, nf = 0;
+                SDL_Texture *strip = char_anim_get_sdl_strip(ren, SIM_SPR_DANNY_0, 0, m, &fw, &fh, &ax, &ay, &nf);
+                int cx = 190 + q * 184;
+                if (strip && fw > 0 && fh > 0 && nf > 0) {
+                    float sc = 118.0f / (float)fh;
+                    int dw = (int)((float)fw * sc), dh = (int)((float)fh * sc);
+                    int fk = (qpeak[q] < nf) ? qpeak[q] : (nf - 1);
+                    SDL_Rect src = { fk * fw, 0, fw, fh };
+                    SDL_Rect dst = { cx - dw / 2, qy0 + 22 + (120 - dh), dw, dh };
+                    SDL_RenderCopy(ren, strip, &src, &dst);
+                }
+                ui_font_draw_centered(ren, UI_FONT_SM, cx, qy0 + 142, qlbls[q], 255, 244, 188, 255, true);
+            }
+            gpu_save_screenshot_bmp(ren, SW, SH, "verify_v5_9_char_anim_sheet.bmp");
+            printf("[9/9] Saved verify_v5_9_char_anim_sheet.bmp\n");
+            SDL_SetRenderTarget(ren, rt);
+            SDL_DestroyTexture(sheet);
+        }
+    }
+
     gpu_render_shutdown(&rc);
     if (rt) SDL_DestroyTexture(rt);
     SDL_DestroyRenderer(ren);
     if (surf) SDL_FreeSurface(surf);
     if (win) SDL_DestroyWindow(win);
     SDL_Quit();
-    printf("=== ALL DUFFER-PRO 3.0 v0.95-noonan VERIFICATION TESTS PASSED ===\n");
+    printf("=== ALL DUFFER-PRO v%s VERIFICATION TESTS PASSED ===\n", DUFFER_VERSION);
     return 0;
 }

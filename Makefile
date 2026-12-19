@@ -1,20 +1,23 @@
 # Duffer-Pro Makefile
-# Portable C99 Makefile supporting MinGW (Windows), Linux, and macOS
+# Hybrid C99 Core + C++14 Shader/DSP Presentation Layer supporting MinGW (Windows), Linux, macOS, and GBA
 
 CC = gcc
+CXX = g++
 CFLAGS ?= -std=c99 -Wall -Wextra -O2
+CXXFLAGS ?= -std=c++14 -fno-exceptions -fno-rtti -Wall -Wextra -O2
 
 SRCS = src/golf_core.c src/golf_save.c src/sim_sprites.c src/ui_font.c src/gpu_render.c src/links3d_render.c src/golf_audio.c src/main.c
-OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/links3d_render.o src/golf_audio.o src/main.o
+CXX_SRCS = src/gl_ultra.cpp src/dsp_audio.cpp
+OBJS = src/golf_core.o src/golf_save.o src/sim_sprites.o src/ui_font.o src/gpu_render.o src/links3d_render.o src/golf_audio.o src/main.o src/gl_ultra.o src/dsp_audio.o
 
 ifeq ($(OS),Windows_NT)
     TARGET = build/duffer.exe
     ifneq ($(wildcard vendor/SDL2/include/SDL2/SDL.h),)
         INCLUDES = -Isrc -Ivendor/SDL2/include
-        LDFLAGS = -Lvendor/SDL2/lib -lmingw32 -lSDL2main -lSDL2 -mwindows
+        LDFLAGS = -Lvendor/SDL2/lib -lmingw32 -lSDL2main -lSDL2 -static-libstdc++ -static-libgcc -mwindows
     else
         INCLUDES = -Isrc $(shell sdl2-config --cflags 2>nul)
-        LDFLAGS = $(shell sdl2-config --libs 2>nul) -mwindows
+        LDFLAGS = $(shell sdl2-config --libs 2>nul) -static-libstdc++ -static-libgcc -mwindows
     endif
 else
     TARGET = build/duffer
@@ -25,12 +28,15 @@ endif
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
+src/%.o: src/%.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
 all: $(TARGET)
 
 ifeq ($(OS),Windows_NT)
 $(TARGET): $(OBJS)
 	@if not exist build mkdir build
-	$(CC) $(OBJS) -o $(TARGET) $(LDFLAGS)
+	$(CXX) $(OBJS) -o $(TARGET) $(LDFLAGS)
 	@if exist vendor\SDL2\bin\SDL2.dll copy /Y vendor\SDL2\bin\SDL2.dll build\SDL2.dll >nul
 	@copy /Y build\duffer.exe build\duffer_pro.exe >nul
 	@echo Built targets: build/duffer.exe and build/duffer_pro.exe
@@ -43,7 +49,7 @@ clean:
 else
 $(TARGET): $(OBJS)
 	@mkdir -p build
-	$(CC) $(OBJS) -o $(TARGET) $(LDFLAGS)
+	$(CXX) $(OBJS) -o $(TARGET) $(LDFLAGS)
 	@cp -f build/duffer build/duffer_pro 2>/dev/null || true
 	@echo Built target: $(TARGET)
 

@@ -7,41 +7,79 @@
 #endif
 
 typedef struct {
-    int32_t w, h, ax, ay;
-    uint32_t px_rle_len;
-    uint32_t al_rle_len;
-    uint32_t *pal;
-    uint8_t  *px_rle;
-    uint8_t  *al_rle;
-    uint8_t  *px_dec;
-    uint8_t  *al_dec;
+    int32_t  w, h, ax, ay;
+    uint32_t qoi_len;
+    uint8_t  *qoi_data;
+    uint32_t *argb_dec;
 } PackedEntry;
 
 static PackedEntry s_entries[SIM_SPR_TOTAL_SLOTS];
 static SimSprite   s_sprites[SIM_SPR_TOTAL_SLOTS];
 static bool        s_loaded = false;
 
-static void rle_decode(const uint8_t *src, uint32_t src_len, uint8_t *dst, size_t dst_len) {
+static void qoi_decode_argb(const uint8_t *src, uint32_t src_len, uint32_t *dst, size_t npix) {
+    uint32_t index[64];
+    memset(index, 0, sizeof(index));
+    uint8_t pr = 0, pg = 0, pb = 0, pa = 0;
+    uint32_t prev_key = 0;
+    uint32_t prev_argb = 0;
     uint32_t si = 0;
-    size_t di = 0;
-    while (si < src_len && di < dst_len) {
-        uint8_t ctrl = src[si++];
-        if (ctrl & 0x80u) {
-            size_t run = (size_t)(ctrl - 0x80u) + 2u;
-            uint8_t val = (si < src_len) ? src[si++] : 0u;
-            if (di + run > dst_len) run = dst_len - di;
-            memset(dst + di, val, run);
-            di += run;
-        } else {
-            size_t lit = (size_t)ctrl + 1u;
-            if (si + lit > src_len) lit = src_len - si;
-            if (di + lit > dst_len) lit = dst_len - di;
-            memcpy(dst + di, src + si, lit);
-            si += (uint32_t)lit;
-            di += lit;
+    int run = 0;
+
+    for (size_t di = 0; di < npix; ++di) {
+        if (run > 0) {
+            run--;
+            dst[di] = prev_argb;
+            continue;
         }
+        if (si >= src_len) {
+            dst[di] = prev_argb;
+            continue;
+        }
+        uint8_t b0 = src[si++];
+        if (b0 == 0xFEu) {
+            if (si + 3 <= src_len) {
+                pr = src[si++]; pg = src[si++]; pb = src[si++];
+            }
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if (b0 == 0xFFu) {
+            if (si + 4 <= src_len) {
+                pr = src[si++]; pg = src[si++]; pb = src[si++]; pa = src[si++];
+            }
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if ((b0 & 0xC0u) == 0x00u) {
+            prev_key = index[b0 & 63u];
+            pa = (uint8_t)(prev_key >> 24);
+            pr = (uint8_t)((prev_key >> 16) & 63u);
+            pg = (uint8_t)((prev_key >> 8) & 63u);
+            pb = (uint8_t)(prev_key & 63u);
+        } else if ((b0 & 0xC0u) == 0x40u) {
+            pr = (uint8_t)((pr + ((int)((b0 >> 4) & 3u) - 2)) & 63);
+            pg = (uint8_t)((pg + ((int)((b0 >> 2) & 3u) - 2)) & 63);
+            pb = (uint8_t)((pb + ((int)(b0 & 3u) - 2)) & 63);
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if ((b0 & 0xC0u) == 0x80u) {
+            uint8_t b1 = (si < src_len) ? src[si++] : 0u;
+            int dg = (int)(b0 & 0x3Fu) - 32;
+            pr = (uint8_t)((pr + dg - 8 + (int)((b1 >> 4) & 0x0Fu)) & 63);
+            pg = (uint8_t)((pg + dg) & 63);
+            pb = (uint8_t)((pb + dg - 8 + (int)(b1 & 0x0Fu)) & 63);
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else {
+            run = (int)(b0 & 0x3Fu);
+            dst[di] = prev_argb;
+            continue;
+        }
+        uint32_t r8 = ((uint32_t)pr << 2) | ((uint32_t)pr >> 4);
+        uint32_t g8 = ((uint32_t)pg << 2) | ((uint32_t)pg >> 4);
+        uint32_t b8 = ((uint32_t)pb << 2) | ((uint32_t)pb >> 4);
+        prev_argb = (pa == 0) ? 0u : (((uint32_t)pa << 24) | (r8 << 16) | (g8 << 8) | b8);
+        dst[di] = prev_argb;
     }
-    if (di < dst_len) memset(dst + di, 0, dst_len - di);
 }
 
 static FILE *open_pak(void) {
@@ -77,35 +115,30 @@ bool sim_sprites_load(void) {
     uint32_t ver = 0, count = 0;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DSPK", 4) != 0 ||
         fread(&ver, 4, 1, fp) != 1 || fread(&count, 4, 1, fp) != 1 ||
-        ver != 4 || count != SIM_SPR_TOTAL_SLOTS) {
-        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 4 / %u)\n",
+        ver != 5 || count != SIM_SPR_TOTAL_SLOTS) {
+        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 5 / %u)\n",
                 ver, count, (unsigned)SIM_SPR_TOTAL_SLOTS);
         fclose(fp);
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
         int32_t hdr[4];
-        uint32_t lens[2];
-        if (fread(hdr, 4, 4, fp) != 4 || fread(lens, 4, 2, fp) != 2) {
+        uint32_t qlen = 0;
+        if (fread(hdr, 4, 4, fp) != 4 || fread(&qlen, 4, 1, fp) != 1) {
             fclose(fp); sim_sprites_free(); return false;
         }
         PackedEntry *e = &s_entries[i];
         e->w = hdr[0]; e->h = hdr[1]; e->ax = hdr[2]; e->ay = hdr[3];
-        e->px_rle_len = lens[0]; e->al_rle_len = lens[1];
-        e->pal    = (uint32_t *)malloc(256 * sizeof(uint32_t));
-        e->px_rle = (uint8_t *)malloc(e->px_rle_len ? e->px_rle_len : 1);
-        e->al_rle = (uint8_t *)malloc(e->al_rle_len ? e->al_rle_len : 1);
-        if (!e->pal || !e->px_rle || !e->al_rle ||
-            fread(e->pal, 4, 256, fp) != 256 ||
-            fread(e->px_rle, 1, e->px_rle_len, fp) != e->px_rle_len ||
-            fread(e->al_rle, 1, e->al_rle_len, fp) != e->al_rle_len) {
+        e->qoi_len = qlen;
+        e->qoi_data = (uint8_t *)malloc(qlen ? qlen : 1);
+        if (!e->qoi_data || fread(e->qoi_data, 1, qlen, fp) != qlen) {
             fclose(fp); sim_sprites_free(); return false;
         }
         s_sprites[i].w = e->w;
         s_sprites[i].h = e->h;
         s_sprites[i].anchor_x = e->ax;
         s_sprites[i].anchor_y = e->ay;
-        s_sprites[i].palette = e->pal;
+        s_sprites[i].argb32 = NULL;
     }
     fclose(fp);
     s_loaded = true;
@@ -114,11 +147,8 @@ bool sim_sprites_load(void) {
 
 void sim_sprites_free(void) {
     for (int i = 0; i < SIM_SPR_TOTAL_SLOTS; ++i) {
-        free(s_entries[i].pal);
-        free(s_entries[i].px_rle);
-        free(s_entries[i].al_rle);
-        free(s_entries[i].px_dec);
-        free(s_entries[i].al_dec);
+        free(s_entries[i].qoi_data);
+        free(s_entries[i].argb_dec);
     }
     memset(s_entries, 0, sizeof(s_entries));
     memset(s_sprites, 0, sizeof(s_sprites));
@@ -145,17 +175,13 @@ const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4) {
     if (id < 0 || id >= SIM_SPR_COUNT) id = (SimSpriteId)0;
     int slot = ((int)id << 2) | (dir4 & 3);
     PackedEntry *e = &s_entries[slot];
-    if (!e->px_dec && e->w > 0 && e->h > 0) {
+    if (!e->argb_dec && e->w > 0 && e->h > 0) {
         size_t n = (size_t)e->w * (size_t)e->h;
-        e->px_dec = (uint8_t *)malloc(n);
-        e->al_dec = (uint8_t *)malloc(n);
-        if (e->px_dec && e->al_dec) {
-            rle_decode(e->px_rle, e->px_rle_len, e->px_dec, n);
-            rle_decode(e->al_rle, e->al_rle_len, e->al_dec, n);
-            free(e->px_rle); e->px_rle = NULL; e->px_rle_len = 0;
-            free(e->al_rle); e->al_rle = NULL; e->al_rle_len = 0;
-            s_sprites[slot].pixels = e->px_dec;
-            s_sprites[slot].alphas = e->al_dec;
+        e->argb_dec = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (e->argb_dec) {
+            qoi_decode_argb(e->qoi_data, e->qoi_len, e->argb_dec, n);
+            free(e->qoi_data); e->qoi_data = NULL; e->qoi_len = 0;
+            s_sprites[slot].argb32 = e->argb_dec;
         }
     }
     return &s_sprites[slot];

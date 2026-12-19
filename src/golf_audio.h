@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include "fixed_math.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Procedural Sound Effect Types */
 typedef enum {
     SFX_NONE = 0,
@@ -85,5 +89,14 @@ void golf_audio_play_voice_quote(GolfVoiceQuoteId quote_id);
 /* Update dynamic ambient soundscape (called in main loop) */
 void golf_audio_update_ambient(fixed wind_speed, int water_proximity_percent);
 void golf_audio_update_ambient_pro(fixed wind_speed, int water_proximity_percent, int clubhouse_proximity_percent);
+
+/* Spatial 2D/3D Stereo Panning, Distance Air-Absorption & Multi-Layered Foley Extensions */
+void golf_audio_play_sfx_spatial(GolfSfxType sfx, float pan_lr, float dist_norm, float vel_scale);
+void golf_audio_set_listener(float cam_wx, float cam_wy, float right_dx, float right_dy, float zoom_scale);
+void golf_audio_play_world_sfx(GolfSfxType sfx, float world_gx, float world_gy, float vel_scale);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* GOLF_AUDIO_H */

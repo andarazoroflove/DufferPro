@@ -10,6 +10,7 @@ Generates:
 import math
 import os
 import struct
+import subprocess
 from collections import deque
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
@@ -617,7 +618,7 @@ def draw_striped_awning(dr, cx, cy, x0, x1, y_wall, y_out, z_top, z_bot, col_a, 
         dr.polygon([p3, p2, v2, v3], fill=_tint(c, 0.86))
 
 
-def build_simgolf_facility(kind):
+def build_simgolf_facility(kind, anim_phase=0.0):
     """Renders 16 richly detailed 4x-supersampled Architectural SimGolf Resort Facilities & Landmarks."""
     SS_W, SS_H = 640, 560
     im = Image.new("RGBA", (SS_W, SS_H), (0, 0, 0, 0))
@@ -863,10 +864,12 @@ def build_simgolf_facility(kind):
         draw_iso_box(dr, cx, cy, -14, -14, 90, 14, 14, 108, (104, 70, 46), (90, 60, 38), (74, 48, 30), style="clapboard")
         draw_iso_gable_roof(dr, cx, cy, -16, -16, 16, 16, 108, 122, (82, 56, 38), (66, 44, 30), (92, 62, 42))
         hub = iso_pt(cx, cy, 15, 3, 100)
-        for ang_deg in (28, 118, 208, 298):
+        for base_ang in (28.0, 118.0, 208.0, 298.0):
+            ang_deg = base_ang + anim_phase * 90.0
             rad = math.radians(ang_deg)
-            ux, uy = math.cos(rad), math.sin(rad)
-            px, py = -uy * 16, ux * 16
+            # Isometric foreshortening on the right-facing (x=+15) sail plane!
+            ux, uy = math.cos(rad) * 0.82, math.sin(rad) * 1.02 - math.cos(rad) * 0.24
+            px, py = -uy * 15, ux * 15
             ex, ey = hub[0] + ux * 116, hub[1] + uy * 116
             s0 = (hub[0] + ux * 20, hub[1] + uy * 20)
             # Canvas sail panel + wooden lattice rungs
@@ -882,7 +885,33 @@ def build_simgolf_facility(kind):
         dr.ellipse([hub[0] - 9, hub[1] - 9, hub[0] + 9, hub[1] + 9], fill=(64, 42, 26), outline=(214, 180, 96), width=2)
         draw_iso_shrub(dr, cx, cy, -24, 28, 5, rad=8, blossoms=(242, 204, 84))
         draw_iso_shrub(dr, cx, cy, 26, -24, 5, rad=7, blossoms=(238, 92, 108))
-        return premul_resize(im, 220, 256, 1.0, 1.0)
+        # Fixed crop box across all 8 sail rotation frames so tower base never shifts 1 pixel!
+        fixed = im.crop((136, 12, 504, 492))
+        r_ch, g_ch, b_ch, a_ch = fixed.split()
+        pm = Image.merge("RGBA", (
+            ImageChops.multiply(r_ch, a_ch),
+            ImageChops.multiply(g_ch, a_ch),
+            ImageChops.multiply(b_ch, a_ch),
+            a_ch,
+        )).resize((200, 260), Image.Resampling.LANCZOS)
+        rr, rg, rb2, ra = pm.split()
+        rrb, rgb_b, rbb, rab = bytearray(rr.tobytes()), bytearray(rg.tobytes()), bytearray(rb2.tobytes()), bytearray(ra.tobytes())
+        for i in range(len(rab)):
+            ai = rab[i]
+            if ai < 14:
+                rab[i] = rrb[i] = rgb_b[i] = rbb[i] = 0
+            else:
+                af = ai / 255.0
+                rrb[i] = min(255, int(rrb[i] / af))
+                rgb_b[i] = min(255, int(rgb_b[i] / af))
+                rbb[i] = min(255, int(rbb[i] / af))
+        out_wm = Image.merge("RGBA", (
+            Image.frombytes("L", (200, 260), bytes(rrb)),
+            Image.frombytes("L", (200, 260), bytes(rgb_b)),
+            Image.frombytes("L", (200, 260), bytes(rbb)),
+            Image.frombytes("L", (200, 260), bytes(rab)),
+        ))
+        return apply_pbr_relight(out_wm)
 
     if kind == "GAZEBO":
         # Ornate Victorian Carved-Wood Garden Gazebo with Balustrade, Frieze Arches, Copper Dome & Roses
@@ -1219,14 +1248,14 @@ def _render_links_golfer_pose(pose_cfg):
     _draw_shaded_limb(dr, l_hip, l_knee, 38, 30, _tint(khaki_md, 0.90), _tint(khaki_hi, 0.90), _tint(khaki_sh, 0.88))
     _draw_shaded_limb(dr, l_knee, l_ankle, 29, 23, _tint(khaki_md, 0.90), _tint(khaki_hi, 0.90), _tint(khaki_sh, 0.88))
 
-    # 2. Trail (Right / Closer to Camera) Shoe & Khaki Trouser Leg
-    if r_heel_up > 0.4:
-        # Classic PGA finish: right shoe pivoted up vertically onto the toe!
-        toe_pt = (r_ankle[0] + 44, r_ankle[1] + 18)
-        heel_pt = (r_ankle[0] - 14, r_ankle[1] - 34)
+    # 2. Trail (Right / Closer to Camera) Shoe & Khaki Trouser Leg (continuous smooth heel lift 0.0 -> 1.0!)
+    if r_heel_up > 0.04:
+        hu = min(1.0, max(0.0, float(r_heel_up)))
+        toe_pt = (r_ankle[0] + int(48 - 4 * hu), r_ankle[1] + 19)
+        heel_pt = (r_ankle[0] - int(20 - 6 * hu), r_ankle[1] + int(12 - 46 * hu))
         _draw_shaded_limb(dr, heel_pt, toe_pt, 16, 15, shoe_w, shoe_w, shoe_so)
-        dr.ellipse([toe_pt[0] - 16, toe_pt[1] - 8, toe_pt[0] + 20, toe_pt[1] + 12], fill=shoe_so)
-        r_leg_end = (r_ankle[0] + 6, r_ankle[1] - 16)
+        dr.ellipse([toe_pt[0] - 16, toe_pt[1] - 8, toe_pt[0] + 22, toe_pt[1] + 12], fill=shoe_so)
+        r_leg_end = (r_ankle[0] + int(6 * hu), r_ankle[1] - int(16 * hu))
     else:
         dr.ellipse([r_ankle[0] - 26, r_ankle[1] + 10, r_ankle[0] + 74, r_ankle[1] + 36], fill=shoe_so)
         dr.polygon([(r_ankle[0] - 22, r_ankle[1] + 20), (r_ankle[0] + 70, r_ankle[1] + 22),
@@ -1354,10 +1383,15 @@ def _render_links_golfer_pose(pose_cfg):
     dr.ellipse([hands[0] - 18, hands[1] - 18, hands[0] + 16, hands[1] + 14], fill=glove_w, outline=(172, 176, 186))
     dr.ellipse([hands[0] - 10, hands[1] - 8, hands[0] + 20, hands[1] + 20], fill=skin_md, outline=skin_sh)
 
-    # Optional impact swoosh arc on Frame 5
-    if pose_cfg.get("swoosh", False):
-        dr.arc([160, 260, 580, 930], 335, 72, fill=(255, 252, 230, 155), width=12)
-        dr.arc([172, 272, 568, 918], 342, 68, fill=(255, 255, 255, 210), width=5)
+    # Optional multi-intensity downswing / impact / release swoosh arc
+    swoosh_val = float(pose_cfg.get("swoosh", 0.0))
+    if swoosh_val > 0.05:
+        a1 = max(12, min(220, int(165 * swoosh_val)))
+        a2 = max(16, min(245, int(225 * swoosh_val)))
+        sa = int(pose_cfg.get("swoosh_a0", 332))
+        ea = int(pose_cfg.get("swoosh_a1", 74))
+        dr.arc([156, 256, 584, 934], sa, ea, fill=(255, 250, 224, a1), width=14)
+        dr.arc([170, 270, 570, 920], sa + 6, ea - 4, fill=(255, 255, 255, a2), width=6)
 
     # Downsample 3x (660x990 -> 220x330) WITHOUT cropping so fixed foot anchor (0.40, 0.94) never shifts 1 pixel!
     r_ch, g_ch, b_ch, a_ch = im.split()
@@ -1387,64 +1421,147 @@ def _render_links_golfer_pose(pose_cfg):
     return apply_pbr_relight(out, warmth=1.04, contrast=1.09, sharpen=True)
 
 
+def _fill_pose_defaults(p):
+    p = dict(p)
+    spine_lean = p.get("spine_lean", 74)
+    torso_turn = p.get("torso_turn", 0.0)
+    crouch = p.get("crouch", 0)
+    hip_x = 222 + int(torso_turn * 18)
+    sh_cx = hip_x + spine_lean - int(torso_turn * 16)
+    sh_cy = 358 + crouch + int(abs(spine_lean) * 0.16)
+    l_sh = (sh_cx + 18 - int(torso_turn * 24), sh_cy - 10)
+    r_sh = (sh_cx - 14 + int(torso_turn * 22), sh_cy + 10)
+    hands = p["hands"]
+    if "l_elb" not in p:
+        p["l_elb"] = ((l_sh[0] + hands[0]) // 2 + 12, (l_sh[1] + hands[1]) // 2 + 6)
+    if "r_elb" not in p:
+        p["r_elb"] = ((r_sh[0] + hands[0]) // 2 - 8, (r_sh[1] + hands[1]) // 2 + 14)
+    p.setdefault("r_heel_up", 0.0)
+    p.setdefault("club_behind", False)
+    p.setdefault("swoosh", 0.0)
+    return p
+
+
+def _interp_pose(p0, p1, t):
+    a = _fill_pose_defaults(p0)
+    b = _fill_pose_defaults(p1)
+    # Smooth cubic ease inside segment for organic tour tempo
+    st = t * t * (3.0 - 2.0 * t)
+    def lp(k):
+        return a[k] + (b[k] - a[k]) * st
+    def lp2(k):
+        return (int(round(a[k][0] + (b[k][0] - a[k][0]) * st)),
+                int(round(a[k][1] + (b[k][1] - a[k][1]) * st)))
+    out = dict(
+        spine_lean=int(round(lp("spine_lean"))),
+        torso_turn=lp("torso_turn"),
+        crouch=int(round(lp("crouch"))),
+        hands=lp2("hands"),
+        club=lp2("club"),
+        l_elb=lp2("l_elb"),
+        r_elb=lp2("r_elb"),
+        r_heel_up=lp("r_heel_up"),
+        club_kind=b.get("club_kind", a.get("club_kind", "driver")),
+        look=b.get("look", "ball") if st >= 0.52 else a.get("look", "ball"),
+        club_behind=b["club_behind"] if st >= 0.55 else a["club_behind"],
+        swoosh=lp("swoosh"),
+        swoosh_a0=int(round(a.get("swoosh_a0", 332) + (b.get("swoosh_a0", 332) - a.get("swoosh_a0", 332)) * st)),
+        swoosh_a1=int(round(a.get("swoosh_a1", 74) + (b.get("swoosh_a1", 74) - a.get("swoosh_a1", 74)) * st)),
+    )
+    return out
+
+
+def _sample_pose_chain(keyframes, out_count):
+    """Samples `out_count` silky 60fps poses along a keyframe chain (t_norm, pose_dict)."""
+    res = []
+    for i in range(out_count):
+        u = i / max(1.0, float(out_count - 1))
+        seg = len(keyframes) - 2
+        for k in range(len(keyframes) - 1):
+            if u <= keyframes[k + 1][0] + 1e-6:
+                seg = k
+                break
+        t0, p0 = keyframes[seg]
+        t1, p1 = keyframes[seg + 1]
+        lt = 0.0 if t1 <= t0 else max(0.0, min(1.0, (u - t0) / (t1 - t0)))
+        res.append(_interp_pose(p0, p1, lt))
+    return res
+
+
 def build_links_3d_golfer_frames():
     """
-    Builds 16 locked-anchor 220x330 behind-the-golfer Links 2003 / PGA Tour 2K frames:
-      0:DrvAddr, 1:Takeaway, 2:HalfBack, 3:DrvTop, 4:DownLag, 5:Impact, 6:Release, 7:HighFinish,
-      8:IronAddr, 9:IronTop, 10:IronFinish, 11:PuttAddr, 12:PuttBack, 13:PuttFollow, 14:BirdiePump, 15:ParWatch
+    Builds 44 locked-anchor 220x330 behind-the-golfer Links 2003 / PGA Tour 2K 60fps frames:
+      0..23  (24 frames): Continuous 60fps Driver / Fairway-Wood Full Tour Swing
+      24..35 (12 frames): Continuous 60fps Forged Iron / Wedge Crisp 3/4 Swing
+      36..41 ( 6 frames): Silky Pendulum Putting Stroke
+      42     ( 1 frame ): Birdie Fist-Pump Celebration
+      43     ( 1 frame ): Composed Fairway Shot-Watch
     """
-    poses = [
-        # 0: Stationary Driver Address — facing sideways right across ball, driver head at (542, 916) right behind ball!
-        dict(spine_lean=76, torso_turn=0.0, crouch=0, hands=(366, 560), club=(542, 916), club_kind="driver", look="ball"),
-        # 1: Smooth Low Takeaway along target line (club sweeps back toward camera/left-of-ball)
-        dict(spine_lean=72, torso_turn=-0.32, crouch=2, hands=(318, 536), club=(360, 820), club_kind="driver", look="ball"),
-        # 2: Halfway Back (left arm straight, club rising parallel)
-        dict(spine_lean=68, torso_turn=-0.65, crouch=2, hands=(246, 444), club=(148, 356),
-             l_elb=(272, 412), r_elb=(206, 448), club_kind="driver", look="ball"),
-        # 3: Coiled Top of Backswing (full shoulder turn, club shaft pointing down target line above shoulders!)
-        dict(spine_lean=64, torso_turn=-0.95, crouch=4, hands=(214, 306), club=(386, 266),
-             l_elb=(246, 336), r_elb=(176, 366), club_behind=True, club_kind="driver", look="ball"),
-        # 4: Downswing Hip-Clear & Lag (hips rotating open toward target, club dropping into slot!)
-        dict(spine_lean=70, torso_turn=-0.25, crouch=8, hands=(292, 466), club=(158, 296),
-             l_elb=(288, 418), r_elb=(244, 468), club_kind="driver", look="ball"),
-        # 5: Square Impact Behind Ball (hips open, head steady behind ball, swoosh arc!)
-        dict(spine_lean=74, torso_turn=0.28, crouch=4, hands=(368, 548), club=(542, 916),
-             club_kind="driver", look="ball", swoosh=True, r_heel_up=0.25),
-        # 6: Post-Impact Full Extension Down Target Line (arms extending toward flag, head rotating up!)
-        dict(spine_lean=62, torso_turn=0.72, crouch=-4, hands=(368, 422), club=(488, 268),
-             l_elb=(328, 404), r_elb=(334, 434), club_kind="driver", look="target", r_heel_up=0.68),
-        # 7: Balanced PGA Tour High Finish (chest facing target down-fairway, right heel up on toe, club wrapped behind shoulders!)
-        dict(spine_lean=26, torso_turn=1.0, crouch=-16, hands=(214, 286), club=(362, 368),
-             l_elb=(194, 332), r_elb=(248, 330), club_behind=True, club_kind="driver", look="target", r_heel_up=1.0),
-        # 8: Stationary Iron Address (slightly closer/steeper shaft angle, forged chrome iron head at (510, 916))
-        dict(spine_lean=78, torso_turn=0.0, crouch=6, hands=(362, 566), club=(510, 916), club_kind="iron", look="ball"),
-        # 9: Compact 3/4 Forged Iron Top of Backswing
-        dict(spine_lean=66, torso_turn=-0.88, crouch=8, hands=(220, 322), club=(356, 256),
-             l_elb=(248, 348), r_elb=(182, 376), club_behind=True, club_kind="iron", look="ball"),
-        # 10: Crisp High Iron Follow-Through Finish
-        dict(spine_lean=28, torso_turn=0.98, crouch=-12, hands=(222, 294), club=(354, 358),
-             l_elb=(202, 338), r_elb=(252, 336), club_behind=True, club_kind="iron", look="target", r_heel_up=0.95),
-        # 11: Links 2003 Stationary Pendulum Putter Address (eyes closer over putt line, Anser putter square at (468, 918))
-        dict(spine_lean=88, torso_turn=0.0, crouch=22, hands=(366, 598), club=(468, 918),
-             l_elb=(340, 506), r_elb=(306, 522), club_kind="putter", look="ball"),
-        # 12: Smooth Pendulum Putting Backstroke
-        dict(spine_lean=88, torso_turn=-0.10, crouch=22, hands=(346, 600), club=(418, 914),
-             l_elb=(326, 508), r_elb=(292, 524), club_kind="putter", look="ball"),
-        # 13: Low Square Putting Hold Follow-Through (head turns slightly forward watching ball roll to cup!)
-        dict(spine_lean=84, torso_turn=0.16, crouch=20, hands=(388, 590), club=(514, 902),
-             l_elb=(354, 502), r_elb=(326, 518), club_kind="putter", look="target"),
-        # 14: Birdie Fist-Pump Celebration looking down the fairway!
-        dict(spine_lean=22, torso_turn=0.85, crouch=-16, hands=(348, 268), club=(210, 620),
-             l_elb=(296, 336), r_elb=(314, 344), club_behind=True, club_kind="putter", look="target", r_heel_up=0.35),
-        # 15: Composed Par/Approach Watch down the fairway
-        dict(spine_lean=32, torso_turn=0.75, crouch=-8, hands=(318, 556), club=(432, 916),
-             club_kind="iron", look="target"),
+    drv_keys = [
+        (0.00, dict(spine_lean=76, torso_turn=0.00, crouch=0,   hands=(366, 560), club=(542, 916), club_kind="driver", look="ball")),
+        (0.09, dict(spine_lean=74, torso_turn=-0.18, crouch=1,  hands=(344, 550), club=(456, 876), club_kind="driver", look="ball")),
+        (0.20, dict(spine_lean=72, torso_turn=-0.38, crouch=2,  hands=(312, 530), club=(340, 792), club_kind="driver", look="ball")),
+        (0.32, dict(spine_lean=68, torso_turn=-0.68, crouch=3,  hands=(246, 442), club=(146, 354),
+                    l_elb=(272, 412), r_elb=(206, 448), club_kind="driver", look="ball")),
+        (0.44, dict(spine_lean=64, torso_turn=-0.96, crouch=4,  hands=(212, 304), club=(388, 264),
+                    l_elb=(246, 336), r_elb=(176, 366), club_behind=True, club_kind="driver", look="ball")),
+        (0.52, dict(spine_lean=69, torso_turn=-0.46, crouch=9,  hands=(264, 412), club=(166, 274),
+                    l_elb=(276, 392), r_elb=(224, 442), club_kind="driver", look="ball", swoosh=0.35, swoosh_a0=275, swoosh_a1=355)),
+        (0.61, dict(spine_lean=73, torso_turn=-0.04, crouch=7,  hands=(326, 504), club=(284, 720),
+                    l_elb=(310, 448), r_elb=(276, 492), club_kind="driver", look="ball", r_heel_up=0.10, swoosh=0.72, swoosh_a0=305, swoosh_a1=35)),
+        (0.68, dict(spine_lean=74, torso_turn=0.30,  crouch=4,  hands=(368, 548), club=(542, 916),
+                    club_kind="driver", look="ball", r_heel_up=0.28, swoosh=1.0, swoosh_a0=332, swoosh_a1=74)),
+        (0.78, dict(spine_lean=60, torso_turn=0.74,  crouch=-4, hands=(368, 418), club=(492, 266),
+                    l_elb=(328, 404), r_elb=(334, 434), club_kind="driver", look="target", r_heel_up=0.68, swoosh=0.45, swoosh_a0=10, swoosh_a1=88)),
+        (0.90, dict(spine_lean=32, torso_turn=0.96,  crouch=-13,hands=(252, 306), club=(392, 312),
+                    l_elb=(222, 342), r_elb=(268, 340), club_behind=True, club_kind="driver", look="target", r_heel_up=0.94)),
+        (1.00, dict(spine_lean=25, torso_turn=1.00,  crouch=-16,hands=(214, 286), club=(362, 368),
+                    l_elb=(194, 332), r_elb=(248, 330), club_behind=True, club_kind="driver", look="target", r_heel_up=1.00)),
     ]
+
+    iron_keys = [
+        (0.00, dict(spine_lean=78, torso_turn=0.00, crouch=6,   hands=(362, 566), club=(510, 916), club_kind="iron", look="ball")),
+        (0.18, dict(spine_lean=74, torso_turn=-0.34, crouch=7,  hands=(314, 534), club=(346, 804), club_kind="iron", look="ball")),
+        (0.36, dict(spine_lean=69, torso_turn=-0.66, crouch=7,  hands=(250, 444), club=(158, 350),
+                    l_elb=(274, 416), r_elb=(210, 450), club_kind="iron", look="ball")),
+        (0.50, dict(spine_lean=66, torso_turn=-0.88, crouch=8,  hands=(220, 322), club=(356, 256),
+                    l_elb=(248, 348), r_elb=(182, 376), club_behind=True, club_kind="iron", look="ball")),
+        (0.62, dict(spine_lean=72, torso_turn=-0.20, crouch=10, hands=(302, 480), club=(210, 420),
+                    l_elb=(292, 430), r_elb=(254, 474), club_kind="iron", look="ball", r_heel_up=0.08, swoosh=0.58, swoosh_a0=295, swoosh_a1=24)),
+        (0.71, dict(spine_lean=75, torso_turn=0.28,  crouch=6,  hands=(364, 554), club=(512, 916),
+                    club_kind="iron", look="ball", r_heel_up=0.26, swoosh=0.95, swoosh_a0=332, swoosh_a1=72)),
+        (0.84, dict(spine_lean=56, torso_turn=0.76,  crouch=-3, hands=(356, 414), club=(476, 272),
+                    l_elb=(318, 400), r_elb=(326, 428), club_kind="iron", look="target", r_heel_up=0.70, swoosh=0.35)),
+        (1.00, dict(spine_lean=28, torso_turn=0.98,  crouch=-12,hands=(222, 294), club=(354, 358),
+                    l_elb=(202, 338), r_elb=(252, 336), club_behind=True, club_kind="iron", look="target", r_heel_up=0.96)),
+    ]
+
+    putt_keys = [
+        (0.00, dict(spine_lean=88, torso_turn=0.00, crouch=22, hands=(366, 598), club=(468, 918),
+                    l_elb=(340, 506), r_elb=(306, 522), club_kind="putter", look="ball")),
+        (0.40, dict(spine_lean=88, torso_turn=-0.11, crouch=22, hands=(344, 600), club=(414, 913),
+                    l_elb=(324, 508), r_elb=(290, 524), club_kind="putter", look="ball")),
+        (0.64, dict(spine_lean=87, torso_turn=0.02, crouch=22, hands=(368, 597), club=(470, 918),
+                    l_elb=(341, 506), r_elb=(308, 522), club_kind="putter", look="ball")),
+        (1.00, dict(spine_lean=84, torso_turn=0.17, crouch=20, hands=(390, 589), club=(518, 900),
+                    l_elb=(355, 502), r_elb=(327, 518), club_kind="putter", look="target")),
+    ]
+
+    poses = []
+    poses.extend(_sample_pose_chain(drv_keys, 24))   # 0..23
+    poses.extend(_sample_pose_chain(iron_keys, 12))  # 24..35
+    poses.extend(_sample_pose_chain(putt_keys, 6))   # 36..41
+    # 42: Birdie Fist-Pump Celebration
+    poses.append(dict(spine_lean=22, torso_turn=0.85, crouch=-16, hands=(348, 268), club=(210, 620),
+                      l_elb=(296, 336), r_elb=(314, 344), club_behind=True, club_kind="putter", look="target", r_heel_up=0.35))
+    # 43: Composed Par/Approach Watch down the fairway
+    poses.append(dict(spine_lean=32, torso_turn=0.75, crouch=-8, hands=(318, 556), club=(432, 916),
+                      club_kind="iron", look="target"))
+
     frames = []
     for idx, cfg in enumerate(poses):
         rgba_r = _render_links_golfer_pose(cfg)
         rgba_l = apply_pbr_relight(ImageOps.mirror(rgba_r), warmth=1.02, contrast=1.03, sharpen=False)
-        # Equal 4 directional slots: SE(0)/NE(3) face right (+X), SW(1)/NW(2) face left (-X)
         frames.append(pack_4dirs(
             f"SIM_SPR_LINKS_GOLFER_{idx}",
             [rgba_r, rgba_l, rgba_l, rgba_r],
@@ -1454,60 +1571,16 @@ def build_links_3d_golfer_frames():
     return frames
 
 
-# ==============================================================================
-# RLE COMPRESSION (PackBits-style byte-run RLE — zero external C deps!)
-# ==============================================================================
-def rle_encode(data: bytes) -> bytes:
-    out = bytearray()
-    n = len(data)
-    i = 0
-    while i < n:
-        # Check for run of >= 3 identical bytes
-        run_b = data[i]
-        run_len = 1
-        while i + run_len < n and run_len < 129 and data[i + run_len] == run_b:
-            run_len += 1
-        if run_len >= 3:
-            out.append(0x80 | (run_len - 2))
-            out.append(run_b)
-            i += run_len
-        else:
-            lit_start = i
-            i += 1
-            while i < n and (i - lit_start) < 128:
-                if i + 2 < n and data[i] == data[i + 1] == data[i + 2]:
-                    break
-                i += 1
-            lit_len = i - lit_start
-            out.append(lit_len - 1)
-            out.extend(data[lit_start:i])
-    return bytes(out)
-
-
 def _pack_single_rgba(rgba, ax_frac, ay_frac):
+    """Stores full 32-bit True-Color RGBA (zero 256-color quantization!) for DSPK v5 lossless QOI packing."""
     tw, th = rgba.size
-    ra_b = bytearray(rgba.split()[3].tobytes())
-    q_img = rgba.convert("RGB").quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-    pal_raw = q_img.getpalette() or []
-    pal = [0] * 256
-    for idx in range(min(255, len(pal_raw) // 3)):
-        pal[idx + 1] = (0xFF << 24) | (pal_raw[idx * 3] << 16) | (pal_raw[idx * 3 + 1] << 8) | pal_raw[idx * 3 + 2]
-    q_bytes = q_img.tobytes()
-    px_out = bytearray(tw * th)
-    for i in range(tw * th):
-        if ra_b[i] != 0:
-            px_out[i] = q_bytes[i] + 1
-        else:
-            ra_b[i] = 0
     return {
         "w": tw,
         "h": th,
         "ax": int(round(tw * ax_frac)),
         "ay": int(round(th * ay_frac)),
-        "pal": pal,
-        "px_rle": rle_encode(bytes(px_out)),
-        "al_rle": rle_encode(bytes(ra_b)),
-        "raw_bytes": tw * th * 2,
+        "rgba_bytes": rgba.tobytes(),
+        "raw_bytes": tw * th * 4,
         "img": rgba,
     }
 
@@ -1684,7 +1757,6 @@ def main():
         ("SIM_SPR_TENNIS_COURT",   "TENNIS_COURT",   0.50, 0.78),
         ("SIM_SPR_MARINA",         "MARINA",         0.50, 0.82),
         ("SIM_SPR_POOL_CABANA",    "POOL_CABANA",    0.50, 0.80),
-        ("SIM_SPR_WINDMILL",       "WINDMILL",       0.50, 0.88),
         ("SIM_SPR_GAZEBO",         "GAZEBO",         0.50, 0.86),
         ("SIM_SPR_CHAMP_STATUE",   "CHAMP_STATUE",   0.50, 0.90),
         ("SIM_SPR_CHAPEL",         "CHAPEL",         0.50, 0.86),
@@ -1700,13 +1772,19 @@ def main():
         sprites.append(pack_rgba(sym, rgba, ax, ay))
         print(f"  {sym}: {rgba.width}x{rgba.height}")
 
+    # 8 Smooth Animated Dutch Windmill Sail-Rotation Frames (SIM_SPR_WINDMILL_0 .. 7 = 32 steps per 360 deg!)
+    for wf in range(8):
+        wm_rgba = build_simgolf_facility("WINDMILL", anim_phase=(wf / 8.0))
+        sprites.append(pack_rgba(f"SIM_SPR_WINDMILL_{wf}", wm_rgba, 0.50, 0.88))
+    print("  SIM_SPR_WINDMILL_0..7: 8 animated sail-rotation frames ready")
+
     print(f"2/4 Building 19 Scenery Families x {SIM_SPR_VARIANTS} HD Variants = {19 * SIM_SPR_VARIANTS} Sprites...")
     for fam, mlist in SCENERY_FAMILIES:
         fam_sprs = build_32_variants_for_family(fam, mlist)
         sprites.extend(fam_sprs)
         print(f"  {fam:15s}: {len(fam_sprs)} PBR HD variants ready")
 
-    print("3/4 Building 16 High-Res 3D Behind-The-Player Links/PGA Golfer Sprites...")
+    print("3/4 Building 44 Silky 60fps 3D Behind-The-Player Links/PGA Golfer Sprites...")
     links_sprs = build_links_3d_golfer_frames()
     sprites.extend(links_sprs)
     print(f"  LINKS_GOLFER: {len(links_sprs)} 3D behind-player frames ready")
@@ -1782,33 +1860,41 @@ def main():
     sprites[-1]["sym"] = "SIM_SPR_ZOMBIE"
     sprites.append(pack_rgba("SIM_SPR_BALL_WASHER", build_ball_washer(), 0.50, 0.92))
 
-    # Write DSPK v4 4-Directional RLE-compressed binary pack (810 * 4 = 3,240 entries!)
+    # Write DSPK v5 True-Color 32-bit Lossless QOI binary pack via build/dspk5_pack.exe
     total_slots = len(sprites) * 4
     total_raw = sum(sp["raw_bytes"] for sp in sprites)
-    print(f"Writing {OUT_PAK} ({len(sprites)} logical sprites x 4 directions = {total_slots} HD slots, raw={total_raw / (1024*1024):.2f} MB)...")
-    with open(OUT_PAK, "wb") as f:
-        f.write(b"DSPK")
-        f.write(struct.pack("<II", 4, total_slots))
+    raw_tmp = os.path.join(os.path.dirname(OUT_PAK), "_dspk5_raw.tmp")
+    packer_exe = r"c:\Users\adam\code\Duffer\build\dspk5_pack.exe"
+    if not os.path.exists(packer_exe):
+        os.makedirs(os.path.dirname(packer_exe), exist_ok=True)
+        subprocess.check_call([r"C:\mingw32\bin\gcc.exe", "-std=c99", "-O3",
+                               r"c:\Users\adam\code\Duffer\tools\dspk5_pack.c", "-o", packer_exe])
+
+    print(f"Packing {OUT_PAK} (DSPK v5 True-Color 32-bit RGBA: {len(sprites)} sprites x 4 dirs = {total_slots} slots, raw={total_raw / (1024*1024):.2f} MB)...")
+    with open(raw_tmp, "wb") as f:
+        f.write(struct.pack("<I", total_slots))
         for sp in sprites:
             for d_entry in sp["dirs"]:
-                px_rle = d_entry["px_rle"]
-                al_rle = d_entry["al_rle"]
-                f.write(struct.pack("<iiiiII", d_entry["w"], d_entry["h"], d_entry["ax"], d_entry["ay"], len(px_rle), len(al_rle)))
-                f.write(struct.pack("<256I", *d_entry["pal"]))
-                f.write(px_rle)
-                f.write(al_rle)
+                f.write(struct.pack("<iiii", d_entry["w"], d_entry["h"], d_entry["ax"], d_entry["ay"]))
+                f.write(d_entry["rgba_bytes"])
+
+    subprocess.check_call([packer_exe, raw_tmp, OUT_PAK])
+    if os.path.exists(raw_tmp):
+        os.remove(raw_tmp)
 
     pak_mb = os.path.getsize(OUT_PAK) / (1024.0 * 1024.0)
-    print(f"Saved {OUT_PAK} ({pak_mb:.2f} MB RLE-compressed across {total_slots} 4-directional sprites!)")
+    print(f"Saved {OUT_PAK} ({pak_mb:.2f} MB lossless 32-bit True-Color QOI across {total_slots} 4-directional sprites!)")
 
-    # Write src/sim_sprites.h
+    # Write src/sim_sprites.h (C & C++14 compatible!)
     with open(OUT_HEADER, "w", encoding="utf-8", newline="\n") as f:
         f.write("#ifndef SIM_SPRITES_H\n#define SIM_SPRITES_H\n\n")
         f.write("#include <stdint.h>\n#include <stdbool.h>\n\n")
+        f.write("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
         f.write(f"#define SIM_SPR_VARIANTS {SIM_SPR_VARIANTS}\n")
         f.write("#define SIM_SPR_DIR_COUNT 4\n")
         f.write("#define SIM_SPR_GUEST_COUNT 32\n")
-        f.write("#define SIM_SPR_LINKS_GOLFER_COUNT 16\n\n")
+        f.write("#define SIM_SPR_WINDMILL_FRAMES 8\n")
+        f.write(f"#define SIM_SPR_LINKS_GOLFER_COUNT {len(links_sprs)}\n\n")
         f.write("typedef enum {\n")
         for i, sp in enumerate(sprites):
             f.write(f"    {sp['sym']} = {i},\n")
@@ -1817,6 +1903,7 @@ def main():
         f.write("#define SIM_SPR_TOTAL_SLOTS (SIM_SPR_COUNT * SIM_SPR_DIR_COUNT)\n\n")
         for fam, _ in SCENERY_FAMILIES:
             f.write(f"#define SIM_SPR_{fam} SIM_SPR_{fam}_0\n")
+        f.write("#define SIM_SPR_WINDMILL SIM_SPR_WINDMILL_0\n")
         f.write("#define SIM_SPR_BEV_CART SIM_SPR_BEV_CART_0\n")
         f.write("#define SIM_SPR_LINKS_GOLFER SIM_SPR_LINKS_GOLFER_0\n")
         f.write("#define SIM_SPR_GUEST SIM_SPR_GUEST_0\n")
@@ -1828,9 +1915,7 @@ typedef struct {
     int32_t h;
     int32_t anchor_x;
     int32_t anchor_y;
-    const uint32_t *palette;
-    const uint8_t *pixels;
-    const uint8_t *alphas;
+    const uint32_t *argb32; /* Lossless 32-bit True-Color 0xAARRGGBB pixels (DSPK v5) */
 } SimSprite;
 
 bool sim_sprites_load(void);
@@ -1840,10 +1925,14 @@ const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4);
 bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
 bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
 
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* SIM_SPRITES_H */
 """)
 
-    # Write lazy RLE runtime loader src/sim_sprites.c
+    # Write lazy 32-bit True-Color QOI runtime loader src/sim_sprites.c
     with open(OUT_SOURCE, "w", encoding="utf-8", newline="\n") as f:
         f.write('''#include "sim_sprites.h"
 #include <stdio.h>
@@ -1854,41 +1943,79 @@ bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *
 #endif
 
 typedef struct {
-    int32_t w, h, ax, ay;
-    uint32_t px_rle_len;
-    uint32_t al_rle_len;
-    uint32_t *pal;
-    uint8_t  *px_rle;
-    uint8_t  *al_rle;
-    uint8_t  *px_dec;
-    uint8_t  *al_dec;
+    int32_t  w, h, ax, ay;
+    uint32_t qoi_len;
+    uint8_t  *qoi_data;
+    uint32_t *argb_dec;
 } PackedEntry;
 
 static PackedEntry s_entries[SIM_SPR_TOTAL_SLOTS];
 static SimSprite   s_sprites[SIM_SPR_TOTAL_SLOTS];
 static bool        s_loaded = false;
 
-static void rle_decode(const uint8_t *src, uint32_t src_len, uint8_t *dst, size_t dst_len) {
+static void qoi_decode_argb(const uint8_t *src, uint32_t src_len, uint32_t *dst, size_t npix) {
+    uint32_t index[64];
+    memset(index, 0, sizeof(index));
+    uint8_t pr = 0, pg = 0, pb = 0, pa = 0;
+    uint32_t prev_key = 0;
+    uint32_t prev_argb = 0;
     uint32_t si = 0;
-    size_t di = 0;
-    while (si < src_len && di < dst_len) {
-        uint8_t ctrl = src[si++];
-        if (ctrl & 0x80u) {
-            size_t run = (size_t)(ctrl - 0x80u) + 2u;
-            uint8_t val = (si < src_len) ? src[si++] : 0u;
-            if (di + run > dst_len) run = dst_len - di;
-            memset(dst + di, val, run);
-            di += run;
-        } else {
-            size_t lit = (size_t)ctrl + 1u;
-            if (si + lit > src_len) lit = src_len - si;
-            if (di + lit > dst_len) lit = dst_len - di;
-            memcpy(dst + di, src + si, lit);
-            si += (uint32_t)lit;
-            di += lit;
+    int run = 0;
+
+    for (size_t di = 0; di < npix; ++di) {
+        if (run > 0) {
+            run--;
+            dst[di] = prev_argb;
+            continue;
         }
+        if (si >= src_len) {
+            dst[di] = prev_argb;
+            continue;
+        }
+        uint8_t b0 = src[si++];
+        if (b0 == 0xFEu) {
+            if (si + 3 <= src_len) {
+                pr = src[si++]; pg = src[si++]; pb = src[si++];
+            }
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if (b0 == 0xFFu) {
+            if (si + 4 <= src_len) {
+                pr = src[si++]; pg = src[si++]; pb = src[si++]; pa = src[si++];
+            }
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if ((b0 & 0xC0u) == 0x00u) {
+            prev_key = index[b0 & 63u];
+            pa = (uint8_t)(prev_key >> 24);
+            pr = (uint8_t)((prev_key >> 16) & 63u);
+            pg = (uint8_t)((prev_key >> 8) & 63u);
+            pb = (uint8_t)(prev_key & 63u);
+        } else if ((b0 & 0xC0u) == 0x40u) {
+            pr = (uint8_t)((pr + ((int)((b0 >> 4) & 3u) - 2)) & 63);
+            pg = (uint8_t)((pg + ((int)((b0 >> 2) & 3u) - 2)) & 63);
+            pb = (uint8_t)((pb + ((int)(b0 & 3u) - 2)) & 63);
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else if ((b0 & 0xC0u) == 0x80u) {
+            uint8_t b1 = (si < src_len) ? src[si++] : 0u;
+            int dg = (int)(b0 & 0x3Fu) - 32;
+            pr = (uint8_t)((pr + dg - 8 + (int)((b1 >> 4) & 0x0Fu)) & 63);
+            pg = (uint8_t)((pg + dg) & 63);
+            pb = (uint8_t)((pb + dg - 8 + (int)(b1 & 0x0Fu)) & 63);
+            prev_key = ((uint32_t)pa << 24) | ((uint32_t)pr << 16) | ((uint32_t)pg << 8) | (uint32_t)pb;
+            index[((uint32_t)pr * 3u + (uint32_t)pg * 5u + (uint32_t)pb * 7u + (uint32_t)pa * 11u) & 63u] = prev_key;
+        } else {
+            run = (int)(b0 & 0x3Fu);
+            dst[di] = prev_argb;
+            continue;
+        }
+        uint32_t r8 = ((uint32_t)pr << 2) | ((uint32_t)pr >> 4);
+        uint32_t g8 = ((uint32_t)pg << 2) | ((uint32_t)pg >> 4);
+        uint32_t b8 = ((uint32_t)pb << 2) | ((uint32_t)pb >> 4);
+        prev_argb = (pa == 0) ? 0u : (((uint32_t)pa << 24) | (r8 << 16) | (g8 << 8) | b8);
+        dst[di] = prev_argb;
     }
-    if (di < dst_len) memset(dst + di, 0, dst_len - di);
 }
 
 static FILE *open_pak(void) {
@@ -1924,35 +2051,30 @@ bool sim_sprites_load(void) {
     uint32_t ver = 0, count = 0;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DSPK", 4) != 0 ||
         fread(&ver, 4, 1, fp) != 1 || fread(&count, 4, 1, fp) != 1 ||
-        ver != 4 || count != SIM_SPR_TOTAL_SLOTS) {
-        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 4 / %u)\\n",
+        ver != 5 || count != SIM_SPR_TOTAL_SLOTS) {
+        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 5 / %u)\\n",
                 ver, count, (unsigned)SIM_SPR_TOTAL_SLOTS);
         fclose(fp);
         return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
         int32_t hdr[4];
-        uint32_t lens[2];
-        if (fread(hdr, 4, 4, fp) != 4 || fread(lens, 4, 2, fp) != 2) {
+        uint32_t qlen = 0;
+        if (fread(hdr, 4, 4, fp) != 4 || fread(&qlen, 4, 1, fp) != 1) {
             fclose(fp); sim_sprites_free(); return false;
         }
         PackedEntry *e = &s_entries[i];
         e->w = hdr[0]; e->h = hdr[1]; e->ax = hdr[2]; e->ay = hdr[3];
-        e->px_rle_len = lens[0]; e->al_rle_len = lens[1];
-        e->pal    = (uint32_t *)malloc(256 * sizeof(uint32_t));
-        e->px_rle = (uint8_t *)malloc(e->px_rle_len ? e->px_rle_len : 1);
-        e->al_rle = (uint8_t *)malloc(e->al_rle_len ? e->al_rle_len : 1);
-        if (!e->pal || !e->px_rle || !e->al_rle ||
-            fread(e->pal, 4, 256, fp) != 256 ||
-            fread(e->px_rle, 1, e->px_rle_len, fp) != e->px_rle_len ||
-            fread(e->al_rle, 1, e->al_rle_len, fp) != e->al_rle_len) {
+        e->qoi_len = qlen;
+        e->qoi_data = (uint8_t *)malloc(qlen ? qlen : 1);
+        if (!e->qoi_data || fread(e->qoi_data, 1, qlen, fp) != qlen) {
             fclose(fp); sim_sprites_free(); return false;
         }
         s_sprites[i].w = e->w;
         s_sprites[i].h = e->h;
         s_sprites[i].anchor_x = e->ax;
         s_sprites[i].anchor_y = e->ay;
-        s_sprites[i].palette = e->pal;
+        s_sprites[i].argb32 = NULL;
     }
     fclose(fp);
     s_loaded = true;
@@ -1961,11 +2083,8 @@ bool sim_sprites_load(void) {
 
 void sim_sprites_free(void) {
     for (int i = 0; i < SIM_SPR_TOTAL_SLOTS; ++i) {
-        free(s_entries[i].pal);
-        free(s_entries[i].px_rle);
-        free(s_entries[i].al_rle);
-        free(s_entries[i].px_dec);
-        free(s_entries[i].al_dec);
+        free(s_entries[i].qoi_data);
+        free(s_entries[i].argb_dec);
     }
     memset(s_entries, 0, sizeof(s_entries));
     memset(s_sprites, 0, sizeof(s_sprites));
@@ -1992,17 +2111,13 @@ const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4) {
     if (id < 0 || id >= SIM_SPR_COUNT) id = (SimSpriteId)0;
     int slot = ((int)id << 2) | (dir4 & 3);
     PackedEntry *e = &s_entries[slot];
-    if (!e->px_dec && e->w > 0 && e->h > 0) {
+    if (!e->argb_dec && e->w > 0 && e->h > 0) {
         size_t n = (size_t)e->w * (size_t)e->h;
-        e->px_dec = (uint8_t *)malloc(n);
-        e->al_dec = (uint8_t *)malloc(n);
-        if (e->px_dec && e->al_dec) {
-            rle_decode(e->px_rle, e->px_rle_len, e->px_dec, n);
-            rle_decode(e->al_rle, e->al_rle_len, e->al_dec, n);
-            free(e->px_rle); e->px_rle = NULL; e->px_rle_len = 0;
-            free(e->al_rle); e->al_rle = NULL; e->al_rle_len = 0;
-            s_sprites[slot].pixels = e->px_dec;
-            s_sprites[slot].alphas = e->al_dec;
+        e->argb_dec = (uint32_t *)malloc(n * sizeof(uint32_t));
+        if (e->argb_dec) {
+            qoi_decode_argb(e->qoi_data, e->qoi_len, e->argb_dec, n);
+            free(e->qoi_data); e->qoi_data = NULL; e->qoi_len = 0;
+            s_sprites[slot].argb32 = e->argb_dec;
         }
     }
     return &s_sprites[slot];

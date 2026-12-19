@@ -1868,7 +1868,7 @@ static void draw_mood_badge(RenderContext *rc, int32_t cx, int32_t cy, int32_t m
 static void blit_sim_sprite_ex(RenderContext *rc, SimSpriteId id, int32_t foot_sx, int32_t foot_sy,
                                int32_t item_depth, bool cast_shadow, bool flip_x) {
     const SimSprite *sp = sim_get_sprite(id);
-    if (!sp) return;
+    if (!sp || !sp->argb32) return;
     int32_t sx0 = flip_x ? (foot_sx - (sp->w - 1 - sp->anchor_x)) : (foot_sx - sp->anchor_x);
     int32_t sy0 = foot_sy - sp->anchor_y;
     if (sx0 >= rc->width || sy0 >= rc->height || sx0 + sp->w <= 0 || sy0 + sp->h <= 0) return;
@@ -1893,30 +1893,24 @@ static void blit_sim_sprite_ex(RenderContext *rc, SimSpriteId id, int32_t foot_s
         int32_t row_off = (sy0 + py) * rc->width + sx0;
         uint32_t *fb_row = &rc->framebuffer[row_off];
         int32_t  *db_row = &rc->depth_buffer[row_off];
-        const uint8_t *px_row = &sp->pixels[py * sp->w];
-        const uint8_t *al_row = &sp->alphas[py * sp->w];
+        const uint32_t *src_row = &sp->argb32[py * sp->w];
         if (!flip_x) {
             for (int32_t px = px_start; px < px_end; ++px) {
-                uint8_t a = al_row[px];
+                uint32_t col = src_row[px];
+                uint8_t a = (uint8_t)(col >> 24);
                 if (a == 0) continue;
-                uint8_t idx = px_row[px];
-                if (idx == 0) continue;
                 if (item_depth + 48 >= db_row[px]) {
-                    uint32_t col = sp->palette[idx];
-                    fb_row[px] = (a >= 245) ? col : alpha_blend_pixel(fb_row[px], col, a);
+                    fb_row[px] = (a >= 245) ? (col | 0xFF000000u) : alpha_blend_pixel(fb_row[px], col | 0xFF000000u, a);
                 }
             }
         } else {
             int32_t max_x = sp->w - 1;
             for (int32_t px = px_start; px < px_end; ++px) {
-                int32_t src_x = max_x - px;
-                uint8_t a = al_row[src_x];
+                uint32_t col = src_row[max_x - px];
+                uint8_t a = (uint8_t)(col >> 24);
                 if (a == 0) continue;
-                uint8_t idx = px_row[src_x];
-                if (idx == 0) continue;
                 if (item_depth + 48 >= db_row[px]) {
-                    uint32_t col = sp->palette[idx];
-                    fb_row[px] = (a >= 245) ? col : alpha_blend_pixel(fb_row[px], col, a);
+                    fb_row[px] = (a >= 245) ? (col | 0xFF000000u) : alpha_blend_pixel(fb_row[px], col | 0xFF000000u, a);
                 }
             }
         }

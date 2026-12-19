@@ -13,7 +13,9 @@ mkdir -p "$TMP_OBJ_DIR"
 mkdir -p "$DIST_DIR/libs"
 
 CC="aarch64-linux-gnu-gcc"
+CXX="aarch64-linux-gnu-g++"
 CFLAGS="-O3 -std=c99 -D_GNU_SOURCE -I$WS_DIR/src -I/usr/include/SDL2"
+CXXFLAGS="-O3 -std=c++14 -fno-exceptions -fno-rtti -D_GNU_SOURCE -I$WS_DIR/src -I/usr/include/SDL2"
 
 SRCS=(
     "src/main.c"
@@ -26,7 +28,12 @@ SRCS=(
     "src/golf_audio.c"
 )
 
-echo "[1/2] Compiling C99 sources in parallel for aarch64..."
+CXX_SRCS=(
+    "src/gl_ultra.cpp"
+    "src/dsp_audio.cpp"
+)
+
+echo "[1/2] Compiling C99 + C++14 sources in parallel for aarch64..."
 rm -f "$TMP_OBJ_DIR"/*.o
 OBJS=()
 for src in "${SRCS[@]}"; do
@@ -35,14 +42,20 @@ for src in "${SRCS[@]}"; do
     $CC -c $CFLAGS "$WS_DIR/$src" -o "$obj" &
     OBJS+=("$obj")
 done
+for src in "${CXX_SRCS[@]}"; do
+    obj="$TMP_OBJ_DIR/$(basename "${src%.cpp}.o")"
+    echo "  -> Compiling $src..."
+    $CXX -c $CXXFLAGS "$WS_DIR/$src" -o "$obj" &
+    OBJS+=("$obj")
+done
 wait
 
 echo "[2/2] Linking Duffer.aarch64 with custom KMSDRM SDL2..."
-$CC -O3 "${OBJS[@]}" \
+$CXX -O3 "${OBJS[@]}" \
     "$DIST_DIR/libs/libSDL2-2.0.so.0" \
     -L"$DIST_DIR/libs" -L/usr/lib/aarch64-linux-gnu \
     -lpthread -lm -ldl \
-    -static-libgcc \
+    -static-libstdc++ -static-libgcc \
     -Wl,-rpath,'$ORIGIN:$ORIGIN/libs' \
     -o "/tmp/Duffer.aarch64"
 

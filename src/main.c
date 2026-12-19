@@ -47,8 +47,27 @@ static void dispatch_audio_events(void) {
         golf_audio_set_theme(s_last_theme);
     }
     if (s_gs.audio_event != AUDIO_EVT_NONE) {
-        golf_audio_play_sfx((GolfSfxType)s_gs.audio_event);
+        GolfSfxType sfx = (GolfSfxType)s_gs.audio_event;
         s_gs.audio_event = AUDIO_EVT_NONE;
+        float bx = (float)s_gs.ball.x / (float)FIXED_ONE;
+        float by = (float)s_gs.ball.y / (float)FIXED_ONE;
+        float vel = (float)s_gs.target_power_pct / 100.0f;
+        if (vel < 0.55f) vel = 0.55f; else if (vel > 1.25f) vel = 1.25f;
+
+        if (sfx == SFX_SWING_DRIVER || sfx == SFX_SWING_IRON || sfx == SFX_SWING_WEDGE || sfx == SFX_SWING_PUTTER) {
+            golf_audio_play_sfx_spatial(sfx, is_in_3d_view() ? -0.08f : 0.0f, 0.0f, vel);
+        } else if (sfx == SFX_BALL_BOUNCE || sfx == SFX_WATER_SPLASH || sfx == SFX_SAND_SPLASH ||
+                   sfx == SFX_TREE_HIT || sfx == SFX_ROCK_HIT || sfx == SFX_CUP_SINK) {
+            golf_audio_play_world_sfx(sfx, bx, by, 1.0f);
+        } else if (sfx == SFX_CARL_EXPLOSION || sfx == SFX_CARL_HOSE || sfx == SFX_SHOTGUN) {
+            golf_audio_play_world_sfx(sfx, (float)s_gs.carl.x / (float)FIXED_ONE, (float)s_gs.carl.y / (float)FIXED_ONE, 1.05f);
+        } else if (sfx == SFX_BEVERAGE_WHISTLE) {
+            golf_audio_play_world_sfx(sfx, (float)s_gs.bev_cart.x / (float)FIXED_ONE, (float)s_gs.bev_cart.y / (float)FIXED_ONE, 1.0f);
+        } else if (sfx == SFX_FIST_FIGHT || sfx == SFX_GUMBALL_CRASH) {
+            golf_audio_play_world_sfx(sfx, (float)s_gs.caddy_shack_gx + 0.5f, (float)s_gs.caddy_shack_gy + 0.5f, 1.0f);
+        } else {
+            golf_audio_play_sfx(sfx);
+        }
     }
     if (s_gs.voice_cue != 0) {
         int cue = s_gs.voice_cue;
@@ -398,6 +417,16 @@ int main(int argc, char *argv[]) {
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "best");
     SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+    {
+        const char *glu = SDL_getenv("DUFFER_GL_ULTRA");
+        if (glu && glu[0] == '1' && !SDL_getenv("SDL_RENDER_DRIVER")) {
+#if defined(_WIN32) || defined(__APPLE__)
+            SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+#else
+            SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+#endif
+        }
+    }
 
     int win_w = DEFAULT_SCREEN_W, win_h = DEFAULT_SCREEN_H;
     Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_RESIZABLE;
@@ -525,6 +554,10 @@ int main(int argc, char *argv[]) {
                                 golf_exit_to_overview_place_tee(&s_gs);
                                 center_on_tee();
                                 dispatch_audio_events();
+                                break;
+                            case SDLK_p:
+                                links3d_toggle_pin_cam();
+                                golf_audio_play_sfx(SFX_UI_CLICK);
                                 break;
                             case SDLK_c:
                                 if (is_putt_3d) s_gs.putt_reverse_cam = !s_gs.putt_reverse_cam;
@@ -789,6 +822,16 @@ int main(int argc, char *argv[]) {
         if (s_gs.mode == MODE_PLAY || s_gs.mode == MODE_BUILD) {
             fixed ear_x = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.x : s_gs.ball.x;
             fixed ear_y = (s_gs.golfer.state == GOLFER_STATE_WALKING) ? s_gs.golfer.y : s_gs.ball.y;
+            if (is_in_3d_view()) {
+                float ang = ((float)s_gs.aim_angle / 256.0f) * 2.0f * 3.14159265f;
+                float fx = cosf(ang), fy = sinf(ang);
+                golf_audio_set_listener((float)ear_x / (float)FIXED_ONE, (float)ear_y / (float)FIXED_ONE, -fy, fx, 0.95f);
+            } else {
+                fixed cfx = ear_x, cfy = ear_y;
+                gpu_screen_to_world_fixed(&s_rc, &s_gs, s_rc.width / 2, s_rc.height / 2, &cfx, &cfy);
+                /* Isometric screen right (+sx) corresponds to (+X - Y) direction in grid space! */
+                golf_audio_set_listener((float)cfx / (float)FIXED_ONE, (float)cfy / (float)FIXED_ONE, 0.7071f, -0.7071f, s_rc.zoom);
+            }
             golf_audio_set_3d_focus(is_in_3d_view());
             golf_audio_set_festival_proximity(golf_get_festival_proximity(&s_gs, ear_x, ear_y));
             golf_audio_update_ambient_pro(s_gs.wind.speed,

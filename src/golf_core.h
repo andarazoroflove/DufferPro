@@ -5,16 +5,20 @@
 #include <stdbool.h>
 #include "fixed_math.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Version Identification
  * Versioning Protocol:
- * - Current Release: 0.76-noonan (SemVer: 0.7.6)
+ * - Current Release: 1.00-noonan (SemVer: 1.0.0)
  * - Step Changes: Increment 0.0.xx for each step (0.7.5 -> 0.7.6 -> 0.7.7...)
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.96-noonan"
-#define DUFFER_VERSION_NAME "0.96-noonan"
-#define DUFFER_SEMVER       "0.9.6"
+#define DUFFER_VERSION      "1.00-noonan"
+#define DUFFER_VERSION_NAME "1.00-noonan"
+#define DUFFER_SEMVER       "1.0.0"
 
 /* Canonical 4-Directional Sprite Views (Equal 4 views for EVERY sprite in Overview & 3D Ultra!) */
 typedef enum {
@@ -1034,5 +1038,9 @@ fixed golf_get_green_undulation_fixed(const GolfState *gs, fixed fx, fixed fy);
 fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy);
 void golf_smooth_course_grading(GolfState *gs);
 void golf_rotate_build_dir(GolfState *gs);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* GOLF_CORE_H */

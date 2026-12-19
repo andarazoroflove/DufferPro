@@ -1,4 +1,5 @@
 #include "golf_audio.h"
+#include "dsp_audio.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,14 +21,17 @@ bool golf_audio_is_lounge_music_on(void) { return false; }
 void golf_audio_set_theme(int theme) { (void)theme; }
 void golf_audio_set_festival_proximity(int proximity_percent) { (void)proximity_percent; }
 void golf_audio_set_3d_focus(bool in_3d_focus) { (void)in_3d_focus; }
+void golf_audio_play_sfx_spatial(GolfSfxType sfx, float pan_lr, float dist_norm, float vel_scale) { (void)sfx; (void)pan_lr; (void)dist_norm; (void)vel_scale; }
+void golf_audio_set_listener(float cam_wx, float cam_wy, float right_dx, float right_dy, float zoom_scale) { (void)cam_wx; (void)cam_wy; (void)right_dx; (void)right_dy; (void)zoom_scale; }
+void golf_audio_play_world_sfx(GolfSfxType sfx, float world_gx, float world_gy, float vel_scale) { (void)sfx; (void)world_gx; (void)world_gy; (void)vel_scale; }
 #else
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_audio.h>
 
-#define AUDIO_SAMPLE_RATE    44100
+#define AUDIO_SAMPLE_RATE    48000
 #define AUDIO_CHANNELS       2
 #define AUDIO_BUFFER_SAMPLES 1024
-#define MAX_ACTIVE_VOICES    28
+#define MAX_ACTIVE_VOICES    32
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -38,15 +42,23 @@ typedef struct {
     uint32_t frame_count;   /* Number of stereo frames */
 } WavClip;
 
-/* Voice descriptor for polyphonic SFX / streamed WAV clips */
+/* Voice descriptor for polyphonic SFX / streamed WAV clips (48 kHz Spatial Stereo + Pitch-Jittered Hermite DSP) */
 typedef struct {
     bool active;
     GolfSfxType type;
     const WavClip *wav;
     uint32_t sample_pos;
     uint32_t total_samples;
+    double frac_pos;
+    double pitch_step;
     float volume;
-    float pan; /* -1.0 (left) to +1.0 (right) */
+    float pan;         /* -1.0 (left) to +1.0 (right) */
+    float vel_scale;   /* Shot power / impact velocity scale (0.5 .. 1.35) */
+    float lpf_alpha;   /* Distance air-absorption 1-pole LPF coefficient (0.18 .. 1.0) */
+    float lpf_l;
+    float lpf_r;
+    float reverb_send; /* Outdoor valley early-reflection + FDN reverb send (0.0 .. 0.45) */
+    uint32_t foley_seed;
 } SfxVoice;
 
 static WavClip s_sfx_wavs[SFX_COUNT];
@@ -67,13 +79,13 @@ static WavClip s_wav_dog_bark;
 static const WavClip *s_active_quote = NULL;
 static uint32_t s_quote_pos = 0;
 
-/* Spaced Random Environmental One-Shot Timers (samples @ 44100 Hz) — 3x sparser, zero overlap */
-static int32_t s_env_dog_timer = 44100 * 110;
-static int32_t s_env_werewolf_timer = 44100 * 75;
-static int32_t s_env_shore_timer = 44100 * 38;
-static int32_t s_env_wav_breeze_timer = 44100 * 48;
-static int32_t s_env_wav_bird_timer = 44100 * 30;
-static int32_t s_env_busy_cooldown = 44100 * 12; /* Global non-overlap guard + post-clip quiet gap */
+/* Spaced Random Environmental One-Shot Timers (samples @ 48000 Hz) — 3x sparser, zero overlap */
+static int32_t s_env_dog_timer = AUDIO_SAMPLE_RATE * 110;
+static int32_t s_env_werewolf_timer = AUDIO_SAMPLE_RATE * 75;
+static int32_t s_env_shore_timer = AUDIO_SAMPLE_RATE * 38;
+static int32_t s_env_wav_breeze_timer = AUDIO_SAMPLE_RATE * 48;
+static int32_t s_env_wav_bird_timer = AUDIO_SAMPLE_RATE * 30;
+static int32_t s_env_busy_cooldown = AUDIO_SAMPLE_RATE * 12; /* Global non-overlap guard + post-clip quiet gap */
 static float s_rave_target_vol = 0.0f;
 static float s_rave_current_vol = 0.0f;
 static uint32_t s_rave_clock = 0;
@@ -102,7 +114,7 @@ static float s_clubhouse_target_vol = 0.0f;
 static float s_clubhouse_current_vol = 0.0f;
 
 /* Random Water Gurgle Generator (intermittent with intervals of silence) */
-static int32_t s_gurgle_timer_samples = 44100 * 5; /* First gurgle in ~5s */
+static int32_t s_gurgle_timer_samples = AUDIO_SAMPLE_RATE * 5; /* First gurgle in ~5s */
 static bool s_gurgle_active = false;
 static uint32_t s_gurgle_pos = 0;
 static uint32_t s_gurgle_dur = 0;
@@ -112,7 +124,7 @@ static float s_gurgle_freqs[4]  = { 260.0f, 390.0f, 520.0f, 320.0f };
 static float s_gurgle_stream_phase = 0.0f;
 
 /* Random Light Breeze Generator (intermittent with intervals of silence) */
-static int32_t s_breeze_timer_samples = 44100 * 11; /* First breeze in ~11s */
+static int32_t s_breeze_timer_samples = AUDIO_SAMPLE_RATE * 11; /* First breeze in ~11s */
 static bool s_breeze_active = false;
 static uint32_t s_breeze_pos = 0;
 static uint32_t s_breeze_dur = 0;
@@ -121,7 +133,7 @@ static float s_breeze_filter1 = 0.0f;
 static float s_breeze_filter2 = 0.0f;
 
 /* Bird Chirp Generator */
-static int32_t s_bird_timer_samples = 44100 * 2; /* First chirp in 2s */
+static int32_t s_bird_timer_samples = AUDIO_SAMPLE_RATE * 2; /* First chirp in 2s */
 static bool s_bird_active = false;
 static uint32_t s_bird_pos = 0;
 static uint32_t s_bird_dur = 0;
@@ -850,7 +862,7 @@ static float synthesize_sfx_sample(SfxVoice *v) {
 
 /* Synthesize single music sample for Intro Melody: "I'm Alright (Theme from Caddyshack)" (128 BPM) */
 static void synthesize_music_sample(uint32_t clock, float vol, float *out_l, float *out_r) {
-    uint32_t step_samples = 5168; /* 128 BPM 16th note at 44100 Hz */
+    uint32_t step_samples = (AUDIO_SAMPLE_RATE * 15) / 128; /* 128 BPM 16th note at 48000 Hz */
     /* Start 2 bars before chorus (Bar 3, step 32) and loop 2 bars after chorus (through Bar 8, step 127).
      * Total loop = 6 bars = 96 steps. */
     uint32_t loop_steps = 96;
@@ -1216,9 +1228,17 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
                             s_voices[sl].type = chosen_type;
                             s_voices[sl].wav = chosen_env;
                             s_voices[sl].sample_pos = 0;
+                            s_voices[sl].frac_pos = 0.0;
+                            s_voices[sl].pitch_step = 0.97 + (double)((s_audio_rand & 63u) / 63.0) * 0.06;
                             s_voices[sl].total_samples = chosen_env->frame_count;
                             s_voices[sl].volume = chosen_vol;
                             s_voices[sl].pan = chosen_pan;
+                            s_voices[sl].vel_scale = 1.0f;
+                            s_voices[sl].lpf_alpha = 0.52f; /* Natural distant outdoor air warmth */
+                            s_voices[sl].lpf_l = 0.0f;
+                            s_voices[sl].lpf_r = 0.0f;
+                            s_voices[sl].reverb_send = (chosen_type == SFX_DOG_BARK || chosen_type == SFX_WEREWOLF_HOWL) ? 0.34f : 0.14f;
+                            s_voices[sl].foley_seed = s_audio_rand;
                             s_env_busy_cooldown = (int32_t)chosen_env->frame_count + AUDIO_SAMPLE_RATE * 14;
                             break;
                         }
@@ -1227,40 +1247,68 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
             }
         }
 
-        /* 5. Mix Active SFX & WAV Voices */
-        float sfx_mix_left = 0.0f;
+        /* 5. Mix Active Spatial SFX, Pitch-Jittered Hermite WAVs & Multi-Layered Golf Foley */
+        float sfx_mix_left  = 0.0f;
         float sfx_mix_right = 0.0f;
-        
+        float rev_send_left  = 0.0f;
+        float rev_send_right = 0.0f;
+
         for (int v = 0; v < MAX_ACTIVE_VOICES; ++v) {
-            if (s_voices[v].active) {
-                if (s_voices[v].wav != NULL && s_voices[v].wav->samples != NULL) {
-                    uint32_t pos = s_voices[v].sample_pos;
-                    if (pos < s_voices[v].wav->frame_count) {
-                        uint32_t fc = s_voices[v].wav->frame_count;
-                        float edge = 1.0f;
-                        if (pos < 128) edge = (float)pos / 128.0f;
-                        else if (fc > 256 && pos > fc - 256) edge = (float)(fc - pos) / 256.0f;
-                        float sl_v = (float)s_voices[v].wav->samples[pos * 2 + 0] / 32768.0f;
-                        float sr_v = (float)s_voices[v].wav->samples[pos * 2 + 1] / 32768.0f;
-                        float pan_l = 1.0f - (s_voices[v].pan > 0.0f ? s_voices[v].pan * 0.55f : 0.0f);
-                        float pan_r = 1.0f + (s_voices[v].pan < 0.0f ? s_voices[v].pan * 0.55f : 0.0f);
-                        float gain = s_voices[v].volume * edge;
-                        sfx_mix_left  += sl_v * gain * pan_l;
-                        sfx_mix_right += sr_v * gain * pan_r;
-                    }
-                    s_voices[v].sample_pos++;
-                    if (s_voices[v].sample_pos >= s_voices[v].wav->frame_count) {
-                        s_voices[v].active = false;
-                        s_voices[v].wav = NULL;
-                    }
-                } else {
-                    float samp = synthesize_sfx_sample(&s_voices[v]);
-                    float pan_l = 0.5f - (s_voices[v].pan * 0.4f);
-                    float pan_r = 0.5f + (s_voices[v].pan * 0.4f);
-                    sfx_mix_left += samp * pan_l;
-                    sfx_mix_right += samp * pan_r;
+            SfxVoice *vp = &s_voices[v];
+            if (!vp->active) continue;
+
+            float vl = 0.0f, vr = 0.0f;
+            /* Constant-power stereo pan law */
+            float pan_ang = (vp->pan + 1.0f) * 0.25f * (float)M_PI;
+            float pan_l = cosf(pan_ang) * 1.4142f;
+            float pan_r = sinf(pan_ang) * 1.4142f;
+
+            if (vp->wav != NULL && vp->wav->samples != NULL) {
+                uint32_t fc = vp->wav->frame_count;
+                if (vp->frac_pos < (double)fc) {
+                    float edge = 1.0f;
+                    if (vp->frac_pos < 128.0) edge = (float)(vp->frac_pos / 128.0);
+                    else if (fc > 256 && vp->frac_pos > (double)(fc - 256)) edge = (float)(((double)fc - vp->frac_pos) / 256.0);
+
+                    float sl_v = 0.0f, sr_v = 0.0f;
+                    dsp_sample_wav_hermite(vp->wav->samples, fc, vp->frac_pos, &sl_v, &sr_v);
+
+                    /* Add multi-layered stereo golf foley enhancement (Doppler whoosh, spin whirr, divot/cup detail) */
+                    float fl_l = 0.0f, fl_r = 0.0f;
+                    float t_sec = (float)vp->sample_pos / (float)AUDIO_SAMPLE_RATE;
+                    dsp_synth_golf_foley_layer(vp->type, t_sec, vp->vel_scale, vp->foley_seed, &fl_l, &fl_r);
+
+                    float gain = vp->volume * edge;
+                    vl = (sl_v * gain + fl_l) * pan_l * 0.72f;
+                    vr = (sr_v * gain + fl_r) * pan_r * 0.72f;
                 }
+                vp->frac_pos += vp->pitch_step;
+                vp->sample_pos++;
+                if (vp->frac_pos >= (double)fc) {
+                    vp->active = false;
+                    vp->wav = NULL;
+                }
+            } else {
+                float samp = synthesize_sfx_sample(vp);
+                float fl_l = 0.0f, fl_r = 0.0f;
+                float t_sec = (float)vp->sample_pos / (float)AUDIO_SAMPLE_RATE;
+                dsp_synth_golf_foley_layer(vp->type, t_sec, vp->vel_scale, vp->foley_seed, &fl_l, &fl_r);
+                vl = (samp * 0.68f + fl_l) * pan_l * 0.72f;
+                vr = (samp * 0.68f + fl_r) * pan_r * 0.72f;
             }
+
+            /* Per-voice distance air-absorption low-pass filter */
+            if (vp->lpf_alpha < 0.995f) {
+                vp->lpf_l += (vl - vp->lpf_l) * vp->lpf_alpha;
+                vp->lpf_r += (vr - vp->lpf_r) * vp->lpf_alpha;
+                vl = vp->lpf_l;
+                vr = vp->lpf_r;
+            }
+
+            sfx_mix_left   += vl;
+            sfx_mix_right  += vr;
+            rev_send_left  += vl * vp->reverb_send;
+            rev_send_right += vr * vp->reverb_send;
         }
 
         /* 5b. Dedicated Character Voice Quote Channel (warm outdoor blend + gradual ducking) */
@@ -1345,13 +1393,14 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         s_env_lp_r = s_env_lp_r * 0.82f + raw_env_r * 0.18f;
         float left  = (s_env_lp_l + music_left) * s_duck_cur + sfx_mix_left + quote_l;
         float right = (s_env_lp_r + music_right) * s_duck_cur + sfx_mix_right + quote_r;
-        
-        /* Smooth tanh saturation limiting */
-        if (left > 0.92f || left < -0.92f) left = tanhf(left);
-        if (right > 0.92f || right < -0.92f) right = tanhf(right);
-        
-        buffer[i * 2 + 0] = (int16_t)(left * 30500.0f);
-        buffer[i * 2 + 1] = (int16_t)(right * 30500.0f);
+
+        /* Subtle outdoor air acoustic send on character quotes too so voices sit naturally outdoors */
+        rev_send_left  += quote_l * 0.11f;
+        rev_send_right += quote_r * 0.11f;
+
+        /* Process C++14 Outdoor Golf-Valley Reverb (Tree-Line Slapback + Hadamard FDN) & Soft-Knee Mastering Bus! */
+        dsp_process_master_frame(left, right, rev_send_left, rev_send_right,
+                                 &buffer[i * 2 + 0], &buffer[i * 2 + 1]);
     }
 }
 
@@ -1488,6 +1537,7 @@ bool golf_audio_init(void) {
     if (s_audio_ready) return true;
     
     memset(s_voices, 0, sizeof(s_voices));
+    dsp_audio_init(AUDIO_SAMPLE_RATE);
     load_all_wav_assets();
     
     SDL_AudioSpec desired;
@@ -1548,7 +1598,7 @@ void golf_audio_shutdown(void) {
     for (int i = 0; i < VOICE_QUOTE_COUNT; ++i) free_wav_clip(&s_voice_quotes[i]);
 }
 
-void golf_audio_play_sfx(GolfSfxType sfx) {
+void golf_audio_play_sfx_spatial(GolfSfxType sfx, float pan_lr, float dist_norm, float vel_scale) {
     if (!s_audio_ready || sfx <= SFX_NONE || sfx >= SFX_COUNT) return;
     if (sfx == SFX_UI_CLICK) {
         Uint32 now_ms = SDL_GetTicks();
@@ -1589,12 +1639,36 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
     
     if (best_slot >= 0) {
         SfxVoice *v = &s_voices[best_slot];
+        if (pan_lr < -0.92f) pan_lr = -0.92f; else if (pan_lr > 0.92f) pan_lr = 0.92f;
+        if (dist_norm < 0.0f) dist_norm = 0.0f; else if (dist_norm > 1.0f) dist_norm = 1.0f;
+        if (vel_scale < 0.45f) vel_scale = 0.45f; else if (vel_scale > 1.30f) vel_scale = 1.30f;
+
+        s_audio_rand = s_audio_rand * 1664525u + 1013904223u;
+        float rand_bi = ((float)(s_audio_rand & 1023u) / 511.5f) - 1.0f;
+
+        /* Subtle organic +/-3.6% pitch & velocity variation on golf shots, bounces, footsteps & hazards */
+        double pitch = 1.0;
+        if (sfx != SFX_UI_CLICK && sfx != SFX_BIRDIE_FANFARE && sfx != SFX_SAD_TROMBONE && sfx != SFX_CASH_REGISTER) {
+            pitch = 1.0 + (double)(rand_bi * 0.036f) + (double)((vel_scale - 1.0f) * 0.05f);
+            if (pitch < 0.88) pitch = 0.88;
+            if (pitch > 1.14) pitch = 1.14;
+        }
+
         v->active = true;
         v->type = sfx;
         v->wav = (s_sfx_wavs[sfx].samples != NULL && s_sfx_wavs[sfx].frame_count > 0) ? &s_sfx_wavs[sfx] : NULL;
         v->sample_pos = 0;
+        v->frac_pos = 0.0;
+        v->pitch_step = pitch;
         v->volume = 1.0f;
-        v->pan = 0.0f;
+        v->pan = pan_lr;
+        v->vel_scale = vel_scale;
+        /* Air-absorption LPF: close sounds (dist=0) are crystal full-band (1.0); far sounds roll off warmly */
+        v->lpf_alpha = 1.0f - dist_norm * 0.76f;
+        v->lpf_l = 0.0f;
+        v->lpf_r = 0.0f;
+        v->reverb_send = dsp_get_reverb_send_for_sfx(sfx) * (1.0f + dist_norm * 0.45f);
+        v->foley_seed = s_audio_rand;
         
         if (v->wav) {
             v->total_samples = v->wav->frame_count;
@@ -1664,6 +1738,10 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
                 default: v->total_samples = AUDIO_SAMPLE_RATE / 4; break;
             }
         }
+
+        /* Distance attenuation & velocity scaling */
+        float dist_atten = 1.0f / (1.0f + dist_norm * 1.35f);
+        v->volume *= dist_atten * (0.72f + 0.28f * vel_scale);
     }
     
     if (s_audio_device != 0) {
@@ -1671,6 +1749,21 @@ void golf_audio_play_sfx(GolfSfxType sfx) {
     } else {
         SDL_UnlockAudio();
     }
+}
+
+void golf_audio_play_sfx(GolfSfxType sfx) {
+    golf_audio_play_sfx_spatial(sfx, 0.0f, 0.0f, 1.0f);
+}
+
+void golf_audio_set_listener(float cam_wx, float cam_wy, float right_dx, float right_dy, float zoom_scale) {
+    float range = (zoom_scale > 0.1f) ? (22.0f / zoom_scale) : 26.0f;
+    dsp_audio_set_listener(cam_wx, cam_wy, right_dx, right_dy, range);
+}
+
+void golf_audio_play_world_sfx(GolfSfxType sfx, float world_gx, float world_gy, float vel_scale) {
+    float pan = 0.0f, dist = 0.0f;
+    dsp_audio_project_world(world_gx, world_gy, &pan, &dist);
+    golf_audio_play_sfx_spatial(sfx, pan, dist, vel_scale);
 }
 
 void golf_audio_play_caddy_quote(int index) {
@@ -1766,6 +1859,7 @@ bool golf_audio_is_lounge_music_on(void) {
 void golf_audio_set_theme(int theme) {
     if (theme >= 0 && theme <= 2) {
         s_current_theme = theme;
+        dsp_audio_set_theme(theme);
     }
 }
 

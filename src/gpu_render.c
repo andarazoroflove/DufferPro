@@ -127,28 +127,18 @@ SDL_Texture *gpu_get_sprite_texture_dir(SDL_Renderer *renderer, SimSpriteId id, 
     int d = dir4 & 3;
     if (!s_spr_tex[id][d] && renderer) {
         const SimSprite *sp = sim_get_sprite_dir(id, d);
-        if (sp && sp->w > 0 && sp->h > 0 && sp->pixels && sp->alphas && sp->palette) {
-            size_t n = (size_t)sp->w * (size_t)sp->h;
-            uint32_t *argb = (uint32_t *)malloc(n * sizeof(uint32_t));
-            if (argb) {
-                for (size_t k = 0; k < n; ++k) {
-                    uint8_t a = sp->alphas[k];
-                    uint8_t idx = sp->pixels[k];
-                    argb[k] = (a == 0 || idx == 0) ? 0u : (((uint32_t)a << 24) | (sp->palette[idx] & 0x00FFFFFFu));
-                }
-                SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
-                                                     SDL_TEXTUREACCESS_STATIC, sp->w, sp->h);
-                if (tex) {
-                    SDL_UpdateTexture(tex, NULL, argb, sp->w * 4);
-                    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
-                }
-                free(argb);
-                s_spr_tex[id][d] = tex;
-                s_spr_w[id][d]   = sp->w;
-                s_spr_h[id][d]   = sp->h;
-                s_spr_ax[id][d]  = sp->anchor_x;
-                s_spr_ay[id][d]  = sp->anchor_y;
+        if (sp && sp->w > 0 && sp->h > 0 && sp->argb32) {
+            SDL_Texture *tex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                                 SDL_TEXTUREACCESS_STATIC, sp->w, sp->h);
+            if (tex) {
+                SDL_UpdateTexture(tex, NULL, sp->argb32, sp->w * 4);
+                SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
             }
+            s_spr_tex[id][d] = tex;
+            s_spr_w[id][d]   = sp->w;
+            s_spr_h[id][d]   = sp->h;
+            s_spr_ax[id][d]  = sp->anchor_x;
+            s_spr_ay[id][d]  = sp->anchor_y;
         }
     }
     if (out_w)  *out_w  = s_spr_w[id][d];
@@ -401,8 +391,251 @@ static inline int32_t edge_fn(int32_t ax, int32_t ay, int32_t bx, int32_t by, in
     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
 }
 
-static void raster_chunk_tri(const GolfState *gs, int32_t gx, int32_t gy, SurfaceType surf,
-                             SurfaceType nN, SurfaceType nE, SurfaceType nS, SurfaceType nW,
+/* Smooth 2D value noise in [-1..+1] for organic Augusta kidney-bunker & lakeshore lobes */
+static inline float organic_noise2f(float x, float y) {
+    int32_t ix = (int32_t)floorf(x);
+    int32_t iy = (int32_t)floorf(y);
+    float fx = x - (float)ix;
+    float fy = y - (float)iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float n00 = ((float)(hash2d(ix,     iy)     & 1023u) / 511.5f) - 1.0f;
+    float n10 = ((float)(hash2d(ix + 1, iy)     & 1023u) / 511.5f) - 1.0f;
+    float n01 = ((float)(hash2d(ix,     iy + 1) & 1023u) / 511.5f) - 1.0f;
+    float n11 = ((float)(hash2d(ix + 1, iy + 1) & 1023u) / 511.5f) - 1.0f;
+    float nx0 = n00 + (n10 - n00) * ux;
+    float nx1 = n01 + (n11 - n01) * ux;
+    return nx0 + (nx1 - nx0) * uy;
+}
+
+static inline SurfaceType grid_surf_clamped(const GolfState *gs, int32_t gw, int32_t gh, int32_t x, int32_t y) {
+    if (x < 0 || x >= gw || y < 0 || y >= gh) return SURF_WATER;
+    return (SurfaceType)gs->grid[x][y].surface;
+}
+
+/* Radial smooth cubic kernel density over 3x3 tile neighborhood for organic curved SimGolf splines! */
+static float eval_surf_density(const GolfState *gs, int32_t gw, int32_t gh,
+                               int32_t gx, int32_t gy, float fx, float fy,
+                               SurfaceType target, bool include_green_in_fw,
+                               float *out_gx_grad, float *out_gy_grad) {
+    float sum = 0.0f, wsum = 0.0f, dx_sum = 0.0f, dy_sum = 0.0f;
+    const float inv_r = 1.0f / 1.18f;
+    for (int oy = -1; oy <= 1; ++oy) {
+        int32_t ny = gy + oy;
+        float cy = (float)ny + 0.5f;
+        float dy = (fy - cy) * inv_r;
+        for (int ox = -1; ox <= 1; ++ox) {
+            int32_t nx = gx + ox;
+            float cx = (float)nx + 0.5f;
+            float dx = (fx - cx) * inv_r;
+            float r2 = dx * dx + dy * dy;
+            if (r2 >= 1.0f) continue;
+            float t = 1.0f - r2;
+            float w = t * t;
+            SurfaceType s = grid_surf_clamped(gs, gw, gh, nx, ny);
+            bool match = (s == target) ||
+                         (include_green_in_fw && (s == SURF_GREEN || s == SURF_TEE)) ||
+                         (target == SURF_WATER && s == SURF_BRIDGE);
+            wsum += w;
+            if (match) {
+                sum += w;
+                /* Derivative of (1 - r^2)^2 wrt fx, fy is -4*(1-r^2)*d * inv_r^2 */
+                dx_sum += -4.0f * t * dx * inv_r;
+                dy_sum += -4.0f * t * dy * inv_r;
+            }
+        }
+    }
+    if (out_gx_grad) *out_gx_grad = (wsum > 1e-4f) ? (dx_sum / wsum) : 0.0f;
+    if (out_gy_grad) *out_gy_grad = (wsum > 1e-4f) ? (dy_sum / wsum) : 0.0f;
+    return (wsum > 1e-4f) ? (sum / wsum) : 0.0f;
+}
+
+/* Distance to continuous winding cartpath capsule segments (connects cardinal + diagonal path tiles!) */
+static float eval_cartpath_dist(const GolfState *gs, int32_t gw, int32_t gh,
+                                int32_t gx, int32_t gy, float fx, float fy) {
+    float best_d2 = 99.0f;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            int32_t ax = gx + ox, ay = gy + oy;
+            SurfaceType sa = grid_surf_clamped(gs, gw, gh, ax, ay);
+            if (sa != SURF_CARTPATH && sa != SURF_BRIDGE) continue;
+            float p0x = (float)ax + 0.5f, p0y = (float)ay + 0.5f;
+            float d0 = (fx - p0x) * (fx - p0x) + (fy - p0y) * (fy - p0y);
+            if (d0 < best_d2) best_d2 = d0;
+            static const int ndir[4][2] = { {1, 0}, {0, 1}, {1, 1}, {1, -1} };
+            for (int k = 0; k < 4; ++k) {
+                int32_t bx = ax + ndir[k][0], by = ay + ndir[k][1];
+                SurfaceType sb = grid_surf_clamped(gs, gw, gh, bx, by);
+                if (sb != SURF_CARTPATH && sb != SURF_BRIDGE) continue;
+                /* Skip diagonal shortcut if an orthogonal cartpath corner already bridges them */
+                if (k >= 2) {
+                    SurfaceType c1 = grid_surf_clamped(gs, gw, gh, ax + ndir[k][0], ay);
+                    SurfaceType c2 = grid_surf_clamped(gs, gw, gh, ax, ay + ndir[k][1]);
+                    if (c1 == SURF_CARTPATH || c2 == SURF_CARTPATH) continue;
+                }
+                float p1x = (float)bx + 0.5f, p1y = (float)by + 0.5f;
+                float vx = p1x - p0x, vy = p1y - p0y;
+                float t = ((fx - p0x) * vx + (fy - p0y) * vy) / (vx * vx + vy * vy);
+                if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+                float qx = p0x + vx * t, qy = p0y + vy * t;
+                float d2 = (fx - qx) * (fx - qx) + (fy - qy) * (fy - qy);
+                if (d2 < best_d2) best_d2 = d2;
+            }
+        }
+    }
+    return (best_d2 < 90.0f) ? sqrtf(best_d2) : 99.0f;
+}
+
+static uint32_t eval_curved_simgolf_pixel(const GolfState *gs, int32_t gw, int32_t gh,
+                                          int32_t gx, int32_t gy, SurfaceType tile_surf,
+                                          int32_t u, int32_t v) {
+    if (tile_surf == SURF_BRIDGE) {
+        return sample_surface_color(gs->theme, SURF_BRIDGE, gx, gy, u, v);
+    }
+
+    float fx = (float)gx + ((float)u + 0.5f) * (1.0f / 256.0f);
+    float fy = (float)gy + ((float)v + 0.5f) * (1.0f / 256.0f);
+
+    /* Fast path: if entire 3x3 neighborhood has identical surface (and isn't cartpath), skip SDF! */
+    bool uniform_3x3 = (tile_surf != SURF_CARTPATH);
+    for (int oy = -1; oy <= 1 && uniform_3x3; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            if (grid_surf_clamped(gs, gw, gh, gx + ox, gy + oy) != tile_surf) {
+                uniform_3x3 = false;
+                break;
+            }
+        }
+    }
+    if (uniform_3x3) {
+        return sample_surface_color(gs->theme, tile_surf, gx, gy, u, v);
+    }
+
+    /* Organic shoreline & bunker kidney lobe perturbation */
+    float lobe = organic_noise2f(fx * 2.35f + 11.3f, fy * 2.35f + 7.1f) * 0.075f +
+                 organic_noise2f(fx * 5.10f + 3.7f,  fy * 5.10f + 19.4f) * 0.032f;
+
+    /* 1. Curved Natural Lakeshores & Creeks */
+    float wg_x = 0.0f, wg_y = 0.0f;
+    float d_water = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_WATER, false, &wg_x, &wg_y) + lobe * 0.65f - 0.48f;
+    if (d_water >= 0.0f) {
+        uint32_t wcol = sample_surface_color(gs->theme, SURF_WATER, gx, gy, u, v);
+        if (d_water < 0.045f) {
+            /* Crisp stone/foam water edge */
+            uint32_t foam = (gs->theme == THEME_VALKENVANIA) ? col_rgb(92, 118, 138) : col_rgb(226, 244, 252);
+            return blend_rgb(wcol, foam, (int32_t)((0.045f - d_water) * (165.0f / 0.045f)));
+        } else if (d_water < 0.16f) {
+            uint32_t shl = (gs->theme == THEME_VALKENVANIA) ? col_rgb(34, 68, 106) : col_rgb(76, 186, 212);
+            return blend_rgb(wcol, shl, (int32_t)((0.16f - d_water) * (115.0f / 0.115f)));
+        }
+        return shade_256(wcol, 242); /* Rich deep water offshore */
+    }
+
+    /* Base turf layer: Rough -> Curved First-Cut Fairway -> Curved Frog-Hair Putting Green -> Tee Box */
+    uint32_t col = sample_surface_color(gs->theme, SURF_ROUGH, gx, gy, u, v);
+
+    /* Subtle wet bank stone rim right along water's edge */
+    if (d_water > -0.045f) {
+        uint32_t bank = (gs->theme == THEME_LA_PLAYA) ? col_rgb(154, 132, 98) :
+                        (gs->theme == THEME_VALKENVANIA ? col_rgb(58, 62, 66) : col_rgb(108, 104, 88));
+        col = blend_rgb(col, bank, (int32_t)((0.045f + d_water) * (180.0f / 0.045f)));
+    }
+
+    float d_fw = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_FAIRWAY, true, NULL, NULL) + lobe * 0.35f - 0.43f;
+    if (d_fw > -0.10f) {
+        uint32_t collar = (gs->theme == THEME_VALKENVANIA) ? col_rgb(48, 92, 58) :
+                          (gs->theme == THEME_LA_PLAYA ? col_rgb(116, 156, 82) : col_rgb(64, 148, 50));
+        if (d_fw < 0.0f) {
+            col = blend_rgb(col, collar, (int32_t)((d_fw + 0.10f) * (220.0f / 0.10f)));
+        } else {
+            uint32_t fw_col = sample_surface_color(gs->theme, SURF_FAIRWAY, gx, gy, u, v);
+            if (d_fw < 0.08f) col = blend_rgb(collar, fw_col, (int32_t)(d_fw * (256.0f / 0.08f)));
+            else              col = fw_col;
+        }
+    }
+
+    /* Smooth Rounded Championship Putting Greens + Frog-Hair Apron */
+    float d_grn = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_GREEN, false, NULL, NULL) + lobe * 0.25f - 0.44f;
+    if (d_grn > -0.09f) {
+        uint32_t apron = (gs->theme == THEME_VALKENVANIA) ? col_rgb(54, 110, 68) :
+                         (gs->theme == THEME_LA_PLAYA ? col_rgb(98, 166, 78) : col_rgb(84, 184, 66));
+        if (d_grn < 0.0f) {
+            col = blend_rgb(col, apron, (int32_t)((d_grn + 0.09f) * (240.0f / 0.09f)));
+        } else {
+            uint32_t grn_col = sample_surface_color(gs->theme, SURF_GREEN, gx, gy, u, v);
+            if (d_grn < 0.06f) col = blend_rgb(apron, grn_col, (int32_t)(d_grn * (256.0f / 0.06f)));
+            else               col = grn_col;
+        }
+    }
+
+    /* Manicured Square/Rounded Tee Box Deck */
+    if (tile_surf == SURF_TEE) {
+        float tx = fabsf(((float)u - 127.5f) * (1.0f / 128.0f));
+        float ty = fabsf(((float)v - 127.5f) * (1.0f / 128.0f));
+        float box_d = fmaxf(tx, ty) + 0.18f * fminf(tx, ty);
+        if (box_d < 0.90f) {
+            uint32_t tee_c = sample_surface_color(gs->theme, SURF_TEE, gx, gy, u, v);
+            if (box_d > 0.80f) col = blend_rgb(tee_c, shade_256(tee_c, 185), (int32_t)((box_d - 0.80f) * 2000.0f));
+            else               col = tee_c;
+        }
+    }
+
+    /* 2. Organic Curved Augusta Kidney Sand Bunkers with Recessed 3D Clay/Sod Lip! */
+    float sg_x = 0.0f, sg_y = 0.0f;
+    float d_sand = eval_surf_density(gs, gw, gh, gx, gy, fx, fy, SURF_SAND, false, &sg_x, &sg_y) + lobe * 1.15f - 0.42f;
+    if (d_sand > -0.055f) {
+        if (d_sand < 0.0f) {
+            /* Rolled dark-green turf collar rim hugging the curved bunker */
+            uint32_t sod_rim = (gs->theme == THEME_VALKENVANIA) ? col_rgb(30, 52, 36) : col_rgb(44, 96, 36);
+            col = blend_rgb(col, sod_rim, (int32_t)((d_sand + 0.055f) * (215.0f / 0.055f)));
+        } else {
+            uint32_t scol = sample_surface_color(gs->theme, SURF_SAND, gx, gy, u, v);
+            /* Concentric curved sand rake contour rings inside basin! */
+            int32_t crake = (((int32_t)(d_sand * 56.0f)) & 1) ? 5 : -4;
+            scol = shade_256(scol, 256 + crake * 2);
+            /* Sun shines from upper-left (-X, -Y): inward gradient > 0 on NW upper wall casts 3D recessed lip! */
+            float sun_wall = (sg_x + sg_y) * 0.707f;
+            float lip_w = (sun_wall > 0.0f) ? 0.135f : 0.055f;
+            if (d_sand < lip_w) {
+                float lt = d_sand / lip_w;
+                if (sun_wall > 0.05f) {
+                    /* Exposed carved tan clay/sod face + recessed shadow */
+                    uint32_t clay_lip = (gs->theme == THEME_VALKENVANIA) ? col_rgb(56, 52, 46) : col_rgb(122, 102, 70);
+                    if (lt < 0.42f) {
+                        col = clay_lip;
+                    } else {
+                        col = shade_256(scol, 152 + (int32_t)((lt - 0.42f) * 175.0f));
+                    }
+                } else {
+                    /* Sunlit opposite sloped sand bank */
+                    col = shade_256(scol, 274 - (int32_t)(lt * 18.0f));
+                }
+            } else {
+                col = scol;
+            }
+        }
+    }
+
+    /* 3. Continuous Serpentine Ribbon Cartpaths with Crisp Stone Curbing */
+    float cp_d = eval_cartpath_dist(gs, gw, gh, gx, gy, fx, fy);
+    if (cp_d < 0.34f) {
+        uint32_t pcol = sample_surface_color(gs->theme, SURF_CARTPATH, gx, gy, u, v);
+        if (cp_d > 0.285f) {
+            /* Anti-aliased stone curb edge */
+            uint32_t curb = shade_256(pcol, 172);
+            int32_t t_curb = (int32_t)((0.34f - cp_d) * (256.0f / 0.055f));
+            col = blend_rgb(col, curb, t_curb);
+        } else if (cp_d > 0.245f) {
+            col = shade_256(pcol, 224);
+        } else {
+            col = pcol;
+        }
+    }
+
+    return col;
+}
+
+static void raster_chunk_tri(const GolfState *gs, int32_t gw, int32_t gh,
+                             int32_t gx, int32_t gy, SurfaceType surf,
                              TriV v0, TriV v1, TriV v2) {
     int32_t area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
     if (area == 0) return;
@@ -420,9 +653,6 @@ static void raster_chunk_tri(const GolfState *gs, int32_t gx, int32_t gy, Surfac
     int32_t dv0 = v1.v - v0.v, dv1 = v2.v - v0.v;
     int32_t ds0 = v1.shade - v0.shade, ds1 = v2.shade - v0.shade;
 
-    bool is_bunker = (surf == SURF_SAND);
-    bool is_water = (surf == SURF_WATER);
-
     for (int32_t py = miny; py <= maxy; ++py) {
         uint32_t *row = &s_chunk_px[py * CHUNK_TEX_W];
         for (int32_t px = minx; px <= maxx; ++px) {
@@ -439,43 +669,7 @@ static void raster_chunk_tri(const GolfState *gs, int32_t gx, int32_t gy, Surfac
             if (u < 0) u = 0; else if (u > 255) u = 255;
             if (v < 0) v = 0; else if (v > 255) v = 255;
 
-            uint32_t col = sample_surface_color(gs->theme, surf, gx, gy, u, v);
-
-            /* Carved 3D Bunker Sod Lips, Multi-Band Shoreline Foam & Intermediate First-Cut Collars */
-            if (is_bunker) {
-                if ((v < 14 && nN != SURF_SAND) || (u < 14 && nW != SURF_SAND)) {
-                    col = col_rgb(42, 76, 36); /* Carved grass sod rim */
-                } else if ((v < 34 && nN != SURF_SAND) || (u < 34 && nW != SURF_SAND)) {
-                    col = shade_256(col, 172); /* Recessed sunward bunker wall shadow */
-                } else if ((v > 228 && nS != SURF_SAND) || (u > 228 && nE != SURF_SAND)) {
-                    col = shade_256(col, 276); /* Sun-lit opposite sand bank */
-                }
-            } else if (is_water) {
-                int32_t sd = 256;
-                if (v < 32 && nN != SURF_WATER && v < sd) sd = v;
-                if (u < 32 && nW != SURF_WATER && u < sd) sd = u;
-                if (v > 224 && nS != SURF_WATER && (255 - v) < sd) sd = 255 - v;
-                if (u > 224 && nE != SURF_WATER && (255 - u) < sd) sd = 255 - u;
-                if (sd < 10) col = blend_rgb(col, col_rgb(228, 244, 252), 145);
-                else if (sd < 32) col = blend_rgb(col, col_rgb(96, 198, 218), (32 - sd) * 5);
-            } else if (surf == SURF_FAIRWAY || surf == SURF_GREEN) {
-                int32_t edge_d = 99;
-                if (v < 32 && nN == SURF_ROUGH && v < edge_d) edge_d = v;
-                if (u < 32 && nW == SURF_ROUGH && u < edge_d) edge_d = u;
-                if (v > 223 && nS == SURF_ROUGH && (255 - v) < edge_d) edge_d = 255 - v;
-                if (u > 223 && nE == SURF_ROUGH && (255 - u) < edge_d) edge_d = 255 - u;
-                if (edge_d < 32) {
-                    /* Intermediate first-cut collar band + smooth outer rough feather */
-                    uint32_t collar = (gs->theme == THEME_VALKENVANIA) ? col_rgb(48, 92, 58) :
-                                      (gs->theme == THEME_LA_PLAYA ? col_rgb(122, 158, 86) : col_rgb(64, 146, 50));
-                    if (edge_d < 12) {
-                        uint32_t rough = sample_surface_color(gs->theme, SURF_ROUGH, gx, gy, u, v);
-                        col = blend_rgb(collar, rough, (12 - edge_d) * 16);
-                    } else {
-                        col = blend_rgb(col, collar, (32 - edge_d) * 9);
-                    }
-                }
-            }
+            uint32_t col = eval_curved_simgolf_pixel(gs, gw, gh, gx, gy, surf, u, v);
             row[px] = shade_256(col, sh);
         }
     }
@@ -570,12 +764,8 @@ static void bake_chunk(SDL_Renderer *renderer, const GolfState *gs, int32_t cx, 
             TriV vS = { base_sx + TILE_HALF_W, base_sy + TILE_H - ch[2],      255, 255, cs[2] };
             TriV vW = { base_sx,               base_sy + TILE_HALF_H - ch[3], 0,   255, cs[3] };
             SurfaceType surf = (SurfaceType)tile->surface;
-            SurfaceType nN = (y > 0) ? (SurfaceType)gs->grid[x][y - 1].surface : SURF_WATER;
-            SurfaceType nE = (x < gw - 1) ? (SurfaceType)gs->grid[x + 1][y].surface : SURF_WATER;
-            SurfaceType nS = (y < gh - 1) ? (SurfaceType)gs->grid[x][y + 1].surface : SURF_WATER;
-            SurfaceType nW = (x > 0) ? (SurfaceType)gs->grid[x - 1][y].surface : SURF_WATER;
-            raster_chunk_tri(gs, x, y, surf, nN, nE, nS, nW, vN, vE, vS);
-            raster_chunk_tri(gs, x, y, surf, nN, nE, nS, nW, vN, vS, vW);
+            raster_chunk_tri(gs, gw, gh, x, y, surf, vN, vE, vS);
+            raster_chunk_tri(gs, gw, gh, x, y, surf, vN, vS, vW);
 
             /* Tee Markers & Cup Hole */
             int32_t mid_x = (vN.sx + vS.sx) / 2;
@@ -673,8 +863,9 @@ static void draw_pill_button(SDL_Renderer *r, int x, int y, int w, int h, const 
                  250, 252, 255, 255, true);
 }
 
-static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4,
-                            float foot_sx, float foot_sy, float scale, bool cast_shadow) {
+static void draw_sprite_dir_ex(const GpuRenderContext *rc, SimSpriteId id, int dir4,
+                               float foot_sx, float foot_sy, float scale, bool cast_shadow,
+                               float tilt_deg, float shadow_pulse) {
     if (id < 0 || id >= SIM_SPR_COUNT) return;
     int32_t sw = 0, sh = 0, sax = 0, say = 0;
     SDL_Texture *tex = gpu_get_sprite_texture_dir(rc->renderer, id, dir4 & 3, &sw, &sh, &sax, &say);
@@ -687,8 +878,9 @@ static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4
     if (dx + dw < -16 || dy + dh < -16 || dx > (float)rc->width + 16 || dy > (float)rc->height + 16) return;
 
     if (cast_shadow && s_shadow_tex) {
-        float sh_w = (sw <= 96) ? (dw * 0.68f) : (dw * 0.90f);
-        float sh_h = (sw <= 96) ? (dw * 0.30f) : (dw * 0.34f);
+        float sp = (shadow_pulse > 0.2f) ? shadow_pulse : 1.0f;
+        float sh_w = ((sw <= 96) ? (dw * 0.68f) : (dw * 0.90f)) * sp;
+        float sh_h = ((sw <= 96) ? (dw * 0.30f) : (dw * 0.34f)) * sp;
         float sh_x = foot_sx + ((sw <= 96) ? 4.0f * scale : dw * 0.14f) - sh_w * 0.5f;
         float sh_y = foot_sy - sh_h * 0.55f;
         SDL_SetTextureAlphaMod(s_shadow_tex, 128);
@@ -697,7 +889,52 @@ static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4
     }
 
     SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
-    SDL_RenderCopy(rc->renderer, tex, NULL, &dst);
+    if (fabsf(tilt_deg) > 0.05f) {
+        SDL_Point piv = { (int)lroundf((float)sax * scale), (int)lroundf((float)say * scale) };
+        SDL_RenderCopyEx(rc->renderer, tex, NULL, &dst, (double)tilt_deg, &piv, SDL_FLIP_NONE);
+    } else {
+        SDL_RenderCopy(rc->renderer, tex, NULL, &dst);
+    }
+}
+
+static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4,
+                            float foot_sx, float foot_sy, float scale, bool cast_shadow) {
+    draw_sprite_dir_ex(rc, id, dir4, foot_sx, foot_sy, scale, cast_shadow, 0.0f, 1.0f);
+}
+
+static void draw_fountain_plumes_hd(const GpuRenderContext *rc, float fx, float fy, float z, uint32_t seed) {
+    float t = (float)rc->tick_count * 0.095f + (float)(seed & 31u) * 0.37f;
+    float base_y = fy - 36.0f * z;
+    /* Concentric shimmering water basin rings */
+    for (int r_i = 0; r_i < 2; ++r_i) {
+        float ph = fmodf(t * 0.45f + (float)r_i * 0.5f, 1.0f);
+        int rw = (int)((14.0f + ph * 26.0f) * z);
+        int rh = (int)((6.0f + ph * 11.0f) * z);
+        Uint8 ra = (Uint8)((1.0f - ph) * 145.0f);
+        draw_rect_border(rc->renderer, (int)fx - rw, (int)(fy - 20.0f * z) - rh, rw * 2, rh * 2, 206, 244, 255, ra);
+    }
+    /* Soft mist halo */
+    if (s_glow_tex) {
+        SDL_SetTextureColorMod(s_glow_tex, 210, 245, 255);
+        SDL_SetTextureAlphaMod(s_glow_tex, (Uint8)(44 + (int)(sinf(t * 1.4f) * 14.0f)));
+        int msz = (int)(66.0f * z);
+        SDL_Rect md = { (int)fx - msz / 2, (int)(base_y - 20.0f * z) - msz / 2, msz, msz };
+        SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &md);
+    }
+    /* Central spire jet + 4 parabolic side droplet arcs */
+    int spire_h = (int)((32.0f + sinf(t * 2.3f) * 6.5f) * z);
+    fill_rect(rc->renderer, (int)fx - (int)fmaxf(1.0f, 2.5f * z), (int)base_y - spire_h,
+              (int)fmaxf(2.0f, 5.0f * z), spire_h, 232, 250, 255, 215);
+    for (int j = 0; j < 10; ++j) {
+        float u = fmodf((float)j * 0.10f + t * 0.18f, 1.0f);
+        float dir = (j & 1) ? 1.0f : -1.0f;
+        float tier = (j < 6) ? 1.0f : 0.62f;
+        float dx = dir * u * 24.0f * tier * z;
+        float dy = -(u * (1.0f - u) * 4.0f * 34.0f * tier - u * 10.0f) * z;
+        int dsz = (int)fmaxf(2.0f, 3.0f * z);
+        Uint8 da = (Uint8)(230.0f * (1.0f - u * 0.55f));
+        fill_rect(rc->renderer, (int)(fx + dx) - dsz / 2, (int)(base_y + dy) - dsz / 2, dsz, dsz, 244, 252, 255, da);
+    }
 }
 
 static void draw_speech_bubble_hd(const GpuRenderContext *rc, float cx, float top_y, const char *msg, Uint8 tr, Uint8 tg, Uint8 tb) {
@@ -888,6 +1125,29 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         }
     }
 
+    /* 2b. Live Shimmering Water Specular Glints & Gentle Drifting Cloud Shadows */
+    float wind_f = (float)gs->wind.speed / (float)FIXED_ONE;
+    if (wind_f < 2.0f) wind_f = 4.5f;
+    float anim_t = (float)rc->tick_count * 0.045f;
+    for (int32_t wy_i = 0; wy_i < gh; wy_i += 2) {
+        for (int32_t wx_i = ((wy_i >> 1) & 1); wx_i < gw; wx_i += 2) {
+            if (gs->grid[wx_i][wy_i].surface != SURF_WATER) continue;
+            float wsx = 0.0f, wsy = 0.0f;
+            gpu_grid_to_screen(rc, wx_i, wy_i, gs->grid[wx_i][wy_i].elevation, &wsx, &wsy);
+            wsy += (float)TILE_HALF_H * z;
+            if (wsx < -40.0f || wsx > (float)rc->width + 40.0f || wsy < -40.0f || wsy > (float)rc->height + 40.0f) continue;
+            float ph = sinf(anim_t * 1.35f + (float)wx_i * 0.9f + (float)wy_i * 1.3f);
+            if (ph > 0.25f) {
+                int gw_px = (int)fmaxf(4.0f, (10.0f + ph * 10.0f) * z);
+                int ox_px = (int)(cosf(anim_t * 0.7f + (float)wy_i) * 14.0f * z);
+                Uint8 ga = (Uint8)((ph - 0.25f) * (gs->theme == THEME_VALKENVANIA ? 95.0f : 185.0f));
+                fill_rect(rc->renderer, (int)wsx + ox_px - gw_px / 2, (int)wsy, gw_px, (int)fmaxf(1.0f, 2.0f * z),
+                          gs->theme == THEME_VALKENVANIA ? 140 : 235,
+                          gs->theme == THEME_VALKENVANIA ? 175 : 250, 255, ga);
+            }
+        }
+    }
+
     /* Build brush hover diamond */
     if (gs->mode == MODE_BUILD && rc->mouse_valid) {
         int rad = (gs->brush_size == 3) ? 2 : ((gs->brush_size == 2) ? 1 : 0);
@@ -1043,6 +1303,15 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         switch (it->type) {
             case GD_CLUBHOUSE:
                 draw_sprite_dir(rc, (gs->theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE, it->data & 3, it->fx, it->fy, z, true);
+                if (gs->theme == THEME_VALKENVANIA && s_glow_tex) {
+                    /* Flickering haunted Gothic candlelit windows & eerie mist at castle base */
+                    float flk = 0.72f + 0.28f * sinf((float)rc->tick_count * 0.21f) * cosf((float)rc->tick_count * 0.37f);
+                    SDL_SetTextureColorMod(s_glow_tex, 255, 168, 64);
+                    SDL_SetTextureAlphaMod(s_glow_tex, (Uint8)(64.0f * flk));
+                    int gsz = (int)(92.0f * z);
+                    SDL_Rect wr = { (int)(it->fx - 18.0f * z) - gsz / 2, (int)(it->fy - 118.0f * z) - gsz / 2, gsz, gsz };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &wr);
+                }
                 break;
             case GD_BRIDGE:
                 draw_sprite_dir(rc, SIM_SPR_BRIDGE, it->data & 3, it->fx, it->fy + 6 * z, z, false);
@@ -1052,11 +1321,57 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 int var  = it->data & 31;
                 int dir4 = (it->data >> 5) & 3;
                 SimSpriteId sid = feature_to_sprite(gs->theme, feat, var);
-                draw_sprite_dir(rc, sid, dir4, it->fx, it->fy, z, true);
+                float sway_deg = 0.0f;
+                if (feat == FEAT_WINDMILL) {
+                    int wm_step = (int)((rc->tick_count * (3 + (int)(wind_f * 0.4f))) / 14) & (SIM_SPR_WINDMILL_FRAMES - 1);
+                    sid = (SimSpriteId)(SIM_SPR_WINDMILL_0 + wm_step);
+                } else if (feat == FEAT_PINE || feat == FEAT_OAK || feat == FEAT_PALM || feat == FEAT_FLOWERING ||
+                           feat == FEAT_BUSH || feat == FEAT_DESERT_PALM || feat == FEAT_JOSHUA_TREE ||
+                           feat == FEAT_DEAD_TREE || feat == FEAT_AUTUMN_TREE || feat == FEAT_FLOWERS) {
+                    /* Wind wave rippling naturally across tree canopies! */
+                    float w_amp = fminf(2.6f, 0.55f + wind_f * 0.14f);
+                    if (feat == FEAT_BUSH || feat == FEAT_FLOWERS) w_amp *= 0.65f;
+                    sway_deg = sinf(anim_t * 1.15f + (float)it->gx * 0.42f + (float)it->gy * 0.31f) * w_amp;
+                }
+                draw_sprite_dir_ex(rc, sid, dir4, it->fx, it->fy, z, true, sway_deg, 1.0f);
+
                 if (feat == FEAT_FOUNTAIN) {
-                    /* Animated shimmering plume */
-                    int ph = (int)((26 + ((rc->tick_count / 3) % 8)) * z);
-                    fill_rect(rc->renderer, (int)it->fx - 2, (int)(it->fy - 38 * z) - ph, 4, ph, 224, 248, 255, 200);
+                    draw_fountain_plumes_hd(rc, it->fx, it->fy, z, (uint32_t)(it->gx * 31 + it->gy * 17));
+                } else if (feat == FEAT_LIGHTHOUSE && s_glow_tex) {
+                    /* Sweeping Fresnel lighthouse beacon */
+                    float beam_a = (float)rc->tick_count * 0.032f;
+                    float bx_off = cosf(beam_a) * 68.0f * z;
+                    float by_off = sinf(beam_a) * 26.0f * z;
+                    SDL_SetTextureColorMod(s_glow_tex, 255, 246, 192);
+                    SDL_SetTextureAlphaMod(s_glow_tex, 74);
+                    int lsz = (int)(110.0f * z);
+                    SDL_Rect ld = { (int)(it->fx + bx_off) - lsz / 2, (int)(it->fy - 168.0f * z + by_off) - lsz / 2, lsz, lsz };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &ld);
+                } else if (feat == FEAT_TV_TOWER && s_glow_tex) {
+                    /* Blinking red aviation warning strobe atop WLKS broadcast tower */
+                    if (((rc->tick_count / 24) & 1) == 0) {
+                        SDL_SetTextureColorMod(s_glow_tex, 255, 48, 42);
+                        SDL_SetTextureAlphaMod(s_glow_tex, 190);
+                        int bsz = (int)fmaxf(12.0f, 28.0f * z);
+                        SDL_Rect bd = { (int)it->fx - bsz / 2, (int)(it->fy - 196.0f * z) - bsz / 2, bsz, bsz };
+                        SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &bd);
+                    }
+                } else if (feat == FEAT_STONEHENGE && gs->theme == THEME_VALKENVANIA && s_glow_tex) {
+                    SDL_SetTextureColorMod(s_glow_tex, 110, 225, 195);
+                    SDL_SetTextureAlphaMod(s_glow_tex, (Uint8)(34 + (int)(sinf(anim_t * 1.1f) * 18.0f)));
+                    int msz = (int)(140.0f * z);
+                    SDL_Rect md = { (int)it->fx - msz / 2, (int)(it->fy - 26.0f * z) - msz / 2, msz, msz };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &md);
+                } else if (feat == FEAT_FESTIVAL_TENT && s_glow_tex) {
+                    /* Pulsing neon RGB dome glow at La Playa camp */
+                    Uint8 nr = (Uint8)(155 + (int)(sinf(anim_t * 2.2f + (float)var) * 95.0f));
+                    Uint8 ng = (Uint8)(110 + (int)(sinf(anim_t * 2.2f + 2.1f + (float)var) * 95.0f));
+                    Uint8 nb = (Uint8)(175 + (int)(sinf(anim_t * 2.2f + 4.2f + (float)var) * 75.0f));
+                    SDL_SetTextureColorMod(s_glow_tex, nr, ng, nb);
+                    SDL_SetTextureAlphaMod(s_glow_tex, 56);
+                    int dsz = (int)(150.0f * z);
+                    SDL_Rect dd = { (int)it->fx - dsz / 2, (int)(it->fy - 54.0f * z) - dsz / 2, dsz, dsz };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &dd);
                 } else if (feat == FEAT_CADDY_SHACK) {
                     draw_sprite_dir(rc, gs->gumball_knocked ? SIM_SPR_GUMBALL_DOWN : SIM_SPR_GUMBALL_UP,
                                     dir4, it->fx + 52 * z, it->fy + 12 * z, z, true);
@@ -1082,19 +1397,36 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_CADDY: {
                 SimSpriteId cid = (gs->tee_gx & 1) ? SIM_SPR_CADDY_0 : SIM_SPR_CADDY_2;
-                float bob = 0;
-                if (gs->caddy.state == CADDY_STATE_FOLLOWING) { cid = SIM_SPR_CADDY_1; bob = ((gs->caddy.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
-                else if (gs->caddy.state == CADDY_STATE_CELEBRATING) { cid = SIM_SPR_CADDY_3; bob = (gs->caddy.walk_anim_frame & 1) ? -4.0f * z : 0; }
-                draw_sprite_dir(rc, cid, (int)golf_angle_to_dir4(gs->caddy.facing_angle), it->fx, it->fy + bob, z, true);
+                float bob = 0.0f, stride_deg = 0.0f, spulse = 1.0f;
+                if (gs->caddy.state == CADDY_STATE_FOLLOWING) {
+                    float ph = (float)rc->tick_count * 0.34f;
+                    cid = (((int)(ph / 1.57f)) & 1) ? SIM_SPR_CADDY_1 : SIM_SPR_CADDY_0;
+                    bob = -fabsf(sinf(ph)) * 3.4f * z;
+                    stride_deg = sinf(ph) * 2.4f;
+                    spulse = 1.0f - fabsf(sinf(ph)) * 0.14f;
+                } else if (gs->caddy.state == CADDY_STATE_CELEBRATING) {
+                    cid = SIM_SPR_CADDY_3;
+                    bob = -fabsf(sinf((float)rc->tick_count * 0.4f)) * 4.5f * z;
+                }
+                draw_sprite_dir_ex(rc, cid, (int)golf_angle_to_dir4(gs->caddy.facing_angle), it->fx, it->fy + bob, z, true, stride_deg, spulse);
                 break;
             }
             case GD_GOLFER: {
                 SimSpriteId gid = SIM_SPR_DANNY_0;
-                float bob = 0;
-                if (gs->golfer.state == GOLFER_STATE_WALKING) { gid = SIM_SPR_DANNY_3; bob = ((gs->golfer.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
-                else if (gs->golfer.state == GOLFER_STATE_JUMPING) gid = SIM_SPR_DANNY_2;
-                else if (gs->golfer.state == GOLFER_STATE_SWINGING) gid = (((rc->tick_count / 5) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
-                draw_sprite_dir(rc, gid, (int)golf_angle_to_dir4(gs->golfer.facing_angle), it->fx, it->fy + bob, z, true);
+                float bob = 0.0f, stride_deg = 0.0f, spulse = 1.0f;
+                if (gs->golfer.state == GOLFER_STATE_WALKING) {
+                    float ph = (float)rc->tick_count * 0.36f;
+                    gid = (((int)(ph / 1.57f)) & 1) ? SIM_SPR_DANNY_3 : SIM_SPR_DANNY_0;
+                    bob = -fabsf(sinf(ph)) * 3.6f * z;
+                    stride_deg = sinf(ph) * 2.6f;
+                    spulse = 1.0f - fabsf(sinf(ph)) * 0.15f;
+                } else if (gs->golfer.state == GOLFER_STATE_JUMPING) {
+                    gid = SIM_SPR_DANNY_2;
+                    bob = -fabsf(sinf((float)rc->tick_count * 0.45f)) * 7.0f * z;
+                } else if (gs->golfer.state == GOLFER_STATE_SWINGING) {
+                    gid = (((rc->tick_count / 4) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
+                }
+                draw_sprite_dir_ex(rc, gid, (int)golf_angle_to_dir4(gs->golfer.facing_angle), it->fx, it->fy + bob, z, true, stride_deg, spulse);
                 ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 6 * z), "Danny", 148, 255, 168, 255, true);
                 draw_mood_badge_hd(rc->renderer, it->fx, it->fy - 102 * z + bob, gs->golfer_mood);
                 if (gs->golfer_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 116 * z + bob, gs->golfer_speech, 255, 255, 255);
@@ -1103,20 +1435,24 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_RIVAL: {
                 const RivalGolfer *rv = &gs->rivals[it->data];
                 SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + (it->data & 15));
-                float bob = (rv->state == RIVAL_STATE_WALKING && ((rv->walk_frame / 2) & 1)) ? -3.0f * z : 0;
-                draw_sprite_dir(rc, rid, (int)golf_angle_to_dir4(rv->facing_angle), it->fx, it->fy + bob, z, true);
+                float ph = (float)rc->tick_count * 0.32f + (float)it->data * 1.1f;
+                float bob = (rv->state == RIVAL_STATE_WALKING) ? (-fabsf(sinf(ph)) * 3.2f * z) : 0.0f;
+                float tilt = (rv->state == RIVAL_STATE_WALKING) ? (sinf(ph) * 2.3f) : 0.0f;
+                draw_sprite_dir_ex(rc, rid, (int)golf_angle_to_dir4(rv->facing_angle), it->fx, it->fy + bob, z, true, tilt, 1.0f);
                 if (rv->speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 112 * z + bob, rv->speech_text, 255, 240, 175);
                 break;
             }
             case GD_BALL: {
                 float ball_sy = it->fy - (float)FROM_FIXED(gs->ball.z - gs->ball.ground_z) * z;
                 if (gs->ball.state == BALL_IN_FLIGHT && gs->ball_trail_len > 1) {
-                    SDL_SetRenderDrawColor(rc->renderer, 255, 248, 198, 200);
                     for (int t = 1; t < gs->ball_trail_len; ++t) {
                         float x0, y0, x1, y1;
                         gpu_world_to_screen_fixed(rc, gs->ball_trail_x[t - 1], gs->ball_trail_y[t - 1], gs->ball_trail_z[t - 1], &x0, &y0);
                         gpu_world_to_screen_fixed(rc, gs->ball_trail_x[t], gs->ball_trail_y[t], gs->ball_trail_z[t], &x1, &y1);
+                        Uint8 ta = (Uint8)(60 + (t * 175) / gs->ball_trail_len);
+                        SDL_SetRenderDrawColor(rc->renderer, 255, 248, 198, ta);
                         SDL_RenderDrawLine(rc->renderer, (int)x0, (int)y0, (int)x1, (int)y1);
+                        SDL_RenderDrawLine(rc->renderer, (int)x0, (int)y0 - 1, (int)x1, (int)y1 - 1);
                     }
                 }
                 int br = (int)lroundf(4.0f * z); if (br < 3) br = 3;
@@ -1124,21 +1460,25 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 fill_rect(rc->renderer, (int)it->fx - br, (int)ball_sy - br, br * 2, br * 2, 252, 252, 255, 255);
                 break;
             }
-            case GD_BEV:
-                draw_sprite_dir(rc, SIM_SPR_BEV_CART, (int)golf_angle_to_dir4(gs->bev_cart.facing_angle), it->fx, it->fy, z, true);
+            case GD_BEV: {
+                float cbob = sinf((float)rc->tick_count * 0.42f) * 1.2f * z;
+                draw_sprite_dir(rc, SIM_SPR_BEV_CART, (int)golf_angle_to_dir4(gs->bev_cart.facing_angle), it->fx, it->fy + cbob, z, true);
                 if (gs->bev_cart.speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 106 * z, "Cold Drinks!", 255, 215, 225);
                 break;
+            }
             case GD_CARL: {
                 int cdir = (int)golf_angle_to_dir4(gs->carl.facing_angle);
+                float cph = (float)rc->tick_count * 0.28f;
+                float cbob = -fabsf(sinf(cph)) * 2.2f * z;
                 if (gs->theme == THEME_VALKENVANIA) {
-                    draw_sprite_dir(rc, SIM_SPR_ASH, cdir, it->fx, it->fy, z, true);
+                    draw_sprite_dir_ex(rc, SIM_SPR_ASH, cdir, it->fx, it->fy + cbob, z, true, sinf(cph) * 1.8f, 1.0f);
                 } else if (gs->theme == THEME_LA_PLAYA) {
                     draw_sprite_dir(rc, SIM_SPR_RANGER, cdir, it->fx, it->fy, z, true);
                 } else {
                     SimSpriteId cid = (gs->carl.state == CARL_STATE_CELEBRATING) ? SIM_SPR_CARL_3 :
                                       (gs->carl.state == CARL_STATE_HOSE_SPRAY) ? SIM_SPR_CARL_2 :
                                       (gs->carl.state == CARL_STATE_DYNAMITE_PLANT || gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) ? SIM_SPR_CARL_1 : SIM_SPR_CARL_0;
-                    draw_sprite_dir(rc, cid, cdir, it->fx, it->fy, z, true);
+                    draw_sprite_dir_ex(rc, cid, cdir, it->fx, it->fy + cbob, z, true, sinf(cph) * 1.8f, 1.0f);
                 }
                 if (gs->carl_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 110 * z, gs->carl_speech, 255, 240, 145);
                 break;
@@ -1146,13 +1486,14 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_SHACK_KID: {
                 const ShackKidEntity *kid = &gs->shack_kids[it->data];
                 SimSpriteId kid_id = (SimSpriteId)(SIM_SPR_SHACK_KID_0 + (it->data & 3));
-                float jx = 0;
+                float jx = 0, ktilt = 0.0f;
                 if (kid->state == SHACK_KID_FIGHTING) {
                     int jab = (kid->anim_frame / 4) & 1;
                     kid_id = jab ? SIM_SPR_SHACK_KID_1 : SIM_SPR_SHACK_KID_3;
-                    jx = jab ? -4.0f * z : 4.0f * z;
+                    jx = jab ? -4.5f * z : 4.5f * z;
+                    ktilt = jab ? -5.0f : 5.0f;
                 }
-                draw_sprite_dir(rc, kid_id, (int)golf_angle_to_dir4(kid->facing_angle), it->fx + jx, it->fy, z, true);
+                draw_sprite_dir_ex(rc, kid_id, (int)golf_angle_to_dir4(kid->facing_angle), it->fx + jx, it->fy, z, true, ktilt, 1.0f);
                 if (kid->state == SHACK_KID_FIGHTING && ((kid->anim_frame / 6) % 2 == 0)) {
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy - 98 * z), "*POW!*", 255, 232, 72, 255, true);
                 }
@@ -1160,20 +1501,32 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_BURNING_MAN: {
                 if (s_glow_tex) {
+                    float flk = 0.80f + 0.20f * sinf((float)rc->tick_count * 0.29f);
                     SDL_SetTextureColorMod(s_glow_tex, 255, 138, 42);
-                    SDL_SetTextureAlphaMod(s_glow_tex, 72);
-                    int gs_sz = (int)(260.0f * z);
+                    SDL_SetTextureAlphaMod(s_glow_tex, (Uint8)(84.0f * flk));
+                    int gs_sz = (int)((260.0f + sinf(anim_t * 2.5f) * 18.0f) * z);
                     SDL_Rect gd = { (int)it->fx - gs_sz / 2, (int)(it->fy - 110 * z) - gs_sz / 2, gs_sz, gs_sz };
                     SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &gd);
                 }
                 draw_sprite_dir(rc, SIM_SPR_BURNING_MAN, 0, it->fx, it->fy, z, true);
+                /* Rising glowing bonfire embers! */
+                for (int em = 0; em < 6; ++em) {
+                    float eu = fmodf(anim_t * 0.55f + (float)em * 0.17f, 1.0f);
+                    float ex = it->fx + sinf(anim_t * 1.8f + (float)em * 2.1f) * 26.0f * z;
+                    float ey = it->fy - (95.0f + eu * 120.0f) * z;
+                    Uint8 ea = (Uint8)((1.0f - eu) * 235.0f);
+                    fill_rect(rc->renderer, (int)ex, (int)ey, (int)fmaxf(2.0f, 3.0f * z), (int)fmaxf(2.0f, 3.0f * z), 255, 198, 72, ea);
+                }
                 ui_font_draw_centered(rc->renderer, UI_FONT_MD, (int)it->fx, (int)(it->fy + 12 * z), "THE MAN BURNS!", 255, 224, 96, 255, true);
                 break;
             }
             case GD_FESTIVAL_GOER: {
                 const FestivalGoerEntity *fg = &gs->festival_goers[it->data];
-                float bounce = fg->dancing ? (((fg->anim_frame / 4) & 1) ? -5.0f * z : 0) : 0;
-                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 15)), (int)golf_angle_to_dir4(fg->facing_angle), it->fx, it->fy + bounce, z, true);
+                float dph = (float)rc->tick_count * 0.35f + (float)it->data * 1.3f;
+                float bounce = fg->dancing ? (-fabsf(sinf(dph)) * 5.5f * z) : 0.0f;
+                float dtilt = fg->dancing ? (sinf(dph) * 4.2f) : 0.0f;
+                draw_sprite_dir_ex(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 15)),
+                                   (int)golf_angle_to_dir4(fg->facing_angle), it->fx, it->fy + bounce, z, true, dtilt, 1.0f);
                 break;
             }
             case GD_RANGER:
@@ -1183,8 +1536,13 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
 #if !defined(GBA_BUILD)
             case GD_SIM_GUEST: {
                 const SimGuest *g = &gs->guests[it->data];
-                float bob = ((g->anim_frame / 6) & 1) ? -2.0f * z : 0.0f;
-                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)), (int)golf_angle_to_dir4(g->facing_angle), it->fx, it->fy + bob, z, true);
+                float gph = (float)rc->tick_count * 0.29f + (float)it->data * 0.9f;
+                bool moving = (g->state == GUEST_WALK_TO_TEE || g->state == GUEST_PLAYING_HOLE || g->state == GUEST_LEAVING);
+                float bob = moving ? (-fabsf(sinf(gph)) * 2.8f * z) : 0.0f;
+                float gtilt = moving ? (sinf(gph) * 2.1f) : 0.0f;
+                draw_sprite_dir_ex(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)),
+                                   (int)golf_angle_to_dir4(g->facing_angle), it->fx, it->fy + bob, z, true, gtilt,
+                                   moving ? (1.0f - fabsf(sinf(gph)) * 0.12f) : 1.0f);
                 if (z >= 0.52f) {
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 5 * z),
                                           g->name, g->is_vip ? 255 : 210, g->is_vip ? 218 : 234, g->is_vip ? 92 : 252, 230, true);
@@ -1196,9 +1554,11 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_SIM_STAFF: {
                 const SimStaff *sf = &gs->staff[it->data];
-                float bob = ((sf->anim_frame / 5) & 1) ? -2.0f * z : 0.0f;
+                float sph = (float)rc->tick_count * 0.27f + (float)it->data * 1.4f;
+                float bob = -fabsf(sinf(sph)) * 2.3f * z;
+                float stilt = (sf->type == STAFF_MARSHAL) ? 0.0f : (sinf(sph) * 1.9f);
                 SimSpriteId sid = (SimSpriteId)((sf->type == STAFF_MARSHAL ? SIM_SPR_STAFF_MARSHAL_0 : SIM_SPR_STAFF_GK_0) + (sf->sprite_variant & 7u));
-                draw_sprite_dir(rc, sid, (int)golf_angle_to_dir4(sf->facing_angle), it->fx, it->fy + bob, z, true);
+                draw_sprite_dir_ex(rc, sid, (int)golf_angle_to_dir4(sf->facing_angle), it->fx, it->fy + bob, z, true, stilt, 1.0f);
                 if (sf->speech_timer > 0 && sf->speech_text[0]) {
                     draw_speech_bubble_hd(rc, it->fx, it->fy - 100 * z + bob, sf->speech_text, 172, 255, 196);
                 }
@@ -1207,12 +1567,51 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             case GD_SIM_CART: {
                 const SimCartEntity *ct = &gs->sim_carts[it->data];
                 SimSpriteId sid = (SimSpriteId)(SIM_SPR_GOLF_CART_0 + (ct->variant & 31u));
-                draw_sprite_dir(rc, sid, (int)golf_angle_to_dir4(ct->facing_angle), it->fx, it->fy, z, true);
+                float cbob = sinf((float)rc->tick_count * 0.45f + (float)it->data) * 1.1f * z;
+                int cdir = (int)golf_angle_to_dir4(ct->facing_angle);
+                /* Subtle turf/dust puff behind rolling cart wheels */
+                if (s_glow_tex) {
+                    float trail_dx = (cdir == 0 || cdir == 3) ? (-18.0f * z) : (18.0f * z);
+                    SDL_SetTextureColorMod(s_glow_tex, gs->theme == THEME_LA_PLAYA ? 225 : 210,
+                                                       gs->theme == THEME_LA_PLAYA ? 198 : 225,
+                                                       gs->theme == THEME_LA_PLAYA ? 148 : 195);
+                    SDL_SetTextureAlphaMod(s_glow_tex, 38);
+                    int psz = (int)((18.0f + ((rc->tick_count + it->data * 5) % 9)) * z);
+                    SDL_Rect pd = { (int)(it->fx + trail_dx) - psz / 2, (int)(it->fy - 4.0f * z) - psz / 3, psz, (psz * 2) / 3 };
+                    SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &pd);
+                }
+                draw_sprite_dir(rc, sid, cdir, it->fx, it->fy + cbob, z, true);
                 break;
             }
 #endif
             default: break;
         }
+    }
+
+    /* 4b. Soft Drifting Overhead Cumulus Cloud Shadows (or Valkenvania Moonlit Fog Banks) */
+    if (s_shadow_tex && s_glow_tex) {
+        SDL_Texture *ctex = (gs->theme == THEME_VALKENVANIA) ? s_glow_tex : s_shadow_tex;
+        if (gs->theme == THEME_VALKENVANIA) SDL_SetTextureColorMod(ctex, 128, 156, 196);
+        int span_w = rc->width + 900;
+        int span_h = rc->height + 600;
+        for (int cl = 0; cl < 4; ++cl) {
+            float spd_x = (0.38f + (float)cl * 0.09f) * z;
+            float spd_y = (0.16f + (float)cl * 0.04f) * z;
+            int cw_px = (int)((540.0f + (float)(cl * 130)) * z);
+            int ch_px = (int)((250.0f + (float)(cl * 65)) * z);
+            int raw_x = (int)(rc->camera_x * 0.85f + (float)rc->tick_count * spd_x + (float)(cl * 473));
+            int raw_y = (int)(rc->camera_y * 0.85f + (float)rc->tick_count * spd_y + (float)(cl * 317));
+            int cx_s = ((raw_x % span_w) + span_w) % span_w - 450;
+            int cy_s = ((raw_y % span_h) + span_h) % span_h - 300;
+            Uint8 calpha = (gs->theme == THEME_LA_PLAYA) ? 18 : ((gs->theme == THEME_VALKENVANIA) ? 24 : 26);
+            SDL_SetTextureAlphaMod(ctex, calpha);
+            SDL_Rect cdst = { cx_s, cy_s, cw_px, ch_px };
+            SDL_RenderCopy(rc->renderer, ctex, NULL, &cdst);
+        }
+        SDL_SetTextureColorMod(s_glow_tex, 255, 255, 255);
+        SDL_SetTextureAlphaMod(s_glow_tex, 255);
+        SDL_SetTextureColorMod(s_shadow_tex, 255, 255, 255);
+        SDL_SetTextureAlphaMod(s_shadow_tex, 128);
     }
 
 #if !defined(GBA_BUILD)

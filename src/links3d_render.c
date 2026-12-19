@@ -1,4 +1,5 @@
 #include "links3d_render.h"
+#include "gl_ultra.h"
 #include "sim_sprites.h"
 #include "ui_font.h"
 #include <stdio.h>
@@ -135,6 +136,10 @@ static bool  s_was_putt_stroke = false;
 /* COLOR, NOISE & UV MATH                                                    */
 /* ========================================================================= */
 static inline int clamp_i(int v, int lo, int hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline float clamp_f(float v, float lo, float hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
@@ -508,6 +513,7 @@ bool links3d_init(SDL_Renderer *renderer) {
 }
 
 void links3d_shutdown(void) {
+    gl_ultra_shutdown();
     if (s_pbr_atlas_tex) {
         SDL_DestroyTexture(s_pbr_atlas_tex);
         s_pbr_atlas_tex = NULL;
@@ -1597,6 +1603,12 @@ static int collect_course_billboards_3d(const GpuRenderContext *rc, const GolfSt
 
             uint8_t raw_var = gs->grid[gx][gy].variant;
             SimSpriteId sid = gpu_feature_to_sprite((FeatureType)feat, raw_var, gs->theme);
+            if (feat == FEAT_WINDMILL) {
+                float wf = (float)gs->wind.speed / (float)FIXED_ONE;
+                if (wf < 2.0f) wf = 4.5f;
+                int wm_step = (int)((rc->tick_count * (3 + (int)(wf * 0.4f))) / 14) & (SIM_SPR_WINDMILL_FRAMES - 1);
+                sid = (SimSpriteId)(SIM_SPR_WINDMILL_0 + wm_step);
+            }
             uint8_t tile_world_ang = (uint8_t)((int)golf_tile_get_dir4(raw_var) * 64);
 
             Billboard3D *b = &s_bbs[bb_cnt++];
@@ -2098,54 +2110,76 @@ static void draw_btn_3d(SDL_Renderer *r, int x, int y, int w, int h, const char 
                  active ? 255 : 230, active ? 252 : 238, active ? 236 : 248, 255, true);
 }
 
+static bool s_pip_pin_cam_on = true;
+
+void links3d_toggle_pin_cam(void) {
+    s_pip_pin_cam_on = !s_pip_pin_cam_on;
+}
+
 static SimSpriteId pick_links_golfer_frame(const GolfState *gs) {
+    /*
+     * 44-Frame Silky 60fps 3D Golfer Library (DSPK v5):
+     *   0..23  (24 frames): Driver / Fairway-Wood Full Tour Swing (top=10, impact=16, finish=23)
+     *   24..35 (12 frames): Forged Iron / Wedge Crisp 3/4 Swing   (top=29, impact=32, finish=35)
+     *   36..41 ( 6 frames): Silky Pendulum Putting Stroke         (back=38, impact=39, follow=41)
+     *   42                : Birdie Fist-Pump Celebration
+     *   43                : Composed Fairway Shot-Watch
+     */
     bool is_putt = (gs->current_club == CLUB_PT);
     bool is_iron = (gs->current_club >= CLUB_4I && gs->current_club <= CLUB_LW);
 
     if (gs->hole_completed) {
-        return (gs->strokes <= gs->par) ? SIM_SPR_LINKS_GOLFER_14 : SIM_SPR_LINKS_GOLFER_15;
+        return (gs->strokes <= gs->par) ? SIM_SPR_LINKS_GOLFER_42 : SIM_SPR_LINKS_GOLFER_43;
     }
     if (gs->ball.state == BALL_IN_FLIGHT || gs->ball.state == BALL_BOUNCING || gs->ball.state == BALL_ROLLING) {
-        if (s_was_putt_stroke || is_putt) return SIM_SPR_LINKS_GOLFER_13;
-        if (gs->post_impact_ticks <= 2) return SIM_SPR_LINKS_GOLFER_5;
-        if (gs->post_impact_ticks <= 7) return SIM_SPR_LINKS_GOLFER_6;
-        return is_iron ? SIM_SPR_LINKS_GOLFER_10 : SIM_SPR_LINKS_GOLFER_7;
+        if (s_was_putt_stroke || is_putt) {
+            int pf = 39 + clamp_i(gs->post_impact_ticks / 2, 0, 2);
+            return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + pf);
+        }
+        if (is_iron) {
+            int idx = 32 + clamp_i(gs->post_impact_ticks / 3, 0, 3);
+            return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + idx);
+        }
+        int idx = 16 + clamp_i(gs->post_impact_ticks / 2, 0, 7);
+        return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + idx);
     }
     if (gs->has_pending_shot && gs->swing_windup_total > 0) {
         int elapsed = gs->swing_windup_total - gs->swing_windup_ticks;
-        float u = (float)elapsed / (float)gs->swing_windup_total;
+        float u = clamp_f((float)elapsed / (float)gs->swing_windup_total, 0.0f, 1.0f);
         if (is_putt) {
-            if (gs->swing_windup_total <= 8) return (u < 0.65f) ? SIM_SPR_LINKS_GOLFER_12 : SIM_SPR_LINKS_GOLFER_11;
-            if (u < 0.25f) return SIM_SPR_LINKS_GOLFER_11;
-            if (u < 0.72f) return SIM_SPR_LINKS_GOLFER_12;
-            return SIM_SPR_LINKS_GOLFER_11;
+            /* Address(36) -> Smooth Backstroke(37..38) -> Square Impact(39) */
+            int idx = (gs->swing_windup_total <= 8)
+                      ? (38 + (int)(u * 1.9f))
+                      : (36 + clamp_i((int)roundf(u * 3.0f), 0, 3));
+            return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + clamp_i(idx, 36, 39));
         }
-        if (gs->swing_windup_total <= 10) {
-            if (u < 0.45f) return is_iron ? SIM_SPR_LINKS_GOLFER_9 : SIM_SPR_LINKS_GOLFER_3;
-            if (u < 0.82f) return SIM_SPR_LINKS_GOLFER_4;
-            return SIM_SPR_LINKS_GOLFER_5;
+        if (is_iron) {
+            int start_f = (gs->swing_windup_total <= 10) ? 29 : 24;
+            int idx = start_f + (int)roundf(u * (float)(32 - start_f));
+            return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + clamp_i(idx, 24, 32));
         }
-        if (u < 0.16f) return SIM_SPR_LINKS_GOLFER_1;
-        if (u < 0.34f) return SIM_SPR_LINKS_GOLFER_2;
-        if (u < 0.64f) return is_iron ? SIM_SPR_LINKS_GOLFER_9 : SIM_SPR_LINKS_GOLFER_3;
-        if (u < 0.86f) return SIM_SPR_LINKS_GOLFER_4;
-        return SIM_SPR_LINKS_GOLFER_5;
+        int start_f = (gs->swing_windup_total <= 10) ? 10 : 0;
+        int idx = start_f + (int)roundf(u * (float)(16 - start_f));
+        return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + clamp_i(idx, 0, 16));
     }
     if (gs->swing.state == SWING_STATE_POWER) {
-        float p = (float)gs->swing.cursor_pos / (float)FIXED_ONE;
-        if (is_putt) return (p > 0.25f) ? SIM_SPR_LINKS_GOLFER_12 : SIM_SPR_LINKS_GOLFER_11;
-        if (p < 0.22f) return SIM_SPR_LINKS_GOLFER_1;
-        if (p < 0.56f) return SIM_SPR_LINKS_GOLFER_2;
-        return is_iron ? SIM_SPR_LINKS_GOLFER_9 : SIM_SPR_LINKS_GOLFER_3;
+        float p = clamp_f((float)gs->swing.cursor_pos / (float)FIXED_ONE, 0.0f, 1.0f);
+        if (is_putt) return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + 36 + clamp_i((int)roundf(p * 2.0f), 0, 2));
+        if (is_iron) return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + 24 + clamp_i((int)roundf(p * 5.0f), 0, 5));
+        return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + clamp_i((int)roundf(p * 10.0f), 0, 10));
     }
     if (gs->swing.state == SWING_STATE_ACCURACY) {
-        float p = (float)gs->swing.cursor_pos / (float)FIXED_ONE;
-        if (is_putt) return SIM_SPR_LINKS_GOLFER_12;
-        if (p > 0.48f) return is_iron ? SIM_SPR_LINKS_GOLFER_9 : SIM_SPR_LINKS_GOLFER_3;
-        return SIM_SPR_LINKS_GOLFER_4;
+        float p = clamp_f((float)gs->swing.cursor_pos / (float)FIXED_ONE, 0.0f, 1.0f);
+        if (is_putt) return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + ((p > 0.35f) ? 38 : 39));
+        if (is_iron) {
+            int idx = 29 + clamp_i((int)roundf((1.0f - p) * 3.0f), 0, 3);
+            return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + idx);
+        }
+        int idx = 10 + clamp_i((int)roundf((1.0f - p) * 6.0f), 0, 6);
+        return (SimSpriteId)(SIM_SPR_LINKS_GOLFER_0 + idx);
     }
-    if (is_putt) return SIM_SPR_LINKS_GOLFER_11;
-    if (is_iron) return SIM_SPR_LINKS_GOLFER_8;
+    if (is_putt) return SIM_SPR_LINKS_GOLFER_36;
+    if (is_iron) return SIM_SPR_LINKS_GOLFER_24;
     return SIM_SPR_LINKS_GOLFER_0;
 }
 
@@ -2246,25 +2280,42 @@ void links3d_render_frame(GpuRenderContext *rc, const GolfState *gs) {
     Uint8 fog_b = (Uint8)(fog_col         & 0xFFu);
 
     SDL_Texture *shad_tex = gpu_get_shadow_texture();
-    int bb_cnt = collect_course_billboards_3d(rc, gs, is_putting);
 
-    if (use_hw && s_pfn_geom_raw && s_pbr_atlas_tex) {
-        /* Full Native-Resolution Hardware-Accelerated 3D Ultra Pipeline! */
-        render_hw_sky_and_horizon_3d(rc, gs);
-        if (s_pfn_geom_raw) {
-            render_hw_terrain_and_billboards_3d(rc, gs, bb_cnt, is_putting, fog_r, fog_g, fog_b, shad_tex);
+    /* Attempt C++14 OpenGL 3.3 / OpenGL ES 2.0 Hardware Z-Buffered GLSL Shader Pipeline First! */
+    GlUltraCamera gl_cam;
+    gl_cam.cam_x       = s_cam.cam_x;
+    gl_cam.cam_y       = s_cam.cam_y;
+    gl_cam.cam_z       = s_cam.cam_z;
+    gl_cam.fwd_x       = s_cam.fwd_x;
+    gl_cam.fwd_y       = s_cam.fwd_y;
+    gl_cam.rgt_x       = s_cam.rgt_x;
+    gl_cam.rgt_y       = s_cam.rgt_y;
+    gl_cam.fov_tan     = s_cam.fov_tan;
+    gl_cam.focal_px    = s_cam.focal_px;
+    gl_cam.pitch_y_off = s_cam.pitch_y_off;
+
+    bool used_gl_shaders = gl_ultra_render_3d_view(rc, gs, &gl_cam, s_shadow_map, NULL, false);
+
+    if (!used_gl_shaders) {
+        int bb_cnt = collect_course_billboards_3d(rc, gs, is_putting);
+        if (use_hw && s_pfn_geom_raw && s_pbr_atlas_tex) {
+            /* Full Native-Resolution Hardware-Accelerated 3D Triangle Pipeline! */
+            render_hw_sky_and_horizon_3d(rc, gs);
+            if (s_pfn_geom_raw) {
+                render_hw_terrain_and_billboards_3d(rc, gs, bb_cnt, is_putting, fog_r, fog_g, fog_b, shad_tex);
+            }
         }
-    }
-    if (!use_hw || !s_pfn_geom_raw || !s_pbr_atlas_tex) {
-        /* Legacy 540p Software Fallback for non-GPU systems (runs 60+ FPS even without 3D drivers!) */
-        if (!s_sw_px && !links3d_init(r)) return;
-        if (!s_sw_tex) {
-            s_sw_tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888,
-                                         SDL_TEXTUREACCESS_STREAMING, L3D_SW_W, L3D_SW_H);
-        }
-        render_sw_fallback_terrain(rc, gs);
-        for (int i = 0; i < bb_cnt; ++i) {
-            draw_single_billboard_3d(rc, gs, &s_bbs[i], is_putting, fog_r, fog_g, fog_b, shad_tex);
+        if (!use_hw || !s_pfn_geom_raw || !s_pbr_atlas_tex) {
+            /* Legacy 540p Software Fallback for non-GPU systems (runs 60+ FPS even without 3D drivers!) */
+            if (!s_sw_px && !links3d_init(r)) return;
+            if (!s_sw_tex) {
+                s_sw_tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888,
+                                             SDL_TEXTUREACCESS_STREAMING, L3D_SW_W, L3D_SW_H);
+            }
+            render_sw_fallback_terrain(rc, gs);
+            for (int i = 0; i < bb_cnt; ++i) {
+                draw_single_billboard_3d(rc, gs, &s_bbs[i], is_putting, fog_r, fog_g, fog_b, shad_tex);
+            }
         }
     }
 
@@ -2534,11 +2585,21 @@ void links3d_render_frame(GpuRenderContext *rc, const GolfState *gs) {
             fill_r(r, (int)bsx - 1, (int)bsy + br_px - 1, 3, br_px + 4, 232, 194, 128, 255);
         }
         int bcx = (int)bsx, bcy = (int)bsy;
+        float spin_phase = (gs->ball.state == BALL_IDLE) ? 0.0f : ((float)rc->tick_count * 0.65f);
         for (int dy = -br_px; dy <= br_px; ++dy) {
             float yf = (float)dy / (float)br_px;
             int hw = (int)(sqrtf(fmaxf(0.0f, 1.0f - yf * yf)) * (float)br_px + 0.45f);
-            int shade = clamp_i(238 - (int)((yf + 0.35f) * 34.0f), 176, 252);
+            int shade = clamp_i(240 - (int)((yf + 0.35f) * 36.0f), 174, 253);
             fill_r(r, bcx - hw, bcy + dy, hw * 2 + 1, 1, (Uint8)(shade - 4), (Uint8)(shade - 2), (Uint8)shade, 255);
+            /* Subtle rotating golf-ball dimple relief on medium/close views */
+            if (br_px >= 5 && (abs(dy) & 1) == 0) {
+                for (int dx = -hw + 2; dx <= hw - 2; dx += 3) {
+                    int dimp = ((int)(dx + dy * 2 + (int)(spin_phase * 3.0f))) & 3;
+                    if (dimp == 0) {
+                        fill_r(r, bcx + dx, bcy + dy, 1, 1, (Uint8)(shade - 24), (Uint8)(shade - 20), (Uint8)(shade - 14), 195);
+                    }
+                }
+            }
         }
         int hl = (br_px >= 7) ? 3 : 2;
         fill_r(r, bcx - br_px / 3 - 1, bcy - br_px / 3 - 1, hl, hl, 255, 255, 255, 255);
@@ -2706,6 +2767,142 @@ void links3d_render_frame(GpuRenderContext *rc, const GolfState *gs) {
                  is_putting ? "Click green to place aim" : "Click 3D fairway to aim",
                  176, 198, 222, 255, true);
 
+    /* ========================================================================= */
+    /* MICROSOFT LINKS 2003 LIVE PICTURE-IN-PICTURE (PiP) PIN / LANDING CAMERA   */
+    /* ========================================================================= */
+    if (!is_putting && !gs->hole_completed && W >= 800 && gs->has_pin) {
+        int pip_x = W - 262;
+        int pip_y = 102;
+        int pip_w = 248;
+        int pip_h = 152;
+        if (!s_pip_pin_cam_on) {
+            draw_btn_3d(r, pip_x, pip_y, pip_w, 28, "SHOW LIVE PIN CAM [P]", false, 42, 114, 158);
+        } else {
+            /* Outer Broadcast Bevel & Header Strip */
+            fill_r(r, pip_x - 3, pip_y - 3, pip_w + 6, pip_h + 28, 10, 16, 26, 238);
+            border_r(r, pip_x - 3, pip_y - 3, pip_w + 6, pip_h + 28, 238, 202, 92, 235);
+            fill_r(r, pip_x - 2, pip_y - 2, pip_w + 4, 22, 20, 34, 52, 245);
+
+            float pin_wx = (float)((gs->hole_count > 1) ? gs->holes[gs->current_hole].pin_gx : gs->pin_gx) + 0.5f;
+            float pin_wy = (float)((gs->hole_count > 1) ? gs->holes[gs->current_hole].pin_gy : gs->pin_gy) + 0.5f;
+            float pin_gz = sample_height_3d(gs, pin_wx, pin_wy);
+
+            /* Position green-side broadcast camera behind/beside the flagstick looking toward incoming shot! */
+            float sdx = bx - pin_wx, sdy = by - pin_wy;
+            float slen = sqrtf(sdx * sdx + sdy * sdy);
+            float dir_x = (slen > 0.2f) ? (sdx / slen) : -s_cam.fwd_x;
+            float dir_y = (slen > 0.2f) ? (sdy / slen) : -s_cam.fwd_y;
+            float side_x = -dir_y, side_y = dir_x;
+
+            GlUltraCamera pcam;
+            pcam.cam_x = pin_wx - dir_x * 4.4f + side_x * 2.3f;
+            pcam.cam_y = pin_wy - dir_y * 4.4f + side_y * 2.3f;
+            float look_tx = pin_wx + dir_x * 1.1f;
+            float look_ty = pin_wy + dir_y * 1.1f;
+            float ldx = look_tx - pcam.cam_x, ldy = look_ty - pcam.cam_y;
+            float llen = sqrtf(ldx * ldx + ldy * ldy) + 1e-4f;
+            pcam.fwd_x = ldx / llen;
+            pcam.fwd_y = ldy / llen;
+            pcam.rgt_x = -pcam.fwd_y;
+            pcam.rgt_y =  pcam.fwd_x;
+            pcam.cam_z = fmaxf(pin_gz, sample_height_3d(gs, pcam.cam_x, pcam.cam_y)) + 48.0f;
+            pcam.fov_tan = 0.56f;
+            pcam.focal_px = ((float)pip_w * 0.5f) / pcam.fov_tan;
+            pcam.pitch_y_off = (float)pip_h * 0.34f;
+
+            SDL_Rect pip_vp = { pip_x, pip_y + 21, pip_w, pip_h };
+            if (!gl_ultra_render_3d_view(rc, gs, &pcam, s_shadow_map, &pip_vp, true)) {
+                /* Clean Non-GL Clipped Broadcast Green/Pin Camera Fallback (Direct3D / Software) */
+                SDL_RenderSetClipRect(r, &pip_vp);
+                int hor_py = pip_vp.y + (int)pcam.pitch_y_off;
+                fill_r(r, pip_vp.x, pip_vp.y, pip_vp.w, hor_py - pip_vp.y,
+                       (gs->theme == THEME_VALKENVANIA) ? 26 : 68,
+                       (gs->theme == THEME_VALKENVANIA) ? 38 : 138,
+                       (gs->theme == THEME_VALKENVANIA) ? 72 : 206, 255);
+                fill_r(r, pip_vp.x, hor_py, pip_vp.w, pip_vp.y + pip_vp.h - hor_py,
+                       (gs->theme == THEME_VALKENVANIA) ? 38 : ((gs->theme == THEME_LA_PLAYA) ? 148 : 54),
+                       (gs->theme == THEME_VALKENVANIA) ? 72 : ((gs->theme == THEME_LA_PLAYA) ? 136 : 132),
+                       (gs->theme == THEME_VALKENVANIA) ? 52 : ((gs->theme == THEME_LA_PLAYA) ? 94  : 46), 255);
+                /* Sample green/apron/bunker tiles in front of PiP camera */
+                for (int gz_i = 16; gz_i >= 1; --gz_i) {
+                    float d0 = 1.1f + (float)gz_i * 0.65f;
+                    for (int gx_i = -8; gx_i <= 8; ++gx_i) {
+                        float rx0 = (float)gx_i * 0.55f;
+                        float twx = pcam.cam_x + pcam.fwd_x * d0 + pcam.rgt_x * rx0;
+                        float twy = pcam.cam_y + pcam.fwd_y * d0 + pcam.rgt_y * rx0;
+                        int igx = (int)floorf(twx), igy = (int)floorf(twy);
+                        if (igx < 0 || igx >= gw || igy < 0 || igy >= gh) continue;
+                        uint8_t psf = gs->grid[igx][igy].surface;
+                        float tgz = sample_height_3d(gs, twx, twy);
+                        int psx = pip_vp.x + pip_w / 2 + (int)((rx0 / d0) * pcam.focal_px);
+                        int psy = pip_vp.y + (int)(pcam.pitch_y_off - (((tgz - pcam.cam_z) / 30.0f) / d0) * pcam.focal_px);
+                        int pw_cell = clamp_i((int)((0.62f / d0) * pcam.focal_px) + 2, 3, 44);
+                        int ph_cell = clamp_i(pw_cell / 2 + 2, 2, 24);
+                        Uint8 cr = 58, cg = 148, cb = 50;
+                        if (psf == SURF_GREEN)      { int st = ((igx + igy) & 1) ? 10 : -8; cr = (Uint8)(92 + st); cg = (Uint8)(202 + st); cb = 74; }
+                        else if (psf == SURF_SAND)  { cr = 234; cg = 212; cb = 160; }
+                        else if (psf == SURF_WATER) { cr = 38;  cg = 114; cb = 174; }
+                        else if (psf == SURF_FAIRWAY) { cr = 74; cg = 172; cb = 58; }
+                        fill_r(r, psx - pw_cell / 2, psy - ph_cell / 2, pw_cell, ph_cell, cr, cg, cb, 255);
+                    }
+                }
+                /* Draw Active Flagstick inside PiP fallback */
+                float p_dx = pin_wx - pcam.cam_x, p_dy = pin_wy - pcam.cam_y;
+                float p_rz = p_dx * pcam.fwd_x + p_dy * pcam.fwd_y;
+                float p_rx = p_dx * pcam.rgt_x + p_dy * pcam.rgt_y;
+                if (p_rz > 0.4f) {
+                    int fsx = pip_vp.x + pip_w / 2 + (int)((p_rx / p_rz) * pcam.focal_px);
+                    int fsy = pip_vp.y + (int)(pcam.pitch_y_off - (((pin_gz - pcam.cam_z) / 30.0f) / p_rz) * pcam.focal_px);
+                    int fph = clamp_i((int)((0.85f / p_rz) * pcam.focal_px), 24, 72);
+                    fill_r(r, fsx - 4, fsy - 2, 9, 4, 24, 30, 24, 240);
+                    fill_r(r, fsx - 1, fsy - fph, 2, fph, 246, 248, 252, 255);
+                    fill_r(r, fsx + 1, fsy - fph, 16, 10, 238, 48, 44, 255);
+                }
+                SDL_RenderSetClipRect(r, NULL);
+            }
+
+            /* Overlay Live Incoming 3D Golf Ball + Ground Shadow + Aim Ring inside PiP Window! */
+            SDL_RenderSetClipRect(r, &pip_vp);
+            {
+                float tx = (float)gs->aim_target_x / (float)FIXED_ONE;
+                float ty = (float)gs->aim_target_y / (float)FIXED_ONE;
+                float adx = tx - pcam.cam_x, ady = ty - pcam.cam_y;
+                float arz = adx * pcam.fwd_x + ady * pcam.fwd_y;
+                float arx = adx * pcam.rgt_x + ady * pcam.rgt_y;
+                if (arz > 0.4f && gs->ball.state == BALL_IDLE) {
+                    float agz = sample_height_3d(gs, tx, ty);
+                    int asx = pip_vp.x + pip_w / 2 + (int)((arx / arz) * pcam.focal_px);
+                    int asy = pip_vp.y + (int)(pcam.pitch_y_off - (((agz - pcam.cam_z) / 30.0f) / arz) * pcam.focal_px);
+                    border_r(r, asx - 9, asy - 4, 18, 8, 92, 242, 255, 225);
+                }
+
+                float bdx = bx - pcam.cam_x, bdy = by - pcam.cam_y;
+                float p_brz = bdx * pcam.fwd_x + bdy * pcam.fwd_y;
+                float p_brx = bdx * pcam.rgt_x + bdy * pcam.rgt_y;
+                if (p_brz > 0.35f && p_brz < 38.0f) {
+                    int p_gsx = pip_vp.x + pip_w / 2 + (int)((p_brx / p_brz) * pcam.focal_px);
+                    int p_gsy = pip_vp.y + (int)(pcam.pitch_y_off - (((bgz - pcam.cam_z) / 30.0f) / p_brz) * pcam.focal_px);
+                    int p_bsx = p_gsx;
+                    int p_bsy = pip_vp.y + (int)(pcam.pitch_y_off - (((ball_wz + 0.5f - pcam.cam_z) / 30.0f) / p_brz) * pcam.focal_px);
+                    int pr = clamp_i((int)((pcam.focal_px / p_brz) * 0.055f), 2, 7);
+                    fill_r(r, p_gsx - pr, p_gsy - 1, pr * 2, 3, 8, 16, 10, 145);
+                    fill_r(r, p_bsx - pr, p_bsy - pr, pr * 2 + 1, pr * 2 + 1, 252, 252, 255, 255);
+                }
+            }
+            SDL_RenderSetClipRect(r, NULL);
+            border_r(r, pip_vp.x, pip_vp.y, pip_vp.w, pip_vp.h, 96, 134, 174, 210);
+
+            char pip_lbl[64];
+            int rem_yds = (int)roundf(sqrtf((bx - pin_wx) * (bx - pin_wx) + (by - pin_wy) * (by - pin_wy)) * 7.0f);
+            snprintf(pip_lbl, sizeof(pip_lbl), "LIVE PIN CAM  |  %d YDS  [P]", rem_yds);
+            /* Pulsing red live broadcast tally dot */
+            if (((rc->tick_count / 20) & 1) == 0) {
+                fill_r(r, pip_x + 7, pip_y + 5, 7, 7, 246, 56, 48, 255);
+            }
+            ui_font_draw(r, UI_FONT_SM, pip_x + 20, pip_y - 1, pip_lbl, 255, 236, 148, 255, true);
+        }
+    }
+
     if (gs->banner_timer > 0 && gs->banner_text[0]) {
         int32_t btw = 0, bth = 0;
         ui_font_measure(UI_FONT_MD, gs->banner_text, &btw, &bth);
@@ -2829,6 +3026,16 @@ bool links3d_handle_click(GpuRenderContext *rc, GolfState *gs, int32_t mx, int32
     int W = rc->width, H = rc->height;
     const ClubData *cd = golf_get_club_data(gs->current_club);
     bool is_putting = (gs->current_club == CLUB_PT || gs->ball.current_surf == SURF_GREEN);
+
+    if (!is_drag && !is_putting && !gs->hole_completed && W >= 800 && gs->has_pin) {
+        int pip_x = W - 262, pip_y = 102, pip_w = 248;
+        int hdr_h = s_pip_pin_cam_on ? 24 : 28;
+        if (mx >= pip_x - 3 && mx <= pip_x + pip_w + 3 && my >= pip_y - 3 && my <= pip_y + hdr_h) {
+            s_pip_pin_cam_on = !s_pip_pin_cam_on;
+            gs->audio_event = AUDIO_EVT_UI_CLICK;
+            return true;
+        }
+    }
 
     if (!is_drag && my >= 12 && my <= 64 && mx >= 14 && mx <= 518) {
         if (mx >= 22 && mx <= 232) {

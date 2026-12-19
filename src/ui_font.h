@@ -5,6 +5,10 @@
 #include <stdbool.h>
 #include <SDL2/SDL.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     UI_FONT_SM = 0,
     UI_FONT_MD = 1,
@@ -20,5 +24,9 @@ void ui_font_draw(SDL_Renderer *renderer, UiFontId font_id, int32_t x, int32_t y
                   const char *text, Uint8 r, Uint8 g, Uint8 b, Uint8 a, bool shadow);
 void ui_font_draw_centered(SDL_Renderer *renderer, UiFontId font_id, int32_t cx, int32_t y,
                            const char *text, Uint8 r, Uint8 g, Uint8 b, Uint8 a, bool shadow);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* UI_FONT_H */

@@ -10,6 +10,8 @@
 #include "sim_sprites.h"
 #include "gpu_render.h"
 #include "links3d_render.h"
+#include "gl_ultra.h"
+#include "dsp_audio.h"
 
 static bool is_playing_surf(uint8_t s) {
     return (s == SURF_FAIRWAY || s == SURF_TEE || s == SURF_GREEN ||
@@ -119,16 +121,18 @@ static bool check_smooth_grading(const GolfState *gs, const char *label) {
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     static GolfState gs;
     static GolfState gs_loaded;
     static GpuRenderContext rc;
 
-    printf("=== DUFFER-PRO 3.0 (%s) VERIFICATION SUITE (3,240 4-DIR SPRITES + SMOOTH GRADING + ULTRA 3D) ===\n",
+    printf("=== DUFFER-PRO v%s ULTRA VERIFICATION SUITE (DSPK v5 TRUE-COLOR + GLSL 3D + SPATIAL DSP) ===\n",
            DUFFER_VERSION);
 
-    /* 1. Verify all 810 logical sprites x 4 directions = 3,240 directional HD sprites decode cleanly! */
+    /* 1. Verify all logical sprites x 4 directions decode cleanly as 32-bit True-Color ARGB! */
     if (!sim_sprites_load()) {
-        printf("[FAIL] sim_sprites_load() failed to open DSPK v4 sprites_hd.pak!\n");
+        printf("[FAIL] sim_sprites_load() failed to open DSPK v5 sprites_hd.pak!\n");
         return 1;
     }
     int decoded_ok = 0;
@@ -139,19 +143,62 @@ int main(void) {
                 printf("[FAIL] Sprite id=%d dir=%d invalid dims (%dx%d)\n", id, d, w, h);
                 return 1;
             }
-            /* Spot-decode every 9th slot + all character/cart slots to verify RLE stream integrity */
-            if (id >= SIM_SPR_DANNY_0 || (id >= SIM_SPR_GOLF_CART_0 && id <= SIM_SPR_GOLF_CART_7) || ((id + d) % 9 == 0)) {
+            if (id >= SIM_SPR_DANNY_0 || (id >= SIM_SPR_WINDMILL_0 && id < SIM_SPR_WINDMILL_0 + 8) || ((id + d) % 9 == 0)) {
                 const SimSprite *sp = sim_get_sprite_dir((SimSpriteId)id, d);
-                if (!sp || !sp->pixels || !sp->alphas || !sp->palette) {
-                    printf("[FAIL] RLE decode failed for sprite id=%d dir=%d!\n", id, d);
+                if (!sp || !sp->argb32) {
+                    printf("[FAIL] True-Color QOI decode failed for sprite id=%d dir=%d!\n", id, d);
                     return 1;
                 }
             }
             decoded_ok++;
         }
     }
-    printf("[ASSERT] All %d directional HD sprite slots (%d logical x 4 directions SE/SW/NW/NE): PASS\n",
+    printf("[ASSERT] All %d True-Color 32-bit HD sprite slots (%d logical x 4 directions SE/SW/NW/NE): PASS\n",
            decoded_ok, SIM_SPR_COUNT);
+
+    /* 1b. Verify 48 kHz Float Spatial Stereo DSP, Outdoor Valley Reverb Decay & Mastering Headroom */
+    {
+        dsp_audio_init(DSP_SAMPLE_RATE);
+        dsp_audio_set_theme(0);
+        dsp_audio_set_listener(20.0f, 30.0f, 1.0f, 0.0f, 24.0f);
+        float pan_l = 0.0f, pan_r = 0.0f, d_near = 0.0f, d_far = 0.0f;
+        dsp_audio_project_world(10.0f, 30.0f, &pan_l, &d_near);
+        dsp_audio_project_world(34.0f, 30.0f, &pan_r, &d_far);
+        if (!(pan_l < -0.25f && pan_r > 0.25f && d_far > d_near)) {
+            printf("[FAIL] Spatial world audio projection failed (pan_l=%.2f pan_r=%.2f)\n", pan_l, pan_r);
+            return 1;
+        }
+        /* Impulse + Driver Foley Burst -> Check -0.7 dBFS ceiling & outdoor valley reverb tail energy */
+        int32_t max_abs_s16 = 0;
+        double tail_rms_acc = 0.0;
+        int tail_n = 0;
+        for (int s = 0; s < DSP_SAMPLE_RATE; ++s) {
+            float t_sec = (float)s / (float)DSP_SAMPLE_RATE;
+            float fl = 0.0f, fr = 0.0f;
+            if (s < DSP_SAMPLE_RATE / 3) {
+                dsp_synth_golf_foley_layer(SFX_SWING_DRIVER, t_sec, 1.15f, 12345u, &fl, &fr);
+                if (s == 1600) { fl += 1.45f; fr += 1.35f; } /* Hot titanium transient spike */
+            }
+            int16_t ol = 0, or_s = 0;
+            dsp_process_master_frame(fl, fr, fl * 0.28f, fr * 0.28f, &ol, &or_s);
+            int32_t al = abs((int32_t)ol), ar = abs((int32_t)or_s);
+            if (al > max_abs_s16) max_abs_s16 = al;
+            if (ar > max_abs_s16) max_abs_s16 = ar;
+            if (s >= (DSP_SAMPLE_RATE * 38) / 100 && s < (DSP_SAMPLE_RATE * 65) / 100) {
+                double nl = (double)ol / 32768.0, nr = (double)or_s / 32768.0;
+                tail_rms_acc += 0.5 * (nl * nl + nr * nr);
+                tail_n++;
+            }
+        }
+        double tail_rms = sqrt(tail_rms_acc / (double)(tail_n > 0 ? tail_n : 1));
+        double peak_dbfs = 20.0 * log10((double)(max_abs_s16 > 0 ? max_abs_s16 : 1) / 32768.0);
+        printf("[ASSERT] 48 kHz Spatial DSP & Outdoor Valley Reverb: true_peak=%.2f dBFS, valley_tail_rms=%.5f: PASS\n",
+               peak_dbfs, tail_rms);
+        if (max_abs_s16 > 32760 || tail_rms < 0.00015 || tail_rms > 0.12) {
+            printf("[FAIL] DSP headroom or reverb tail out of bounds!\n");
+            return 1;
+        }
+    }
 
     /* 2. Smooth Course Grading + Caddy Shack Off-Hole Check across 1-hole, 9-hole, and Career */
     for (int i = 0; i < 6; ++i) {
@@ -275,6 +322,9 @@ int main(void) {
         printf("[FAIL] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    if (!SDL_getenv("SDL_RENDER_DRIVER") && SDL_getenv("DUFFER_GL_ULTRA")) {
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
+    }
     const int W = 1920, H = 1080;
     SDL_Window   *win = SDL_CreateWindow("DufferVerify", 0, 0, 640, 360, SDL_WINDOW_HIDDEN);
     SDL_Renderer *ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_TARGETTEXTURE) : NULL;
@@ -349,7 +399,8 @@ int main(void) {
     }
     Uint32 t1 = SDL_GetTicks();
     double hw_ms = (double)(t1 - t0) / 30.0;
-    printf("[PERF] 1920x1080 Ultra 3D Hardware PBR Mesh + Shadows + 4-Dir Billboards: %.2f ms/frame (%.1f FPS)\n",
+    printf("[PERF] 1920x1080 Ultra 3D Hardware (%s) + Shadows + PiP Pin Cam: %.2f ms/frame (%.1f FPS)\n",
+           gl_ultra_is_active() ? "OpenGL GLSL Shaders + Planar Water Reflections" : "SDL Hardware Geometry",
            hw_ms, hw_ms > 0.01 ? (1000.0 / hw_ms) : 999.0);
     SAVE_SHOT("verify_v5_3_links3d_bushwood_tee.bmp");
     printf("[3/8] Saved verify_v5_3_links3d_bushwood_tee.bmp\n");

@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * 16.16 Deterministic Fixed-Point Math Library
  * Designed for cross-platform portability without floating-point units.
@@ -77,6 +81,10 @@ static inline fixed fixed_cos(uint8_t angle) {
 
 /* Fast binary-radian atan2 returning 0..255 */
 uint8_t fixed_atan2(fixed dy, fixed dx);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* FIXED_MATH_H */
 

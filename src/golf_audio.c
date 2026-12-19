@@ -1197,7 +1197,7 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
                 } else if (s_wav_breeze.frame_count > 0 && s_env_wav_breeze_timer <= 0) {
                     s_env_wav_breeze_timer = AUDIO_SAMPLE_RATE * 56 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 48));
                     chosen_env = &s_wav_breeze;
-                    chosen_vol = 0.048f + s_ambient_wind_factor * 0.028f;
+                    chosen_vol = 0.068f + s_ambient_wind_factor * 0.040f;
                     chosen_pan = audio_noise() * 0.45f;
                 } else if (s_water_current_vol > 0.015f && (s_wav_shore.frame_count > 0 || s_wav_creek.frame_count > 0) && s_env_shore_timer <= 0) {
                     s_env_shore_timer = AUDIO_SAMPLE_RATE * 40 + (int32_t)(s_audio_rand % (AUDIO_SAMPLE_RATE * 34));
@@ -1338,9 +1338,9 @@ static void audio_callback(void *userdata, Uint8 *stream, int len) {
         /* Master Mix (-50% background bed, warm gentle 1-pole roll-off) */
         bool have_env_wavs = (s_wav_breeze.frame_count > 0 && s_wav_birds[0].frame_count > 0);
         float raw_env_l = have_env_wavs ? (water_sample * 0.05f + clubhouse_sample * 0.07f)
-                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_left * 0.16f + breeze_left * 0.16f + bird_left * 0.14f);
+                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_left * 0.16f + breeze_left * 0.22f + bird_left * 0.14f);
         float raw_env_r = have_env_wavs ? (water_sample * 0.05f + clubhouse_sample * 0.07f)
-                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_right * 0.16f + breeze_right * 0.16f + bird_right * 0.14f);
+                                        : (water_sample * 0.14f + clubhouse_sample * 0.12f + gurgle_right * 0.16f + breeze_right * 0.22f + bird_right * 0.14f);
         s_env_lp_l = s_env_lp_l * 0.82f + raw_env_l * 0.18f;
         s_env_lp_r = s_env_lp_r * 0.82f + raw_env_r * 0.18f;
         float left  = (s_env_lp_l + music_left) * s_duck_cur + sfx_mix_left + quote_l;

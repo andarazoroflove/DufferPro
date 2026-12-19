@@ -289,7 +289,7 @@ def apply_pbr_relight(rgba, warmth=1.05, contrast=1.11, sharpen=True):
     return Image.merge("RGBA", (rc, gc, bc, a))
 
 
-def premul_resize(rgba, max_w, max_h, aspect_x=1.0, aspect_y=1.0):
+def premul_resize_norelight(rgba, max_w, max_h, aspect_x=1.0, aspect_y=1.0):
     ac = rgba.split()[3].point(lambda p: 255 if p >= 28 else 0)
     bbox = ac.getbbox()
     if bbox:
@@ -323,13 +323,16 @@ def premul_resize(rgba, max_w, max_h, aspect_x=1.0, aspect_y=1.0):
             rrb[i] = min(255, int(rrb[i] / af))
             rgb[i] = min(255, int(rgb[i] / af))
             rbb[i] = min(255, int(rbb[i] / af))
-    out = Image.merge("RGBA", (
+    return Image.merge("RGBA", (
         Image.frombytes("L", (tw, th), bytes(rrb)),
         Image.frombytes("L", (tw, th), bytes(rgb)),
         Image.frombytes("L", (tw, th), bytes(rbb)),
         Image.frombytes("L", (tw, th), bytes(rab)),
     ))
-    return apply_pbr_relight(out)
+
+
+def premul_resize(rgba, max_w, max_h, aspect_x=1.0, aspect_y=1.0):
+    return apply_pbr_relight(premul_resize_norelight(rgba, max_w, max_h, aspect_x, aspect_y))
 
 
 def fast_grade_c(rgba, hue_deg, sat_mul, bri_mul, mirror=False, is_foliage=True, preserve_skin=False):
@@ -1439,9 +1442,15 @@ def build_links_3d_golfer_frames():
     ]
     frames = []
     for idx, cfg in enumerate(poses):
-        rgba = _render_links_golfer_pose(cfg)
-        # Anchor fixed directly at the planted feet (254/660 = 0.385, 924/990 = 0.933)
-        frames.append(pack_rgba(f"SIM_SPR_LINKS_GOLFER_{idx}", rgba, 0.385, 0.935))
+        rgba_r = _render_links_golfer_pose(cfg)
+        rgba_l = apply_pbr_relight(ImageOps.mirror(rgba_r), warmth=1.02, contrast=1.03, sharpen=False)
+        # Equal 4 directional slots: SE(0)/NE(3) face right (+X), SW(1)/NW(2) face left (-X)
+        frames.append(pack_4dirs(
+            f"SIM_SPR_LINKS_GOLFER_{idx}",
+            [rgba_r, rgba_l, rgba_l, rgba_r],
+            [0.385, 1.0 - 0.385, 1.0 - 0.385, 0.385],
+            [0.935, 0.935, 0.935, 0.935],
+        ))
     return frames
 
 
@@ -1475,10 +1484,10 @@ def rle_encode(data: bytes) -> bytes:
     return bytes(out)
 
 
-def pack_rgba(sym, rgba, ax_frac, ay_frac):
+def _pack_single_rgba(rgba, ax_frac, ay_frac):
     tw, th = rgba.size
     ra_b = bytearray(rgba.split()[3].tobytes())
-    q_img = rgba.convert("RGB").quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+    q_img = rgba.convert("RGB").quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
     pal_raw = q_img.getpalette() or []
     pal = [0] * 256
     for idx in range(min(255, len(pal_raw) // 3)):
@@ -1491,7 +1500,6 @@ def pack_rgba(sym, rgba, ax_frac, ay_frac):
         else:
             ra_b[i] = 0
     return {
-        "sym": sym,
         "w": tw,
         "h": th,
         "ax": int(round(tw * ax_frac)),
@@ -1502,6 +1510,52 @@ def pack_rgba(sym, rgba, ax_frac, ay_frac):
         "raw_bytes": tw * th * 2,
         "img": rgba,
     }
+
+
+def pack_4dirs(sym, imgs_4, ax_4, ay_4):
+    """Packs equal 4 directional views [SE, SW, NW, NE] for a logical SimSpriteId."""
+    if isinstance(ax_4, (int, float)):
+        ax_4 = [ax_4] * 4
+    if isinstance(ay_4, (int, float)):
+        ay_4 = [ay_4] * 4
+    dirs = [_pack_single_rgba(imgs_4[d], ax_4[d], ay_4[d]) for d in range(4)]
+    return {
+        "sym": sym,
+        "w": dirs[0]["w"],
+        "h": dirs[0]["h"],
+        "dirs": dirs,
+        "raw_bytes": sum(d["raw_bytes"] for d in dirs),
+        "img": dirs[0]["img"],
+    }
+
+
+def make_4dirs_from_se_ne(raw_se, raw_ne, ax_frac=0.50, ay_frac=0.94):
+    """Builds [SE, SW, NW, NE] with consistent upper-left sun PBR relighting AFTER mirroring."""
+    im_se = apply_pbr_relight(raw_se)
+    im_sw = apply_pbr_relight(ImageOps.mirror(raw_se))
+    im_nw = apply_pbr_relight(ImageOps.mirror(raw_ne))
+    im_ne = apply_pbr_relight(raw_ne)
+    return [im_se, im_sw, im_nw, im_ne], [ax_frac, 1.0 - ax_frac, 1.0 - ax_frac, ax_frac], [ay_frac] * 4
+
+
+def make_4dirs_scenery(raw_base, ax_frac=0.50, ay_frac=0.86, alt_back=None):
+    """Builds 4 distinct rotational views [SE, SW, NW, NE] for architecture, foliage & props."""
+    raw_b = alt_back if alt_back is not None else fast_grade_c(
+        raw_base.resize((max(8, int(round(raw_base.width * 0.98))), max(8, int(round(raw_base.height * 1.01)))), Image.Resampling.LANCZOS),
+        3.5, 0.97, 0.97, mirror=False, is_foliage=True
+    )
+    return make_4dirs_from_se_ne(raw_base, raw_b, ax_frac, ay_frac)
+
+
+def pack_rgba(sym, rgba_already_relit, ax_frac, ay_frac):
+    im_sw = apply_pbr_relight(ImageOps.mirror(rgba_already_relit), warmth=1.01, contrast=1.02, sharpen=False)
+    im_ne = apply_pbr_relight(
+        rgba_already_relit.resize((max(8, int(round(rgba_already_relit.width * 0.98))), rgba_already_relit.height), Image.Resampling.LANCZOS),
+        warmth=1.00, contrast=1.03, sharpen=False
+    )
+    im_nw = apply_pbr_relight(ImageOps.mirror(im_ne), warmth=1.01, contrast=1.02, sharpen=False)
+    return pack_4dirs(sym, [rgba_already_relit, im_sw, im_nw, im_ne],
+                      [ax_frac, 1.0 - ax_frac, 1.0 - ax_frac, ax_frac], [ay_frac] * 4)
 
 
 # 32-Variant Botanical / Grove / Silhouette Generator Recipe Table
@@ -1523,64 +1577,94 @@ GRADE_32 = [
 def build_32_variants_for_family(fam, master_list):
     is_foliage = fam not in ("BENCH", "GOLF_CART", "FOUNTAIN", "FESTIVAL_TENT", "VALK_TOMBSTONE", "ROCK_GRANITE", "DESERT_ROCK")
     can_grove  = fam not in ("BENCH", "GOLF_CART", "FOUNTAIN", "FESTIVAL_TENT")
+
+    # Dedicated true Rear-NE master for all 32 GOLF_CART variants (twin rear golf bags & taillights!)
+    cart_rear_ne = None
+    if fam == "GOLF_CART":
+        cart_rear_ne = premul_resize_norelight(load_keyed("iso_golf_cart_ne_1797639232571.jpg"), 122, 102)
+
     bases = []
     for fname, mw, mh, ax, ay in master_list:
         raw = load_keyed(fname)
-        bases.append((premul_resize(raw, mw, mh), mw, mh, ax, ay))
+        bases.append((premul_resize_norelight(raw, mw, mh), mw, mh, ax, ay))
 
     nb = len(bases)
     out = []
     for v in range(SIM_SPR_VARIANTS):
-        b_rgba, mw, mh, ax, ay = bases[v % nb]
+        b_raw, mw, mh, ax, ay = bases[v % nb]
+        if fam == "GOLF_CART":
+            # True 4-directional Golf Carts: SE/SW front headlights & windshield, NW/NE rear golf bags & taillights!
+            h_shifts = [0, 35, -40, 110, -115, 165, 72, -82]
+            hd = h_shifts[v % len(h_shifts)] if v >= nb else 0.0
+            sm = 1.0 + ((v % 4) - 1) * 0.08 if v >= nb else 1.0
+            bm = 1.0 + ((v % 3) - 1) * 0.04 if v >= nb else 1.0
+            se_v = fast_grade_c(b_raw, hd, sm, bm, mirror=False, is_foliage=True, preserve_skin=True)
+            ne_v = fast_grade_c(cart_rear_ne, hd, sm, bm, mirror=False, is_foliage=True, preserve_skin=True)
+            imgs4, ax4, ay4 = make_4dirs_from_se_ne(se_v, ne_v, ax, ay)
+            out.append(pack_4dirs(f"SIM_SPR_{fam}_{v}", imgs4, ax4, ay4))
+            continue
+
         if v < nb:
-            # Direct master specimens with PBR relighting
-            rgba = b_rgba
+            raw_front = b_raw
+            raw_back = bases[(v + 1) % nb][0] if (nb > 1 and is_foliage) else None
         elif v < 18 or not can_grove:
-            # Botanical / seasonal / wind-lean / canopy aspect variants
             g = GRADE_32[(v - nb) % len(GRADE_32)]
-            graded = fast_grade_c(b_rgba, g[0], g[1], g[2], mirror=g[5], is_foliage=is_foliage)
+            graded = fast_grade_c(b_raw, g[0], g[1], g[2], mirror=g[5], is_foliage=is_foliage)
             scl = 0.86 + ((v * 7) % 5) * 0.055
-            rgba = premul_resize(graded, int(round(mw * scl * g[3])), int(round(mh * scl * g[4])), g[3], g[4])
+            raw_front = premul_resize_norelight(graded, int(round(mw * scl * g[3])), int(round(mh * scl * g[4])), g[3], g[4])
+            raw_back = None
         elif v < 27:
-            # 2-specimen natural isometric groves & rock outcrops!
-            b2_rgba, _, _, _, _ = bases[(v + 1 + (v // 3)) % nb]
+            b2_raw = bases[(v + 1 + (v // 3)) % nb][0]
             g1 = GRADE_32[v % len(GRADE_32)]
             g2 = GRADE_32[(v + 3) % len(GRADE_32)]
-            a_im = fast_grade_c(b_rgba, g1[0], g1[1], g1[2], mirror=(v % 2 == 1), is_foliage=is_foliage)
-            b_im = fast_grade_c(b2_rgba, g2[0], g2[1], g2[2], mirror=(v % 2 == 0), is_foliage=is_foliage)
-            grove = compose_grove(a_im, b_im, None, wide=1.24, mir_b=False)
-            rgba = premul_resize(grove, int(round(mw * 1.24)), int(round(mh * 1.06)))
+            a_im = fast_grade_c(b_raw, g1[0], g1[1], g1[2], mirror=(v % 2 == 1), is_foliage=is_foliage)
+            b_im = fast_grade_c(b2_raw, g2[0], g2[1], g2[2], mirror=(v % 2 == 0), is_foliage=is_foliage)
+            raw_front = premul_resize_norelight(compose_grove(a_im, b_im, None, wide=1.24, mir_b=False), int(round(mw * 1.24)), int(round(mh * 1.06)))
+            raw_back  = premul_resize_norelight(compose_grove(b_im, a_im, None, wide=1.24, mir_b=True),  int(round(mw * 1.24)), int(round(mh * 1.06)))
         else:
-            # 3-specimen lush country-club copse / cluster!
-            b2_rgba = bases[(v + 1) % nb][0]
-            b3_rgba = bases[(v + 2) % nb][0]
+            b2_raw = bases[(v + 1) % nb][0]
+            b3_raw = bases[(v + 2) % nb][0]
             g1 = GRADE_32[v % len(GRADE_32)]
-            a_im = fast_grade_c(b_rgba, g1[0], g1[1], g1[2], mirror=(v & 1) == 1, is_foliage=is_foliage)
-            grove = compose_grove(a_im, b2_rgba, b3_rgba, wide=1.34, mir_b=True)
-            rgba = premul_resize(grove, int(round(mw * 1.32)), int(round(mh * 1.08)))
-        out.append(pack_rgba(f"SIM_SPR_{fam}_{v}", rgba, ax, ay))
+            a_im = fast_grade_c(b_raw, g1[0], g1[1], g1[2], mirror=(v & 1) == 1, is_foliage=is_foliage)
+            raw_front = premul_resize_norelight(compose_grove(a_im, b2_raw, b3_raw, wide=1.34, mir_b=True),  int(round(mw * 1.32)), int(round(mh * 1.08)))
+            raw_back  = premul_resize_norelight(compose_grove(b2_raw, a_im, b3_raw, wide=1.34, mir_b=False), int(round(mw * 1.32)), int(round(mh * 1.08)))
+
+        imgs4, ax4, ay4 = make_4dirs_scenery(raw_front, ax, ay, alt_back=raw_back)
+        out.append(pack_4dirs(f"SIM_SPR_{fam}_{v}", imgs4, ax4, ay4))
     return out
 
 
-def build_people_group(prefix, src_files, count, mw, mh, ay=0.94):
-    bases = [premul_resize(load_keyed(fn, is_people=True), mw, mh) for fn in src_files]
-    # Country-club wardrobehue rotations (navy, emerald, crimson,amber, sky, cream, plum, teal...)
-    hues = [0, 28, -32, 68, -74, 118, -124, 165, 45, -52, 92, -98, 142, -148, 18, -18]
-    sats = [1.0, 1.12, 0.92, 1.18, 0.88, 1.08, 0.95, 1.15]
-    bris = [1.0, 1.05, 0.95, 1.03, 0.97, 1.07, 0.93, 1.02]
+def build_people_group_4dir(prefix, pair_specs, count, mw, mh, ay=0.94):
+    """
+    Builds `count` characters/vehicles where EVERY entry has 4 authentic directional views:
+      0: SE (Front-Right), 1: SW (Front-Left), 2: NW (Rear-Left), 3: NE (Rear-Right)!
+    pair_specs: list of (se_file, is_people_se, ne_file, is_people_ne)
+    """
+    pairs = []
+    for se_fn, se_isp, ne_fn, ne_isp in pair_specs:
+        raw_se = premul_resize_norelight(load_keyed(se_fn, is_people=se_isp), mw, mh)
+        raw_ne = premul_resize_norelight(load_keyed(ne_fn, is_people=ne_isp), mw, mh)
+        pairs.append((raw_se, raw_ne))
+
+    hues = [0, 32, -36, 74, -78, 122, -128, 168, 48, -54, 96, -104, 145, -152, 20, -22]
+    sats = [1.0, 1.12, 0.92, 1.16, 0.89, 1.08, 0.95, 1.14]
+    bris = [1.0, 1.05, 0.95, 1.03, 0.97, 1.06, 0.94, 1.02]
     out = []
     for i in range(count):
-        base = bases[i % len(bases)]
-        if i < len(bases):
-            im = base
+        base_se, base_ne = pairs[i % len(pairs)]
+        if i < len(pairs):
+            se_i, ne_i = base_se, base_ne
         else:
-            k = i - len(bases)
-            im = fast_grade_c(base, hues[k % len(hues)], sats[k % len(sats)], bris[k % len(bris)],
-                              mirror=((k % 2) == 1), is_foliage=True, preserve_skin=True)
-            scl = 0.95 + (k % 3) * 0.035
+            k = i - len(pairs)
+            hd, sm, bm = hues[k % len(hues)], sats[k % len(sats)], bris[k % len(bris)]
+            se_i = fast_grade_c(base_se, hd, sm, bm, mirror=False, is_foliage=True, preserve_skin=True)
+            ne_i = fast_grade_c(base_ne, hd, sm, bm, mirror=False, is_foliage=True, preserve_skin=True)
+            scl = 0.96 + (k % 3) * 0.03
             if abs(scl - 1.0) > 0.005:
-                im = im.resize((max(12, int(im.width * scl)), max(12, int(im.height * scl))), Image.Resampling.LANCZOS)
-        out.append(pack_rgba(f"{prefix}_{i}", im, 0.50, ay))
+                se_i = se_i.resize((max(12, int(se_i.width * scl)), max(12, int(se_i.height * scl))), Image.Resampling.LANCZOS)
+                ne_i = ne_i.resize((max(12, int(ne_i.width * scl)), max(12, int(ne_i.height * scl))), Image.Resampling.LANCZOS)
+        imgs4, ax4, ay4 = make_4dirs_from_se_ne(se_i, ne_i, 0.50, ay)
+        out.append(pack_4dirs(f"{prefix}_{i}", imgs4, ax4, ay4))
     return out
 
 
@@ -1627,49 +1711,102 @@ def main():
     sprites.extend(links_sprs)
     print(f"  LINKS_GOLFER: {len(links_sprs)} 3D behind-player frames ready")
 
-    print("4/4 Building 160 Realistic HD Golfers, SimGolf Guests, Staff, Spectators & Carts...")
-    sprites.extend(build_people_group("SIM_SPR_DANNY",         ["danny_0.png", "danny_1.png", "danny_2.png", "danny_3.png"], 16, 84, 98))
-    sprites.extend(build_people_group("SIM_SPR_CADDY",         ["caddy_0.png", "caddy_1.png", "caddy_2.png", "caddy_3.png"], 12, 84, 98))
-    sprites.extend(build_people_group("SIM_SPR_RIVAL",         ["rival_0.png", "rival_1.png", "rival_2.png", "rival_3.png"], 16, 84, 98))
-    sprites.extend(build_people_group("SIM_SPR_GUEST",         ["rival_0.png", "rival_1.png", "rival_2.png", "rival_3.png", "danny_0.png", "spec_0.png", "spec_1.png", "spec_2.png"], 32, 82, 96))
-    sprites.extend(build_people_group("SIM_SPR_STAFF_GK",      ["carl_0.png", "carl_1.png", "caddy_1.png", "caddy_3.png"],    8, 82, 96))
-    sprites.extend(build_people_group("SIM_SPR_STAFF_MARSHAL", ["ranger.png", "rival_0.png", "rival_2.png", "spec_3.png"],     8, 96, 98, 0.88))
-    sprites.extend(build_people_group("SIM_SPR_SPEC",          ["spec_0.png", "spec_1.png", "spec_2.png", "spec_3.png"],      24, 78, 94))
-    sprites.extend(build_people_group("SIM_SPR_SHACK_KID",     ["shack_kid_0.png", "shack_kid_1.png", "shack_kid_2.png", "shack_kid_3.png"], 12, 80, 94))
-    sprites.extend(build_people_group("SIM_SPR_FESTIVAL_GOER", ["festival_0.png", "festival_1.png", "festival_2.png", "festival_3.png"], 16, 82, 96))
-    sprites.extend(build_people_group("SIM_SPR_CARL",          ["carl_0.png", "carl_1.png", "carl_2.png", "carl_3.png"],       8, 84, 98))
-    sprites.extend(build_people_group("SIM_SPR_BEV_CART",      ["bev_cart.png"],                                               4, 130, 110, 0.84))
+    print("4/4 Building 160 True 4-Directional (SE/SW/NW/NE) HD Golfers, Guests, Staff, Spectators & Carts...")
+    MALE_SE   = ("iso_golfer_male_se_1797639150042.jpg",   False)
+    MALE_NE   = ("iso_golfer_male_ne_v3_1797639236715.jpg", False)
+    FEMALE_SE = ("iso_golfer_female_se_3d_1797639180019.jpg", False)
+    FEMALE_NE = ("iso_golfer_female_ne_1797639164318.jpg", False)
+    CADDY_SE  = ("iso_caddy_se_1797639188886.jpg",         False)
+    CADDY_NE  = ("iso_caddy_ne_1797639307704.jpg",         False)
+    GK_SE     = ("iso_greenskeeper_se_3d_1797639296982.jpg", False)
+    GK_NE     = ("iso_greenskeeper_ne_v3_1797639203511.jpg", False)
+    BEV_SE    = ("iso_bev_cart_se_1797639253126.jpg",      False)
+    BEV_NE    = ("iso_bev_cart_ne_1797639166726.jpg",      False)
+    RNG_SE    = ("iso_ranger_cart_se_1797639249836.jpg",   False)
+    RNG_NE    = ("iso_ranger_cart_ne_1797639159790.jpg",   False)
 
-    for sym, fn, mw, mh, ay in [
-        ("SIM_SPR_RANGER", "ranger.png", 130, 110, 0.84),
-        ("SIM_SPR_ASH",    "ash.png",     84,  96, 0.94),
-        ("SIM_SPR_ZOMBIE", "zombie.png",  80,  94, 0.94),
-    ]:
-        sprites.append(pack_rgba(sym, premul_resize(load_keyed(fn, is_people=True), mw, mh), 0.50, ay))
+    sprites.extend(build_people_group_4dir("SIM_SPR_DANNY", [
+        ("danny_0.png", True, *MALE_NE),
+        ("danny_1.png", True, *MALE_NE),
+        ("danny_2.png", True, *MALE_NE),
+        (*MALE_SE,            *MALE_NE),
+    ], 16, 84, 98))
+    sprites.extend(build_people_group_4dir("SIM_SPR_CADDY", [
+        (*CADDY_SE, *CADDY_NE),
+        ("caddy_0.png", True, *CADDY_NE),
+    ], 12, 86, 100))
+    sprites.extend(build_people_group_4dir("SIM_SPR_RIVAL", [
+        (*MALE_SE,   *MALE_NE),
+        (*FEMALE_SE, *FEMALE_NE),
+    ], 16, 84, 98))
+    sprites.extend(build_people_group_4dir("SIM_SPR_GUEST", [
+        (*MALE_SE,   *MALE_NE),
+        (*FEMALE_SE, *FEMALE_NE),
+        (*CADDY_SE,  *CADDY_NE),
+    ], 32, 84, 98))
+    sprites.extend(build_people_group_4dir("SIM_SPR_STAFF_GK", [
+        (*GK_SE, *GK_NE),
+    ], 8, 86, 100))
+    sprites.extend(build_people_group_4dir("SIM_SPR_STAFF_MARSHAL", [
+        (*RNG_SE,  *RNG_NE),
+        (*MALE_SE, *MALE_NE),
+    ], 8, 120, 104, 0.85))
+    sprites.extend(build_people_group_4dir("SIM_SPR_SPEC", [
+        ("spec_0.png", True, *MALE_NE),
+        ("spec_1.png", True, *FEMALE_NE),
+        (*MALE_SE,           *MALE_NE),
+        (*FEMALE_SE,         *FEMALE_NE),
+    ], 24, 80, 96))
+    sprites.extend(build_people_group_4dir("SIM_SPR_SHACK_KID", [
+        (*CADDY_SE, *CADDY_NE),
+        (*MALE_SE,  *MALE_NE),
+    ], 12, 80, 94))
+    sprites.extend(build_people_group_4dir("SIM_SPR_FESTIVAL_GOER", [
+        ("festival_0.png", True, *FEMALE_NE),
+        ("festival_1.png", True, *MALE_NE),
+        (*FEMALE_SE,             *FEMALE_NE),
+        (*MALE_SE,               *MALE_NE),
+    ], 16, 82, 96))
+    sprites.extend(build_people_group_4dir("SIM_SPR_CARL", [
+        (*GK_SE, *GK_NE),
+    ], 8, 88, 100))
+    sprites.extend(build_people_group_4dir("SIM_SPR_BEV_CART", [
+        (*BEV_SE, *BEV_NE),
+    ], 4, 134, 114, 0.84))
+
+    sprites.extend(build_people_group_4dir("SIM_SPR_RANGER_TMP", [(*RNG_SE, *RNG_NE)], 1, 132, 112, 0.84))
+    sprites[-1]["sym"] = "SIM_SPR_RANGER"
+    sprites.extend(build_people_group_4dir("SIM_SPR_ASH_TMP", [("ash.png", True, *GK_NE)], 1, 84, 96, 0.94))
+    sprites[-1]["sym"] = "SIM_SPR_ASH"
+    sprites.extend(build_people_group_4dir("SIM_SPR_ZOMBIE_TMP", [("zombie.png", True, *GK_NE)], 1, 80, 94, 0.94))
+    sprites[-1]["sym"] = "SIM_SPR_ZOMBIE"
     sprites.append(pack_rgba("SIM_SPR_BALL_WASHER", build_ball_washer(), 0.50, 0.92))
 
-    # Write DSPK v3 RLE-compressed binary pack
+    # Write DSPK v4 4-Directional RLE-compressed binary pack (810 * 4 = 3,240 entries!)
+    total_slots = len(sprites) * 4
     total_raw = sum(sp["raw_bytes"] for sp in sprites)
-    print(f"Writing {OUT_PAK} ({len(sprites)} HD sprites, raw pixels={total_raw / (1024*1024):.2f} MB)...")
+    print(f"Writing {OUT_PAK} ({len(sprites)} logical sprites x 4 directions = {total_slots} HD slots, raw={total_raw / (1024*1024):.2f} MB)...")
     with open(OUT_PAK, "wb") as f:
         f.write(b"DSPK")
-        f.write(struct.pack("<II", 3, len(sprites)))
+        f.write(struct.pack("<II", 4, total_slots))
         for sp in sprites:
-            px_rle = sp["px_rle"]
-            al_rle = sp["al_rle"]
-            f.write(struct.pack("<iiiiII", sp["w"], sp["h"], sp["ax"], sp["ay"], len(px_rle), len(al_rle)))
-            f.write(struct.pack("<256I", *sp["pal"]))
-            f.write(px_rle)
-            f.write(al_rle)
+            for d_entry in sp["dirs"]:
+                px_rle = d_entry["px_rle"]
+                al_rle = d_entry["al_rle"]
+                f.write(struct.pack("<iiiiII", d_entry["w"], d_entry["h"], d_entry["ax"], d_entry["ay"], len(px_rle), len(al_rle)))
+                f.write(struct.pack("<256I", *d_entry["pal"]))
+                f.write(px_rle)
+                f.write(al_rle)
 
     pak_mb = os.path.getsize(OUT_PAK) / (1024.0 * 1024.0)
-    print(f"Saved {OUT_PAK} ({pak_mb:.2f} MB RLE-compressed across {len(sprites)} sprites!)")
+    print(f"Saved {OUT_PAK} ({pak_mb:.2f} MB RLE-compressed across {total_slots} 4-directional sprites!)")
 
     # Write src/sim_sprites.h
     with open(OUT_HEADER, "w", encoding="utf-8", newline="\n") as f:
         f.write("#ifndef SIM_SPRITES_H\n#define SIM_SPRITES_H\n\n")
         f.write("#include <stdint.h>\n#include <stdbool.h>\n\n")
         f.write(f"#define SIM_SPR_VARIANTS {SIM_SPR_VARIANTS}\n")
+        f.write("#define SIM_SPR_DIR_COUNT 4\n")
         f.write("#define SIM_SPR_GUEST_COUNT 32\n")
         f.write("#define SIM_SPR_LINKS_GOLFER_COUNT 16\n\n")
         f.write("typedef enum {\n")
@@ -1677,6 +1814,7 @@ def main():
             f.write(f"    {sp['sym']} = {i},\n")
         f.write(f"    SIM_SPR_COUNT = {len(sprites)}\n")
         f.write("} SimSpriteId;\n\n")
+        f.write("#define SIM_SPR_TOTAL_SLOTS (SIM_SPR_COUNT * SIM_SPR_DIR_COUNT)\n\n")
         for fam, _ in SCENERY_FAMILIES:
             f.write(f"#define SIM_SPR_{fam} SIM_SPR_{fam}_0\n")
         f.write("#define SIM_SPR_BEV_CART SIM_SPR_BEV_CART_0\n")
@@ -1698,7 +1836,9 @@ typedef struct {
 bool sim_sprites_load(void);
 void sim_sprites_free(void);
 const SimSprite *sim_get_sprite(SimSpriteId id);
+const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4);
 bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
+bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
 
 #endif /* SIM_SPRITES_H */
 """)
@@ -1724,8 +1864,8 @@ typedef struct {
     uint8_t  *al_dec;
 } PackedEntry;
 
-static PackedEntry s_entries[SIM_SPR_COUNT];
-static SimSprite   s_sprites[SIM_SPR_COUNT];
+static PackedEntry s_entries[SIM_SPR_TOTAL_SLOTS];
+static SimSprite   s_sprites[SIM_SPR_TOTAL_SLOTS];
 static bool        s_loaded = false;
 
 static void rle_decode(const uint8_t *src, uint32_t src_len, uint8_t *dst, size_t dst_len) {
@@ -1784,9 +1924,9 @@ bool sim_sprites_load(void) {
     uint32_t ver = 0, count = 0;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DSPK", 4) != 0 ||
         fread(&ver, 4, 1, fp) != 1 || fread(&count, 4, 1, fp) != 1 ||
-        ver != 3 || count != SIM_SPR_COUNT) {
-        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 3 / %u)\\n",
-                ver, count, (unsigned)SIM_SPR_COUNT);
+        ver != 4 || count != SIM_SPR_TOTAL_SLOTS) {
+        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 4 / %u)\\n",
+                ver, count, (unsigned)SIM_SPR_TOTAL_SLOTS);
         fclose(fp);
         return false;
     }
@@ -1820,7 +1960,7 @@ bool sim_sprites_load(void) {
 }
 
 void sim_sprites_free(void) {
-    for (int i = 0; i < SIM_SPR_COUNT; ++i) {
+    for (int i = 0; i < SIM_SPR_TOTAL_SLOTS; ++i) {
         free(s_entries[i].pal);
         free(s_entries[i].px_rle);
         free(s_entries[i].al_rle);
@@ -1832,20 +1972,26 @@ void sim_sprites_free(void) {
     s_loaded = false;
 }
 
-bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
+bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
     if (!s_loaded && !sim_sprites_load()) return false;
     if (id < 0 || id >= SIM_SPR_COUNT) return false;
-    if (out_w)  *out_w  = s_entries[id].w;
-    if (out_h)  *out_h  = s_entries[id].h;
-    if (out_ax) *out_ax = s_entries[id].ax;
-    if (out_ay) *out_ay = s_entries[id].ay;
+    int slot = ((int)id << 2) | (dir4 & 3);
+    if (out_w)  *out_w  = s_entries[slot].w;
+    if (out_h)  *out_h  = s_entries[slot].h;
+    if (out_ax) *out_ax = s_entries[slot].ax;
+    if (out_ay) *out_ay = s_entries[slot].ay;
     return true;
 }
 
-const SimSprite *sim_get_sprite(SimSpriteId id) {
+bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
+    return sim_get_sprite_dims_dir(id, 0, out_w, out_h, out_ax, out_ay);
+}
+
+const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4) {
     if (!s_loaded && !sim_sprites_load()) return &s_sprites[0];
     if (id < 0 || id >= SIM_SPR_COUNT) id = (SimSpriteId)0;
-    PackedEntry *e = &s_entries[id];
+    int slot = ((int)id << 2) | (dir4 & 3);
+    PackedEntry *e = &s_entries[slot];
     if (!e->px_dec && e->w > 0 && e->h > 0) {
         size_t n = (size_t)e->w * (size_t)e->h;
         e->px_dec = (uint8_t *)malloc(n);
@@ -1855,44 +2001,44 @@ const SimSprite *sim_get_sprite(SimSpriteId id) {
             rle_decode(e->al_rle, e->al_rle_len, e->al_dec, n);
             free(e->px_rle); e->px_rle = NULL; e->px_rle_len = 0;
             free(e->al_rle); e->al_rle = NULL; e->al_rle_len = 0;
-            s_sprites[id].pixels = e->px_dec;
-            s_sprites[id].alphas = e->al_dec;
+            s_sprites[slot].pixels = e->px_dec;
+            s_sprites[slot].alphas = e->al_dec;
         }
     }
-    return &s_sprites[id];
+    return &s_sprites[slot];
+}
+
+const SimSprite *sim_get_sprite(SimSpriteId id) {
+    return sim_get_sprite_dir(id, 0);
 }
 ''')
 
-    # Save visual preview sheet of the new SimGolf Facilities, Groves, Guests, and 3D Links Golfer!
-    sample_syms = [
-        "SIM_SPR_RESORT_HOTEL", "SIM_SPR_PRO_SHOP", "SIM_SPR_DRIVING_RANGE", "SIM_SPR_TENNIS_COURT",
-        "SIM_SPR_MARINA", "SIM_SPR_POOL_CABANA", "SIM_SPR_WINDMILL", "SIM_SPR_CHAPEL",
-        "SIM_SPR_GAZEBO", "SIM_SPR_CHAMP_STATUE", "SIM_SPR_STONEHENGE", "SIM_SPR_COVERED_BRIDGE",
-        "SIM_SPR_CLOCK_TOWER", "SIM_SPR_HELIPAD", "SIM_SPR_GRANDSTAND", "SIM_SPR_WEEDS",
-        "SIM_SPR_OAK_19", "SIM_SPR_OAK_28", "SIM_SPR_PINE_20", "SIM_SPR_FLOWERING_22",
-        "SIM_SPR_LINKS_GOLFER_0", "SIM_SPR_LINKS_GOLFER_2", "SIM_SPR_LINKS_GOLFER_3", "SIM_SPR_LINKS_GOLFER_5",
-        "SIM_SPR_LINKS_GOLFER_7", "SIM_SPR_LINKS_GOLFER_8", "SIM_SPR_LINKS_GOLFER_11", "SIM_SPR_LINKS_GOLFER_13",
-        "SIM_SPR_GUEST_4", "SIM_SPR_GUEST_11", "SIM_SPR_STAFF_GK_1", "SIM_SPR_STAFF_MARSHAL_0",
+    # Save visual 4-Directional Preview Sheet showing SE / SW / NW / NE side-by-side!
+    dir_showcase = [
+        "SIM_SPR_DANNY_3", "SIM_SPR_GUEST_1", "SIM_SPR_CADDY_0", "SIM_SPR_CARL_0",
+        "SIM_SPR_GOLF_CART_0", "SIM_SPR_BEV_CART_0", "SIM_SPR_RANGER", "SIM_SPR_RESORT_HOTEL",
     ]
     by_sym = {sp["sym"]: sp for sp in sprites}
-    cw, ch = 220, 210
+    cw, ch = 180, 175
     cols = 4
-    rows = (len(sample_syms) + cols - 1) // cols
+    rows = len(dir_showcase)
     sheet = Image.new("RGBA", (cw * cols, (ch + 24) * rows), (42, 108, 54, 255))
     dr = ImageDraw.Draw(sheet)
-    for i, sym in enumerate(sample_syms):
+    dir_names = ["SE (Front-R)", "SW (Front-L)", "NW (Rear-L)", "NE (Rear-R)"]
+    for r_i, sym in enumerate(dir_showcase):
         sp = by_sym[sym]
-        r_i, c_i = divmod(i, cols)
-        x0, y0 = c_i * cw, r_i * (ch + 24)
-        dr.rectangle([x0, y0, x0 + cw, y0 + ch], fill=(54, 128, 64) if ((r_i + c_i) % 2 == 0) else (38, 88, 124))
-        dr.rectangle([x0, y0 + ch, x0 + cw, y0 + ch + 24], fill=(16, 22, 30))
-        im = sp["img"]
-        fit = min((cw - 12) / float(im.width), (ch - 12) / float(im.height), 1.0)
-        pim = im if fit >= 0.99 else im.resize((int(im.width * fit), int(im.height * fit)), Image.Resampling.LANCZOS)
-        sheet.paste(pim, (x0 + (cw - pim.width) // 2, y0 + (ch - pim.height) // 2), pim)
-        dr.text((x0 + 8, y0 + ch + 6), f"{sym[8:]} {sp['w']}x{sp['h']}", fill=(242, 242, 242))
+        for c_i in range(4):
+            d_ent = sp["dirs"][c_i]
+            x0, y0 = c_i * cw, r_i * (ch + 24)
+            dr.rectangle([x0, y0, x0 + cw, y0 + ch], fill=(54, 128, 64) if ((r_i + c_i) % 2 == 0) else (38, 88, 124))
+            dr.rectangle([x0, y0 + ch, x0 + cw, y0 + ch + 24], fill=(16, 22, 30))
+            im = d_ent["img"]
+            fit = min((cw - 14) / float(im.width), (ch - 14) / float(im.height), 1.0)
+            pim = im if fit >= 0.99 else im.resize((int(im.width * fit), int(im.height * fit)), Image.Resampling.LANCZOS)
+            sheet.paste(pim, (x0 + (cw - pim.width) // 2, y0 + (ch - pim.height) // 2), pim)
+            dr.text((x0 + 6, y0 + ch + 6), f"{sym[8:]} {dir_names[c_i]}", fill=(242, 242, 242))
     sheet.save(OUT_PREVIEW)
-    print(f"Saved preview: {OUT_PREVIEW}")
+    print(f"Saved 4-directional preview: {OUT_PREVIEW}")
 
 
 if __name__ == "__main__":

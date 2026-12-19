@@ -68,6 +68,9 @@ bool gpu_save_screenshot_bmp(SDL_Renderer *renderer, int32_t w, int32_t h, const
 SDL_Texture *gpu_get_sprite_texture(SDL_Renderer *renderer, SimSpriteId id,
                                     int32_t *out_w, int32_t *out_h,
                                     int32_t *out_ax, int32_t *out_ay);
+SDL_Texture *gpu_get_sprite_texture_dir(SDL_Renderer *renderer, SimSpriteId id, int dir4,
+                                        int32_t *out_w, int32_t *out_h,
+                                        int32_t *out_ax, int32_t *out_ay);
 SDL_Texture *gpu_get_shadow_texture(void);
 SDL_Texture *gpu_get_glow_texture(void);
 SimSpriteId gpu_feature_to_sprite(FeatureType f, uint8_t variant, CourseTheme theme);

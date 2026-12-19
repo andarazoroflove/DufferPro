@@ -1,20 +1,25 @@
-DUFFER PRO 4.0 (v0.90-noonan) - Portable macOS Edition (Universal 2: Apple Silicon + Intel)
+DUFFER PRO 4.5 (v0.95-noonan) - Portable macOS Edition (Universal 2: Apple Silicon + Intel)
 ============================================================================================
 
 Contents:
-- Duffer_Pro_macOS_Sonoma.zip  : Zipped 'Duffer Pro.app' bundle (all 4x HD sprite/font .pak & physical-modeling audio assets bundled inside Contents/Resources/assets/)
+- Duffer_Pro_macOS_Sonoma.zip  : Zipped 'Duffer Pro.app' bundle (all 3,240 4-directional HD sprite/font .pak & audio assets bundled inside Contents/Resources/assets/)
 - Duffer_Pro_macOS_Portable.zip: Standalone portable folder with run.sh, Frameworks/, and assets/
 
-Gameplay & Controls Highlights:
-- Seamless SimGolf Overview -> Build -> Place Shot -> 3D Links Flow:
-  * Every course starts in the SimGolf Isometric Overview so you can scroll, build 16 4x-detailed Resort Facilities & Landmarks, manage Green Fees & Staff, and customize holes.
-  * Click "PLAY HOLE (PLACE SHOT) >>" to preview a live trajectory arc on the isometric map; click to plant your target shot and switch straight into the 3D Behind-The-Golfer View!
-- 3D Microsoft Links 2003 / PGA 2K Behind-The-Golfer & Aerial Ball Flyover:
-  * Stationary down-the-line 3D golfer addresses the ball, executes a smooth swing, and the 3D camera flies down the fairway tracking the ball until it settles, then switches to the golfer at the ball.
-  * Click "<< OVERHEAD: PLACE SHOT" (or press Tab / O / Right-Click) anytime to jump back to the Overhead View to place your next shot and return to 3D!
-- Authentic Links 2003 / PGA Putting:
-  * Color-coded 3D putting contour grid + flowing break beads, curved putt-break guide + gold aim stake, Feet/Inches/Slope/Break readout, and toggleable REVERSE CAM (C).
-- Save / Load: Ctrl+S (Save) | Ctrl+L (Load) | F11 (Fullscreen) | Esc (Back/Quit).
+What's New in v0.95-noonan:
+- True 4-Directional HD Views (3,240 Directional Sprites = 810 Assets x 4 Views: SE / SW / NW / NE):
+  * Every golfer, guest, caddy, staff member, roaming golf cart, drink cart, ranger cart, and resort building renders in all 4 directions (Front-Right, Front-Left, Rear-Left, Rear-Right) in both Overview and 3D Mode.
+  * Press 'R' (or click ROT:SE/SW/NW/NE) in Build Mode to rotate placed buildings & props.
+- Smooth Championship Course Grading:
+  * Level tee boxes, smooth putting green macro planes with sub-tile Links 2003 break undulations, gently graded fairways, and Bicubic Catmull-Rom 3D terrain smoothing.
+- Metal Hardware-Accelerated "Executive Order II Ultra" 3D Golf Engine:
+  * Full native-resolution GPU-accelerated 3D PBR triangle mesh terrain, 1024x1024 16-material golf surface texture atlas, soft directional canopy shadows, 3D azimuth sun/moon & perspective clouds, 3-tier 3D mountain/mesa horizons, depth-interleaved 4-directional 3D billboards, and dynamic turf/sand/water impact particles.
+- Audio Balance Refinement:
+  * Slightly louder natural breeze ambience with all other environmental sounds preserved.
+
+Controls:
+- Overview: Edge-Scroll / Right-Drag / WASD | R: Rotate Build Item | Click "PLAY HOLE (PLACE SHOT) >>" to enter 3D!
+- 3D Mode : Space (3-Click Swing) | Q/E (Club) | W/S (Power %) | Arrows or Click 3D Turf (Aim) | C (Scout/Reverse Cam) | Tab/O (Overhead Shot Placement)
+- System  : Ctrl+S (Save) | Ctrl+L (Load) | F11 (Fullscreen) | Esc (Back/Quit)
 
 Note if macOS Gatekeeper warns on unsigned downloaded apps:
 Right-click -> Open, or run: xattr -dr com.apple.quarantine "Duffer Pro.app"

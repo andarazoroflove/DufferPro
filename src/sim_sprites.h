@@ -5,6 +5,7 @@
 #include <stdbool.h>
 
 #define SIM_SPR_VARIANTS 32
+#define SIM_SPR_DIR_COUNT 4
 #define SIM_SPR_GUEST_COUNT 32
 #define SIM_SPR_LINKS_GOLFER_COUNT 16
 
@@ -822,6 +823,8 @@ typedef enum {
     SIM_SPR_COUNT = 810
 } SimSpriteId;
 
+#define SIM_SPR_TOTAL_SLOTS (SIM_SPR_COUNT * SIM_SPR_DIR_COUNT)
+
 #define SIM_SPR_PINE SIM_SPR_PINE_0
 #define SIM_SPR_OAK SIM_SPR_OAK_0
 #define SIM_SPR_FLOWERING SIM_SPR_FLOWERING_0
@@ -860,6 +863,8 @@ typedef struct {
 bool sim_sprites_load(void);
 void sim_sprites_free(void);
 const SimSprite *sim_get_sprite(SimSpriteId id);
+const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4);
 bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
+bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay);
 
 #endif /* SIM_SPRITES_H */

@@ -51,13 +51,13 @@ static inline int32_t cur_gh(const GolfState *gs) {
 }
 
 /* ========================================================================= */
-/* GPU SPRITE ATLAS TEXTURES & THEME BACKDROP                                */
+/* GPU 4-DIRECTIONAL SPRITE ATLAS TEXTURES & THEME BACKDROP                  */
 /* ========================================================================= */
-static SDL_Texture *s_spr_tex[SIM_SPR_COUNT];
-static int32_t s_spr_w[SIM_SPR_COUNT];
-static int32_t s_spr_h[SIM_SPR_COUNT];
-static int32_t s_spr_ax[SIM_SPR_COUNT];
-static int32_t s_spr_ay[SIM_SPR_COUNT];
+static SDL_Texture *s_spr_tex[SIM_SPR_COUNT][4];
+static int32_t s_spr_w[SIM_SPR_COUNT][4];
+static int32_t s_spr_h[SIM_SPR_COUNT][4];
+static int32_t s_spr_ax[SIM_SPR_COUNT][4];
+static int32_t s_spr_ay[SIM_SPR_COUNT][4];
 
 static SDL_Texture *s_bg_tex = NULL;
 static CourseTheme s_bg_theme = (CourseTheme)-1;
@@ -120,12 +120,13 @@ static void build_soft_circle_textures(SDL_Renderer *renderer) {
 SDL_Texture *gpu_get_shadow_texture(void) { return s_shadow_tex; }
 SDL_Texture *gpu_get_glow_texture(void)   { return s_glow_tex; }
 
-SDL_Texture *gpu_get_sprite_texture(SDL_Renderer *renderer, SimSpriteId id,
-                                    int32_t *out_w, int32_t *out_h,
-                                    int32_t *out_ax, int32_t *out_ay) {
+SDL_Texture *gpu_get_sprite_texture_dir(SDL_Renderer *renderer, SimSpriteId id, int dir4,
+                                        int32_t *out_w, int32_t *out_h,
+                                        int32_t *out_ax, int32_t *out_ay) {
     if (id < 0 || id >= SIM_SPR_COUNT) return NULL;
-    if (!s_spr_tex[id] && renderer) {
-        const SimSprite *sp = sim_get_sprite(id);
+    int d = dir4 & 3;
+    if (!s_spr_tex[id][d] && renderer) {
+        const SimSprite *sp = sim_get_sprite_dir(id, d);
         if (sp && sp->w > 0 && sp->h > 0 && sp->pixels && sp->alphas && sp->palette) {
             size_t n = (size_t)sp->w * (size_t)sp->h;
             uint32_t *argb = (uint32_t *)malloc(n * sizeof(uint32_t));
@@ -142,19 +143,25 @@ SDL_Texture *gpu_get_sprite_texture(SDL_Renderer *renderer, SimSpriteId id,
                     SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
                 }
                 free(argb);
-                s_spr_tex[id] = tex;
-                s_spr_w[id]   = sp->w;
-                s_spr_h[id]   = sp->h;
-                s_spr_ax[id]  = sp->anchor_x;
-                s_spr_ay[id]  = sp->anchor_y;
+                s_spr_tex[id][d] = tex;
+                s_spr_w[id][d]   = sp->w;
+                s_spr_h[id][d]   = sp->h;
+                s_spr_ax[id][d]  = sp->anchor_x;
+                s_spr_ay[id][d]  = sp->anchor_y;
             }
         }
     }
-    if (out_w)  *out_w  = s_spr_w[id];
-    if (out_h)  *out_h  = s_spr_h[id];
-    if (out_ax) *out_ax = s_spr_ax[id];
-    if (out_ay) *out_ay = s_spr_ay[id];
-    return s_spr_tex[id];
+    if (out_w)  *out_w  = s_spr_w[id][d];
+    if (out_h)  *out_h  = s_spr_h[id][d];
+    if (out_ax) *out_ax = s_spr_ax[id][d];
+    if (out_ay) *out_ay = s_spr_ay[id][d];
+    return s_spr_tex[id][d];
+}
+
+SDL_Texture *gpu_get_sprite_texture(SDL_Renderer *renderer, SimSpriteId id,
+                                    int32_t *out_w, int32_t *out_h,
+                                    int32_t *out_ax, int32_t *out_ay) {
+    return gpu_get_sprite_texture_dir(renderer, id, 0, out_w, out_h, out_ax, out_ay);
 }
 
 static bool upload_sprites(SDL_Renderer *renderer) {
@@ -252,7 +259,9 @@ void gpu_render_shutdown(GpuRenderContext *rc) {
     if (s_shadow_tex) { SDL_DestroyTexture(s_shadow_tex); s_shadow_tex = NULL; }
     if (s_glow_tex) { SDL_DestroyTexture(s_glow_tex); s_glow_tex = NULL; }
     for (int i = 0; i < SIM_SPR_COUNT; ++i) {
-        if (s_spr_tex[i]) { SDL_DestroyTexture(s_spr_tex[i]); s_spr_tex[i] = NULL; }
+        for (int d = 0; d < 4; ++d) {
+            if (s_spr_tex[i][d]) { SDL_DestroyTexture(s_spr_tex[i][d]); s_spr_tex[i][d] = NULL; }
+        }
     }
     ui_font_shutdown();
     sim_sprites_free();
@@ -664,16 +673,15 @@ static void draw_pill_button(SDL_Renderer *r, int x, int y, int w, int h, const 
                  250, 252, 255, 255, true);
 }
 
-static void draw_sprite_scaled(const GpuRenderContext *rc, SimSpriteId id, float foot_sx, float foot_sy,
-                               float scale, bool cast_shadow, bool flip_x) {
+static void draw_sprite_dir(const GpuRenderContext *rc, SimSpriteId id, int dir4,
+                            float foot_sx, float foot_sy, float scale, bool cast_shadow) {
     if (id < 0 || id >= SIM_SPR_COUNT) return;
     int32_t sw = 0, sh = 0, sax = 0, say = 0;
-    SDL_Texture *tex = gpu_get_sprite_texture(rc->renderer, id, &sw, &sh, &sax, &say);
+    SDL_Texture *tex = gpu_get_sprite_texture_dir(rc->renderer, id, dir4 & 3, &sw, &sh, &sax, &say);
     if (!tex || sw <= 0 || sh <= 0) return;
     float dw = (float)sw * scale;
     float dh = (float)sh * scale;
-    float dx = flip_x ? (foot_sx - (float)(sw - 1 - sax) * scale)
-                      : (foot_sx - (float)sax * scale);
+    float dx = foot_sx - (float)sax * scale;
     float dy = foot_sy - (float)say * scale;
 
     if (dx + dw < -16 || dy + dh < -16 || dx > (float)rc->width + 16 || dy > (float)rc->height + 16) return;
@@ -689,8 +697,7 @@ static void draw_sprite_scaled(const GpuRenderContext *rc, SimSpriteId id, float
     }
 
     SDL_Rect dst = { (int)lroundf(dx), (int)lroundf(dy), (int)lroundf(dw), (int)lroundf(dh) };
-    SDL_RenderCopyEx(rc->renderer, tex, NULL, &dst, 0.0, NULL,
-                     flip_x ? SDL_FLIP_HORIZONTAL : SDL_FLIP_NONE);
+    SDL_RenderCopy(rc->renderer, tex, NULL, &dst);
 }
 
 static void draw_speech_bubble_hd(const GpuRenderContext *rc, float cx, float top_y, const char *msg, Uint8 tr, Uint8 tg, Uint8 tb) {
@@ -736,7 +743,7 @@ static void draw_flagstick(const GpuRenderContext *rc, float fx, float fy, bool 
     else             fill_rect(rc->renderer, ix + 2, iy - ph + 2, fw, fh, 242, 198, 56, 235);
     if (hole_num > 0 && z >= 0.45f) {
         char nb[16];
-        snprintf(nb, sizeof(nb), "%d", hole_num & 99);
+        snprintf(nb, sizeof(nb), "%d", hole_num % 100);
         ui_font_draw(rc->renderer, UI_FONT_SM, ix + 5, iy - ph, nb, 255, 255, 255, 255, true);
     }
 }
@@ -748,7 +755,7 @@ typedef enum {
     GD_CLUBHOUSE, GD_BRIDGE, GD_FEATURE, GD_FLAG, GD_SPEC, GD_CADDY,
     GD_GOLFER, GD_RIVAL, GD_BALL, GD_BEV, GD_CARL, GD_SHACK_KID,
     GD_FESTIVAL_GOER, GD_BURNING_MAN, GD_GOPHER, GD_GOPHER_HOLE, GD_RANGER,
-    GD_SIM_GUEST, GD_SIM_STAFF
+    GD_SIM_GUEST, GD_SIM_STAFF, GD_SIM_CART
 } GpuDrawType;
 
 typedef struct {
@@ -912,7 +919,9 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 gpu_grid_to_screen(rc, x, y, t->elevation, &sx, &sy);
                 sy += (float)TILE_HALF_H * z;
                 if (sx > -cull_pad && sx < rc->width + cull_pad && sy > -cull_pad && sy < rc->height + cull_pad) {
-                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 8, GD_BRIDGE, x, y, 0, sx, sy };
+                    int bdir = ((x > 0 && gs->grid[x - 1][y].surface != SURF_WATER) ||
+                                (x + 1 < gw && gs->grid[x + 1][y].surface != SURF_WATER)) ? 0 : 1;
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 8, GD_BRIDGE, x, y, bdir, sx, sy };
                 }
             }
             if (t->feature == FEAT_NONE) continue;
@@ -922,7 +931,8 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                     gpu_grid_to_screen(rc, gs->clubhouse_gx + 1, gs->clubhouse_gy + 1,
                                        gs->grid[gs->clubhouse_gx][gs->clubhouse_gy].elevation, &sx, &sy);
                     sy += (float)(TILE_HALF_H + 14) * z;
-                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18, GD_CLUBHOUSE, x, y, 0, sx, sy };
+                    int ch_dir = (int)golf_tile_get_dir4(gs->grid[gs->clubhouse_gx][gs->clubhouse_gy].variant);
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (gs->clubhouse_gx + gs->clubhouse_gy + 2) * 32 + 18, GD_CLUBHOUSE, x, y, ch_dir, sx, sy };
                     ch_added = true;
                 }
                 continue;
@@ -932,7 +942,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 gpu_grid_to_screen(rc, x, y, t->elevation, &sx, &sy);
                 sy += (float)TILE_HALF_H * z;
                 if (sx > -cull_pad && sx < rc->width + cull_pad && sy > -cull_pad && sy < rc->height + cull_pad) {
-                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 16, GD_FEATURE, x, y, (t->feature << 8) | (t->variant & 31), sx, sy };
+                    s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ (x + y) * 32 + 16, GD_FEATURE, x, y, (t->feature << 8) | t->variant, sx, sy };
                 }
             }
         }
@@ -1015,32 +1025,39 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
         gpu_world_to_screen_fixed(rc, gs->staff[s_i].x, gs->staff[s_i].y, gs->staff[s_i].current_z, &sx, &sy);
         s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->staff[s_i].x + gs->staff[s_i].y, TO_FIXED(32))) + 5, GD_SIM_STAFF, 0, 0, s_i, sx, sy };
     }
+    for (int c_i = 0; c_i < MAX_SIM_CARTS && s_gdraw_cnt < MAX_GDRAW; ++c_i) {
+        if (!gs->sim_carts[c_i].active) continue;
+        float sx, sy;
+        gpu_world_to_screen_fixed(rc, gs->sim_carts[c_i].x, gs->sim_carts[c_i].y, gs->sim_carts[c_i].current_z, &sx, &sy);
+        s_gdraw[s_gdraw_cnt++] = (GpuDrawItem){ FROM_FIXED(FMUL(gs->sim_carts[c_i].x + gs->sim_carts[c_i].y, TO_FIXED(32))) + 7, GD_SIM_CART, 0, 0, c_i, sx, sy };
+    }
 #endif
 
     qsort(s_gdraw, (size_t)s_gdraw_cnt, sizeof(GpuDrawItem), cmp_gdraw);
 
-    /* 4. Render Sorted 2x-HD Entities */
+    /* 4. Render Sorted 2x-HD 4-Directional Entities */
     for (int i = 0; i < s_gdraw_cnt; ++i) {
         const GpuDrawItem *it = &s_gdraw[i];
         switch (it->type) {
             case GD_CLUBHOUSE:
-                draw_sprite_scaled(rc, (gs->theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE, it->fx, it->fy, z, true, false);
+                draw_sprite_dir(rc, (gs->theme == THEME_VALKENVANIA) ? SIM_SPR_CASTLE : SIM_SPR_CLUBHOUSE, it->data & 3, it->fx, it->fy, z, true);
                 break;
             case GD_BRIDGE:
-                draw_sprite_scaled(rc, SIM_SPR_BRIDGE, it->fx, it->fy + 6 * z, z, false, false);
+                draw_sprite_dir(rc, SIM_SPR_BRIDGE, it->data & 3, it->fx, it->fy + 6 * z, z, false);
                 break;
             case GD_FEATURE: {
                 int feat = it->data >> 8;
-                int var = it->data & 31;
+                int var  = it->data & 31;
+                int dir4 = (it->data >> 5) & 3;
                 SimSpriteId sid = feature_to_sprite(gs->theme, feat, var);
-                draw_sprite_scaled(rc, sid, it->fx, it->fy, z, true, false);
+                draw_sprite_dir(rc, sid, dir4, it->fx, it->fy, z, true);
                 if (feat == FEAT_FOUNTAIN) {
                     /* Animated shimmering plume */
                     int ph = (int)((26 + ((rc->tick_count / 3) % 8)) * z);
                     fill_rect(rc->renderer, (int)it->fx - 2, (int)(it->fy - 38 * z) - ph, 4, ph, 224, 248, 255, 200);
                 } else if (feat == FEAT_CADDY_SHACK) {
-                    draw_sprite_scaled(rc, gs->gumball_knocked ? SIM_SPR_GUMBALL_DOWN : SIM_SPR_GUMBALL_UP,
-                                       it->fx + 52 * z, it->fy + 12 * z, z, true, false);
+                    draw_sprite_dir(rc, gs->gumball_knocked ? SIM_SPR_GUMBALL_DOWN : SIM_SPR_GUMBALL_UP,
+                                    dir4, it->fx + 52 * z, it->fy + 12 * z, z, true);
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 10 * z),
                                           "CADDY SHACK", 255, 228, 128, 255, true);
                     if (gs->shack_quote_timer > 0 && gs->shack_quote_text[0]) {
@@ -1058,7 +1075,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 const SpectatorEntity *sp = &gs->spectators[it->data];
                 int sv = (it->data * 3 + sp->shirt_color_idx) % 24;
                 float bob = ((sp->state == SPEC_STATE_CHEERING || sp->state == SPEC_STATE_CLAPPING) && ((sp->anim_frame / 2) & 1)) ? -4.0f * z : 0.0f;
-                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), it->fx, it->fy + bob, z, true, sp->facing_angle >= 128);
+                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_SPEC_0 + sv), (int)golf_angle_to_dir4(sp->facing_angle), it->fx, it->fy + bob, z, true);
                 break;
             }
             case GD_CADDY: {
@@ -1066,7 +1083,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 float bob = 0;
                 if (gs->caddy.state == CADDY_STATE_FOLLOWING) { cid = SIM_SPR_CADDY_1; bob = ((gs->caddy.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
                 else if (gs->caddy.state == CADDY_STATE_CELEBRATING) { cid = SIM_SPR_CADDY_3; bob = (gs->caddy.walk_anim_frame & 1) ? -4.0f * z : 0; }
-                draw_sprite_scaled(rc, cid, it->fx, it->fy + bob, z, true, gs->caddy.facing_angle >= 128);
+                draw_sprite_dir(rc, cid, (int)golf_angle_to_dir4(gs->caddy.facing_angle), it->fx, it->fy + bob, z, true);
                 break;
             }
             case GD_GOLFER: {
@@ -1075,7 +1092,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 if (gs->golfer.state == GOLFER_STATE_WALKING) { gid = SIM_SPR_DANNY_3; bob = ((gs->golfer.walk_anim_frame / 2) & 1) ? -3.0f * z : 0; }
                 else if (gs->golfer.state == GOLFER_STATE_JUMPING) gid = SIM_SPR_DANNY_2;
                 else if (gs->golfer.state == GOLFER_STATE_SWINGING) gid = (((rc->tick_count / 5) % 4) < 2) ? SIM_SPR_DANNY_1 : SIM_SPR_DANNY_2;
-                draw_sprite_scaled(rc, gid, it->fx, it->fy + bob, z, true, gs->golfer.facing_angle >= 128);
+                draw_sprite_dir(rc, gid, (int)golf_angle_to_dir4(gs->golfer.facing_angle), it->fx, it->fy + bob, z, true);
                 ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 6 * z), "Danny", 148, 255, 168, 255, true);
                 draw_mood_badge_hd(rc->renderer, it->fx, it->fy - 102 * z + bob, gs->golfer_mood);
                 if (gs->golfer_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 116 * z + bob, gs->golfer_speech, 255, 255, 255);
@@ -1083,9 +1100,9 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
             }
             case GD_RIVAL: {
                 const RivalGolfer *rv = &gs->rivals[it->data];
-                SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + (it->data & 3));
+                SimSpriteId rid = (SimSpriteId)(SIM_SPR_RIVAL_0 + (it->data & 15));
                 float bob = (rv->state == RIVAL_STATE_WALKING && ((rv->walk_frame / 2) & 1)) ? -3.0f * z : 0;
-                draw_sprite_scaled(rc, rid, it->fx, it->fy + bob, z, true, (rv->facing_angle >= 128) ^ (it->data == 4));
+                draw_sprite_dir(rc, rid, (int)golf_angle_to_dir4(rv->facing_angle), it->fx, it->fy + bob, z, true);
                 if (rv->speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 112 * z + bob, rv->speech_text, 255, 240, 175);
                 break;
             }
@@ -1106,22 +1123,24 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 break;
             }
             case GD_BEV:
-                draw_sprite_scaled(rc, SIM_SPR_BEV_CART, it->fx, it->fy, z, true, false);
+                draw_sprite_dir(rc, SIM_SPR_BEV_CART, (int)golf_angle_to_dir4(gs->bev_cart.facing_angle), it->fx, it->fy, z, true);
                 if (gs->bev_cart.speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 106 * z, "Cold Drinks!", 255, 215, 225);
                 break;
-            case GD_CARL:
+            case GD_CARL: {
+                int cdir = (int)golf_angle_to_dir4(gs->carl.facing_angle);
                 if (gs->theme == THEME_VALKENVANIA) {
-                    draw_sprite_scaled(rc, SIM_SPR_ASH, it->fx, it->fy, z, true, false);
+                    draw_sprite_dir(rc, SIM_SPR_ASH, cdir, it->fx, it->fy, z, true);
                 } else if (gs->theme == THEME_LA_PLAYA) {
-                    draw_sprite_scaled(rc, SIM_SPR_RANGER, it->fx, it->fy, z, true, false);
+                    draw_sprite_dir(rc, SIM_SPR_RANGER, cdir, it->fx, it->fy, z, true);
                 } else {
                     SimSpriteId cid = (gs->carl.state == CARL_STATE_CELEBRATING) ? SIM_SPR_CARL_3 :
                                       (gs->carl.state == CARL_STATE_HOSE_SPRAY) ? SIM_SPR_CARL_2 :
                                       (gs->carl.state == CARL_STATE_DYNAMITE_PLANT || gs->carl.state == CARL_STATE_DYNAMITE_PLUNGE) ? SIM_SPR_CARL_1 : SIM_SPR_CARL_0;
-                    draw_sprite_scaled(rc, cid, it->fx, it->fy, z, true, false);
+                    draw_sprite_dir(rc, cid, cdir, it->fx, it->fy, z, true);
                 }
                 if (gs->carl_speech_timer > 0) draw_speech_bubble_hd(rc, it->fx, it->fy - 110 * z, gs->carl_speech, 255, 240, 145);
                 break;
+            }
             case GD_SHACK_KID: {
                 const ShackKidEntity *kid = &gs->shack_kids[it->data];
                 SimSpriteId kid_id = (SimSpriteId)(SIM_SPR_SHACK_KID_0 + (it->data & 3));
@@ -1131,7 +1150,7 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                     kid_id = jab ? SIM_SPR_SHACK_KID_1 : SIM_SPR_SHACK_KID_3;
                     jx = jab ? -4.0f * z : 4.0f * z;
                 }
-                draw_sprite_scaled(rc, kid_id, it->fx + jx, it->fy, z, true, (it->data & 1) == 1);
+                draw_sprite_dir(rc, kid_id, (int)golf_angle_to_dir4(kid->facing_angle), it->fx + jx, it->fy, z, true);
                 if (kid->state == SHACK_KID_FIGHTING && ((kid->anim_frame / 6) % 2 == 0)) {
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy - 98 * z), "*POW!*", 255, 232, 72, 255, true);
                 }
@@ -1145,25 +1164,25 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                     SDL_Rect gd = { (int)it->fx - gs_sz / 2, (int)(it->fy - 110 * z) - gs_sz / 2, gs_sz, gs_sz };
                     SDL_RenderCopy(rc->renderer, s_glow_tex, NULL, &gd);
                 }
-                draw_sprite_scaled(rc, SIM_SPR_BURNING_MAN, it->fx, it->fy, z, true, false);
+                draw_sprite_dir(rc, SIM_SPR_BURNING_MAN, 0, it->fx, it->fy, z, true);
                 ui_font_draw_centered(rc->renderer, UI_FONT_MD, (int)it->fx, (int)(it->fy + 12 * z), "THE MAN BURNS!", 255, 224, 96, 255, true);
                 break;
             }
             case GD_FESTIVAL_GOER: {
                 const FestivalGoerEntity *fg = &gs->festival_goers[it->data];
                 float bounce = fg->dancing ? (((fg->anim_frame / 4) & 1) ? -5.0f * z : 0) : 0;
-                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 3)), it->fx, it->fy + bounce, z, true, (it->data & 1) != 0);
+                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_FESTIVAL_GOER_0 + (it->data & 15)), (int)golf_angle_to_dir4(fg->facing_angle), it->fx, it->fy + bounce, z, true);
                 break;
             }
             case GD_RANGER:
-                draw_sprite_scaled(rc, SIM_SPR_RANGER, it->fx, it->fy, z, true, false);
+                draw_sprite_dir(rc, SIM_SPR_RANGER, (int)golf_angle_to_dir4(gs->ranger.facing_angle), it->fx, it->fy, z, true);
                 ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 8 * z), "RANGER", 255, 232, 92, 255, true);
                 break;
 #if !defined(GBA_BUILD)
             case GD_SIM_GUEST: {
                 const SimGuest *g = &gs->guests[it->data];
                 float bob = ((g->anim_frame / 6) & 1) ? -2.0f * z : 0.0f;
-                draw_sprite_scaled(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)), it->fx, it->fy + bob, z, true, (it->data & 1) != 0);
+                draw_sprite_dir(rc, (SimSpriteId)(SIM_SPR_GUEST_0 + (g->sprite_idx & 31u)), (int)golf_angle_to_dir4(g->facing_angle), it->fx, it->fy + bob, z, true);
                 if (z >= 0.52f) {
                     ui_font_draw_centered(rc->renderer, UI_FONT_SM, (int)it->fx, (int)(it->fy + 5 * z),
                                           g->name, g->is_vip ? 255 : 210, g->is_vip ? 218 : 234, g->is_vip ? 92 : 252, 230, true);
@@ -1177,10 +1196,16 @@ void gpu_render_world(GpuRenderContext *rc, const GolfState *gs) {
                 const SimStaff *sf = &gs->staff[it->data];
                 float bob = ((sf->anim_frame / 5) & 1) ? -2.0f * z : 0.0f;
                 SimSpriteId sid = (SimSpriteId)((sf->type == STAFF_MARSHAL ? SIM_SPR_STAFF_MARSHAL_0 : SIM_SPR_STAFF_GK_0) + (sf->sprite_variant & 7u));
-                draw_sprite_scaled(rc, sid, it->fx, it->fy + bob, z, true, false);
+                draw_sprite_dir(rc, sid, (int)golf_angle_to_dir4(sf->facing_angle), it->fx, it->fy + bob, z, true);
                 if (sf->speech_timer > 0 && sf->speech_text[0]) {
                     draw_speech_bubble_hd(rc, it->fx, it->fy - 100 * z + bob, sf->speech_text, 172, 255, 196);
                 }
+                break;
+            }
+            case GD_SIM_CART: {
+                const SimCartEntity *ct = &gs->sim_carts[it->data];
+                SimSpriteId sid = (SimSpriteId)(SIM_SPR_GOLF_CART_0 + (ct->variant & 31u));
+                draw_sprite_dir(rc, sid, (int)golf_angle_to_dir4(ct->facing_angle), it->fx, it->fy, z, true);
                 break;
             }
 #endif
@@ -1646,7 +1671,7 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
             draw_rect_border(r, bx, dock_y + 8, slot_w - 4, 84, sel ? 250 : 88, sel ? 218 : 118, sel ? 104 : 150, 240);
             SimSpriteId sid = tool_thumb_sprite(bt, gs->theme);
             int32_t sw = 0, sh = 0;
-            SDL_Texture *ttex = (sid < SIM_SPR_COUNT) ? gpu_get_sprite_texture(r, sid, &sw, &sh, NULL, NULL) : NULL;
+            SDL_Texture *ttex = (sid < SIM_SPR_COUNT) ? gpu_get_sprite_texture_dir(r, sid, gs->build_dir4, &sw, &sh, NULL, NULL) : NULL;
             if (ttex && sw > 0 && sh > 0) {
                 float sc = 42.0f / (float)((sw > sh) ? sw : sh);
                 if (sc > 1.0f) sc = 1.0f;
@@ -1674,11 +1699,13 @@ void gpu_render_hud(GpuRenderContext *rc, const GolfState *gs) {
             ui_font_draw_centered(r, UI_FONT_SM, bx + (slot_w - 4) / 2, dock_y + 72,
                                   cstr, 138, 238, 152, 240, true);
         }
-        /* Right Controls: PLAY HOLE (PLACE SHOT) + Harmonious Mix / Brush Size */
+        /* Right Controls: PLAY HOLE (PLACE SHOT) + Harmonious Mix / Brush Size / 4-Dir Rotate */
         draw_pill_button(r, W - 234, dock_y - 34, 214, 28, "PLAY HOLE (PLACE SHOT) >>", true, false, 42, 158, 82);
-        draw_pill_button(r, W - 234, dock_y + 10, 214, 30,
-                         gs->harmonious_build ? "HARMONIOUS MIX: ON" : "HARMONIOUS MIX: OFF",
+        draw_pill_button(r, W - 234, dock_y + 10, 146, 30,
+                         gs->harmonious_build ? "HARMONIOUS: ON" : "HARMONIOUS: OFF",
                          gs->harmonious_build, false, 48, 146, 86);
+        static const char *rot_tags[4] = { "ROT:SE", "ROT:SW", "ROT:NW", "ROT:NE" };
+        draw_pill_button(r, W - 84,  dock_y + 10, 64, 30, rot_tags[gs->build_dir4 & 3], gs->build_dir4 != 0, false, 154, 112, 42);
         draw_pill_button(r, W - 234, dock_y + 50, 68, 28, "1x1", gs->brush_size == 1, false, 52, 122, 178);
         draw_pill_button(r, W - 161, dock_y + 50, 68, 28, "2x2", gs->brush_size == 2, false, 52, 122, 178);
         draw_pill_button(r, W - 88,  dock_y + 50, 68, 28, "3x3", gs->brush_size == 3, false, 52, 122, 178);
@@ -1782,16 +1809,16 @@ void gpu_render_splash(GpuRenderContext *rc, const GolfState *gs) {
     }
 
     /* 3. Live Late-2010s HD Resort Diorama Assets */
-    draw_sprite_scaled(rc, SIM_SPR_WINDMILL,     (float)(W * 0.11f), (float)(sky_h + 44), 0.78f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_OAK_19,       (float)(W * 0.23f), (float)(sky_h + 72), 0.96f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_CLUBHOUSE,    (float)(W * 0.50f), (float)(sky_h + 62), 0.98f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_RESORT_HOTEL, (float)(W * 0.81f), (float)(sky_h + 56), 0.76f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_PINE_20,      (float)(W * 0.90f), (float)(sky_h + 66), 0.90f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_FLOWERING_22, (float)(W * 0.34f), (float)(sky_h + 88), 0.88f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_GAZEBO,       (float)(W * 0.66f), (float)(sky_h + 86), 0.86f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_DANNY_2,      (float)(W * 0.29f), (float)(H - 196),    1.35f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_CADDY_0,      (float)(W * 0.23f), (float)(H - 188),    1.28f, true, false);
-    draw_sprite_scaled(rc, SIM_SPR_BEV_CART,     (float)(W * 0.73f), (float)(H - 190),    1.32f, true, false);
+    draw_sprite_dir(rc, SIM_SPR_WINDMILL,     0, (float)(W * 0.11f), (float)(sky_h + 44), 0.78f, true);
+    draw_sprite_dir(rc, SIM_SPR_OAK_19,       0, (float)(W * 0.23f), (float)(sky_h + 72), 0.96f, true);
+    draw_sprite_dir(rc, SIM_SPR_CLUBHOUSE,    0, (float)(W * 0.50f), (float)(sky_h + 62), 0.98f, true);
+    draw_sprite_dir(rc, SIM_SPR_RESORT_HOTEL, 0, (float)(W * 0.81f), (float)(sky_h + 56), 0.76f, true);
+    draw_sprite_dir(rc, SIM_SPR_PINE_20,      0, (float)(W * 0.90f), (float)(sky_h + 66), 0.90f, true);
+    draw_sprite_dir(rc, SIM_SPR_FLOWERING_22, 0, (float)(W * 0.34f), (float)(sky_h + 88), 0.88f, true);
+    draw_sprite_dir(rc, SIM_SPR_GAZEBO,       0, (float)(W * 0.66f), (float)(sky_h + 86), 0.86f, true);
+    draw_sprite_dir(rc, SIM_SPR_DANNY_2,      0, (float)(W * 0.29f), (float)(H - 196),    1.35f, true);
+    draw_sprite_dir(rc, SIM_SPR_CADDY_0,      0, (float)(W * 0.23f), (float)(H - 188),    1.28f, true);
+    draw_sprite_dir(rc, SIM_SPR_BEV_CART,     1, (float)(W * 0.73f), (float)(H - 190),    1.32f, true);
 
     /* 4. Embossed Metallic Gold Title Crest */
     int crest_w = 610, crest_h = 132, crest_x = W / 2 - crest_w / 2, crest_y = 62;
@@ -1878,8 +1905,8 @@ void gpu_render_setup(GpuRenderContext *rc, const GolfState *gs) {
         fill_rect(r, tx, ty, tw, th, sel ? 34 : 18, sel ? 62 : 28, sel ? 88 : 44, 245);
         draw_rect_border(r, tx, ty, tw, th, sel ? 252 : 92, sel ? 218 : 122, sel ? 108 : 158, 255);
         if (sel) draw_rect_border(r, tx + 1, ty + 1, tw - 2, th - 2, 252, 218, 108, 255);
-        draw_sprite_scaled(rc, t_prev[t][1], (float)(tx + 72),  (float)(ty + 138), 0.62f, false, false);
-        draw_sprite_scaled(rc, t_prev[t][0], (float)(tx + 174), (float)(ty + 142), 0.48f, false, false);
+        draw_sprite_dir(rc, t_prev[t][1], 0, (float)(tx + 72),  (float)(ty + 138), 0.62f, false);
+        draw_sprite_dir(rc, t_prev[t][0], 0, (float)(tx + 174), (float)(ty + 142), 0.48f, false);
         ui_font_draw_centered(r, UI_FONT_MD, tx + tw / 2, ty + 150, t_names[t], sel ? 255 : 226, sel ? 228 : 234, sel ? 120 : 244, 255, true);
         ui_font_draw_centered(r, UI_FONT_SM, tx + tw / 2, ty + 176, t_subs[t], 188, 208, 232, 255, true);
     }

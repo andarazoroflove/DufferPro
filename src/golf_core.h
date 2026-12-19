@@ -12,9 +12,31 @@
  * - Rollover: When reaching x.x.99, increment middle step (e.g., 0.7.99 -> 0.8.0)
  * - Formal Releases: Published strictly on multiples of 5 (0.7.5, 0.7.10, 0.7.15...)
  */
-#define DUFFER_VERSION      "0.90-noonan"
-#define DUFFER_VERSION_NAME "0.90-noonan"
-#define DUFFER_SEMVER       "0.9.0"
+#define DUFFER_VERSION      "0.95-noonan"
+#define DUFFER_VERSION_NAME "0.95-noonan"
+#define DUFFER_SEMVER       "0.9.5"
+
+/* Canonical 4-Directional Sprite Views (Equal 4 views for EVERY sprite in Overview & 3D Ultra!) */
+typedef enum {
+    SPR_DIR_SE    = 0, /* Front-Right (+X grid / Down-Right isometric) */
+    SPR_DIR_SW    = 1, /* Front-Left  (+Y grid / Down-Left isometric)  */
+    SPR_DIR_NW    = 2, /* Back-Left   (-X grid / Up-Left isometric)    */
+    SPR_DIR_NE    = 3, /* Back-Right  (-Y grid / Up-Right isometric)   */
+    SPR_DIR_COUNT = 4
+} SpriteDir4;
+
+static inline SpriteDir4 golf_angle_to_dir4(uint8_t angle) {
+    return (SpriteDir4)((((int)angle + 32) >> 6) & 3);
+}
+static inline uint8_t golf_tile_get_variant(uint8_t raw_var) {
+    return raw_var & 31u;
+}
+static inline SpriteDir4 golf_tile_get_dir4(uint8_t raw_var) {
+    return (SpriteDir4)((raw_var >> 5) & 3u);
+}
+static inline uint8_t golf_tile_pack_var_dir(uint8_t var32, uint8_t dir4) {
+    return (uint8_t)((var32 & 31u) | ((dir4 & 3u) << 5));
+}
 
 /* Grid Dimensions (compact on bare-metal GBA, 96x96 giant resort on desktop/handheld) */
 #if defined(GBA_BUILD)
@@ -446,6 +468,7 @@ typedef struct {
     fixed current_z;
     int32_t gx, gy;            /* Current tile */
     GopherState state;
+    uint8_t facing_angle;
     int32_t anim_frame;        /* Frame index: 0..3 */
     int32_t timer;             /* Ticks in current state */
     int32_t pop_cooldown;      /* Ticks until next random pop-up */
@@ -478,6 +501,7 @@ typedef struct {
     int32_t target_gx, target_gy;/* Target gopher hole */
     CarlState state;
     CarlAttackType attack_type;
+    uint8_t facing_angle;
     int32_t timer;              /* Ticks in current phase */
     int32_t anim_frame;         /* Animation frame */
     bool active;
@@ -547,6 +571,7 @@ typedef struct {
     uint32_t shirt_color;
     uint32_t hat_color;
     ShackKidState state;
+    uint8_t facing_angle;
     int32_t timer;
     int32_t anim_frame;
     int32_t partner_idx;
@@ -562,6 +587,7 @@ typedef struct {
     uint32_t shirt_color;
     uint32_t hat_color;
     uint32_t glow_color;
+    uint8_t facing_angle;
     int32_t anim_frame;
     int32_t wait_timer;
     bool dancing;
@@ -660,6 +686,7 @@ typedef struct {
 #if !defined(GBA_BUILD)
 #define MAX_SIM_GUESTS   14
 #define MAX_SIM_STAFF    10
+#define MAX_SIM_CARTS     6
 #define MAX_CASH_FLOATS  12
 
 typedef enum {
@@ -673,12 +700,24 @@ typedef struct {
     fixed x, y, current_z;
     fixed target_x, target_y;
     int32_t target_gx, target_gy;
+    uint8_t facing_angle;
     int32_t anim_frame;
     int32_t timer;
     uint8_t sprite_variant;
     char speech_text[36];
     int32_t speech_timer;
 } SimStaff;
+
+typedef struct {
+    bool active;
+    fixed x, y, current_z;
+    fixed target_x, target_y;
+    fixed speed;
+    uint8_t facing_angle;
+    uint8_t variant;       /* 0..31 -> SIM_SPR_GOLF_CART_0..31 */
+    int32_t hole_idx;
+    int32_t wait_timer;
+} SimCartEntity;
 
 typedef enum {
     GUEST_WALK_TO_TEE = 0,
@@ -706,6 +745,7 @@ typedef struct {
     int32_t skill_imag;     /* 1..10 */
     int32_t timer;
     int32_t anim_frame;
+    uint8_t facing_angle;
     uint8_t sprite_idx;     /* 0..31 -> SIM_SPR_GUEST_0..31 */
     char thought[56];
     int32_t thought_timer;
@@ -790,6 +830,7 @@ typedef struct {
     BuildTool current_tool;
     EditPhase edit_phase;   /* Choosing item vs Placing on map */
     int32_t brush_size;     /* 1 or 2 */
+    uint8_t build_dir4;     /* 0..3 active placement rotation (SPR_DIR_SE..NE) */
     
     /* Player in Play Mode + PGA 2K / Microsoft Links 3D Controls */
     PlayCameraMode play_cam_mode;
@@ -830,6 +871,8 @@ typedef struct {
     int32_t skill_points;        /* Unspent upgrade points */
     SimGuest guests[MAX_SIM_GUESTS];
     SimStaff staff[MAX_SIM_STAFF];
+    SimCartEntity sim_carts[MAX_SIM_CARTS];
+    int16_t smooth_elev_q8[GRID_W][GRID_H]; /* Continuous relaxed Q8.8 golf grading heightfield */
     int32_t greenskeeper_count;
     int32_t marshal_count;
     CashFloat cash_floats[MAX_CASH_FLOATS];
@@ -983,5 +1026,7 @@ void golf_nudge_aim_fine(GolfState *gs, int32_t dir, bool fine);
 int32_t golf_get_lie_quality_pct(SurfaceType surf);
 fixed golf_get_green_undulation_fixed(const GolfState *gs, fixed fx, fixed fy);
 fixed golf_get_ground_z_smooth(const GolfState *gs, float wx, float wy);
+void golf_smooth_course_grading(GolfState *gs);
+void golf_rotate_build_dir(GolfState *gs);
 
 #endif /* GOLF_CORE_H */

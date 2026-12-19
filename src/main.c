@@ -319,9 +319,14 @@ static bool handle_overview_hud_click(int mx, int my) {
             }
             return true;
         }
-        if (mx >= W - 234 && mx <= W - 20 && my >= dock_y + 10 && my <= dock_y + 40) {
+        if (mx >= W - 234 && mx <= W - 88 && my >= dock_y + 10 && my <= dock_y + 40) {
             s_gs.harmonious_build = !s_gs.harmonious_build;
             golf_set_banner(&s_gs, s_gs.harmonious_build ? "HARMONIOUS MIX: ON (32-variant groves!)" : "HARMONIOUS MIX: OFF", 90);
+            golf_audio_play_sfx(SFX_UI_CLICK);
+            return true;
+        }
+        if (mx >= W - 84 && mx <= W - 20 && my >= dock_y + 10 && my <= dock_y + 40) {
+            golf_rotate_build_dir(&s_gs);
             golf_audio_play_sfx(SFX_UI_CLICK);
             return true;
         }
@@ -565,6 +570,12 @@ int main(int argc, char *argv[]) {
                         case SDLK_e: golf_change_club(&s_gs, -1); break;
                         case SDLK_MINUS: set_zoom_idx(s_zoom_idx - 1); break;
                         case SDLK_EQUALS: set_zoom_idx(s_zoom_idx + 1); break;
+                        case SDLK_r:
+                            if (s_gs.mode == MODE_BUILD) {
+                                golf_rotate_build_dir(&s_gs);
+                                golf_audio_play_sfx(SFX_UI_CLICK);
+                            }
+                            break;
                         case SDLK_h: case SDLK_HOME: center_on_tee(); break;
                         case SDLK_m: s_rc.show_minimap = !s_rc.show_minimap; break;
                         case SDLK_l: s_rc.show_leaderboard = !s_rc.show_leaderboard; break;

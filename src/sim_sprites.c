@@ -17,8 +17,8 @@ typedef struct {
     uint8_t  *al_dec;
 } PackedEntry;
 
-static PackedEntry s_entries[SIM_SPR_COUNT];
-static SimSprite   s_sprites[SIM_SPR_COUNT];
+static PackedEntry s_entries[SIM_SPR_TOTAL_SLOTS];
+static SimSprite   s_sprites[SIM_SPR_TOTAL_SLOTS];
 static bool        s_loaded = false;
 
 static void rle_decode(const uint8_t *src, uint32_t src_len, uint8_t *dst, size_t dst_len) {
@@ -77,9 +77,9 @@ bool sim_sprites_load(void) {
     uint32_t ver = 0, count = 0;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DSPK", 4) != 0 ||
         fread(&ver, 4, 1, fp) != 1 || fread(&count, 4, 1, fp) != 1 ||
-        ver != 3 || count != SIM_SPR_COUNT) {
-        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 3 / %u)\n",
-                ver, count, (unsigned)SIM_SPR_COUNT);
+        ver != 4 || count != SIM_SPR_TOTAL_SLOTS) {
+        fprintf(stderr, "sim_sprites_load: bad header ver=%u count=%u (expected 4 / %u)\n",
+                ver, count, (unsigned)SIM_SPR_TOTAL_SLOTS);
         fclose(fp);
         return false;
     }
@@ -113,7 +113,7 @@ bool sim_sprites_load(void) {
 }
 
 void sim_sprites_free(void) {
-    for (int i = 0; i < SIM_SPR_COUNT; ++i) {
+    for (int i = 0; i < SIM_SPR_TOTAL_SLOTS; ++i) {
         free(s_entries[i].pal);
         free(s_entries[i].px_rle);
         free(s_entries[i].al_rle);
@@ -125,20 +125,26 @@ void sim_sprites_free(void) {
     s_loaded = false;
 }
 
-bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
+bool sim_get_sprite_dims_dir(SimSpriteId id, int dir4, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
     if (!s_loaded && !sim_sprites_load()) return false;
     if (id < 0 || id >= SIM_SPR_COUNT) return false;
-    if (out_w)  *out_w  = s_entries[id].w;
-    if (out_h)  *out_h  = s_entries[id].h;
-    if (out_ax) *out_ax = s_entries[id].ax;
-    if (out_ay) *out_ay = s_entries[id].ay;
+    int slot = ((int)id << 2) | (dir4 & 3);
+    if (out_w)  *out_w  = s_entries[slot].w;
+    if (out_h)  *out_h  = s_entries[slot].h;
+    if (out_ax) *out_ax = s_entries[slot].ax;
+    if (out_ay) *out_ay = s_entries[slot].ay;
     return true;
 }
 
-const SimSprite *sim_get_sprite(SimSpriteId id) {
+bool sim_get_sprite_dims(SimSpriteId id, int32_t *out_w, int32_t *out_h, int32_t *out_ax, int32_t *out_ay) {
+    return sim_get_sprite_dims_dir(id, 0, out_w, out_h, out_ax, out_ay);
+}
+
+const SimSprite *sim_get_sprite_dir(SimSpriteId id, int dir4) {
     if (!s_loaded && !sim_sprites_load()) return &s_sprites[0];
     if (id < 0 || id >= SIM_SPR_COUNT) id = (SimSpriteId)0;
-    PackedEntry *e = &s_entries[id];
+    int slot = ((int)id << 2) | (dir4 & 3);
+    PackedEntry *e = &s_entries[slot];
     if (!e->px_dec && e->w > 0 && e->h > 0) {
         size_t n = (size_t)e->w * (size_t)e->h;
         e->px_dec = (uint8_t *)malloc(n);
@@ -148,9 +154,13 @@ const SimSprite *sim_get_sprite(SimSpriteId id) {
             rle_decode(e->al_rle, e->al_rle_len, e->al_dec, n);
             free(e->px_rle); e->px_rle = NULL; e->px_rle_len = 0;
             free(e->al_rle); e->al_rle = NULL; e->al_rle_len = 0;
-            s_sprites[id].pixels = e->px_dec;
-            s_sprites[id].alphas = e->al_dec;
+            s_sprites[slot].pixels = e->px_dec;
+            s_sprites[slot].alphas = e->al_dec;
         }
     }
-    return &s_sprites[id];
+    return &s_sprites[slot];
+}
+
+const SimSprite *sim_get_sprite(SimSpriteId id) {
+    return sim_get_sprite_dir(id, 0);
 }
